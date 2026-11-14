@@ -1,46 +1,33 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-11-14T11:30:02Z",
+  "verifiedAt": "2026-11-14T13:22:07Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "751dad73ffec601cba026041afb3da66897eac4a",
-    "short": "751dad7",
+    "commit": "1be570671ef709a2105956c0213fdf6a32035d8e",
+    "short": "1be5706",
     "branch": "main",
-    "subject": "fix(ops): RCON 门禁改为 fail closed；create-agent 走统一 ack 层；固定两仓发布组合；Node 路径不再硬编码",
+    "subject": "docs(audit-r8): 13 项修复的验收记录（含 captain 变异验证与两次无效变异的纠正、未验证边界、既有债务）",
     "dirty": true,
-    "dirtyCount": 10,
+    "dirtyCount": 2,
     "dirtyFiles": [
-      "M scripts/backup-world.ps1",
-      " M scripts/restore-drill.ps1",
-      " M scripts/stop-panel.ps1",
-      " M scripts/verify-world-backup.ps1",
-      " M web/scripts/offline-audit-web-batch2.mjs",
-      " M web/src/components/IdentityPanel.vue",
-      " M web/src/components/StatusCard.vue",
-      " M web/src/stores/agents.ts"
+      "M web/package-lock.json",
+      " M web/package.json"
     ],
-    "untrackedCount": 13,
+    "untrackedCount": 1,
     "untrackedSample": [
-      "scripts/lib/board_paths.ps1",
-      "scripts/lib/server_jar.ps1",
-      "scripts/lib/zip_layout.ps1",
-      "scripts/tests/chain-boundary-regression.ps1",
-      "scripts/tests/zip-layout-contract.ps1",
-      "web/scripts/config-patch-unit.mjs",
-      "web/scripts/diag-cursor-unit.mjs",
-      "web/scripts/identity-receipt-unit.mjs"
+      "docs/audit-r9/"
     ],
-    "uiSourceHash": "sha256:e913d3ac628363b64a99331f6531d24b76f27ca0a46d16fad15a7eccba407721",
+    "uiSourceHash": "sha256:e6ed4489d4212e94d5b4829ebdd90856622d3889aaa01a00022d367ce7a44db3",
     "uiSourceFiles": 43
   },
   "mindcraft": {
-    "commit": "1d4ae4f84dcff972c35d2649ba6e705dd25a5c8f",
-    "short": "1d4ae4f",
+    "commit": "3d09cf724e26b84b189f289899bdeabda14f2cb1",
+    "short": "3d09cf7",
     "branch": "main",
-    "subject": "fix: 停止失败不再清存活态、记忆原子写入；扫描未加载不删记忆；地图按存档+维度隔离",
+    "subject": "chore(r9): 拆掉 bot_paths↔world_store 环依赖；lint 棘轮降回基线；body-parser/glob 非破坏性升级",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
