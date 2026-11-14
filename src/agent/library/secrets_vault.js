@@ -394,6 +394,8 @@ function assertValue(value) {
         throw new VaultError(VAULT_ERROR.BAD_VALUE, `值长度不能超过 ${MAX_VALUE_BYTES}`);
     }
     // 换行/控制字符：不是合法 key，而且会让"粘贴进来时带了换行"变成**静默坏 key**
+    // 故意匹配控制字符：见上一行注释（这是校验，不是误写）。
+    // eslint-disable-next-line no-control-regex
     if (/[\u0000-\u001f\u007f]/.test(value)) {
         throw new VaultError(VAULT_ERROR.BAD_VALUE, '值里不许有换行或控制字符（常见于复制时尾部带换行）');
     }

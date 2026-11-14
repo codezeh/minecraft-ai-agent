@@ -29,20 +29,20 @@ export const HOTBAR_SLOTS = 9;
  *   ok  → data: { slot }
  *   INTERRUPTED / INTERNAL
  */
-export async function selectSlot(bot, i) {
+export function selectSlot(bot, i) {
     const slot = Number(i);
     if (!Number.isInteger(slot) || slot < 0 || slot >= HOTBAR_SLOTS) {
-        return fail('NO_TARGET', `快捷栏格号非法（${i}，应为 0..${HOTBAR_SLOTS - 1}）`);
+        return Promise.resolve(fail('NO_TARGET', `快捷栏格号非法（${i}，应为 0..${HOTBAR_SLOTS - 1}）`));
     }
-    if (bot?.interrupt_code) return fail('INTERRUPTED', '被取消了');
+    if (bot?.interrupt_code) return Promise.resolve(fail('INTERRUPTED', '被取消了'));
     if (typeof bot.setQuickBarSlot !== 'function') {
-        return fail('INTERNAL', '这个 bot 没有 setQuickBarSlot（不是完整 mineflayer 实例？）');
+        return Promise.resolve(fail('INTERNAL', '这个 bot 没有 setQuickBarSlot（不是完整 mineflayer 实例？）'));
     }
     try {
         bot.setQuickBarSlot(slot);
-        return ok({ slot });
+        return Promise.resolve(ok({ slot }));
     } catch (e) {
-        return fail('INTERNAL', String(e?.message ?? e), { error: String(e?.message ?? e), slot });
+        return Promise.resolve(fail('INTERNAL', String(e?.message ?? e), { error: String(e?.message ?? e), slot }));
     }
 }
 
@@ -110,6 +110,6 @@ export function closeWindow(bot) {
  * @param {boolean} all  true = 整摞丢（右键到光标再丢），false = 丢一个
  * @returns ActionResult
  */
-export async function dropSlot(bot, slot, all = false) {
-    return clickSlot(bot, slot, { button: all ? 1 : 0, mode: 4 });
+export function dropSlot(bot, slot, all = false) {
+    return Promise.resolve(clickSlot(bot, slot, { button: all ? 1 : 0, mode: 4 }));
 }

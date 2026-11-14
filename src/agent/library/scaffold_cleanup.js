@@ -92,7 +92,9 @@ export class ScaffoldTracker {
     /** 停止追踪：恢复原始 bot.placeBlock。 */
     stop() {
         if (!this._origPlace) return;
-        try { this.bot.placeBlock = this._origPlace; } catch { }
+        // 恢复失败可忽略：_origPlace 只在包装成功后才非空，且无论恢复成败下一行都会置空，
+        // 不会出现"包装套包装"。真正要保证的是 _wrapped 被清掉。
+        try { this.bot.placeBlock = this._origPlace; } catch { /* 忽略：见上两行 */ }
         this._origPlace = null;
         this._wrapped = null;
     }

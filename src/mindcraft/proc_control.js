@@ -89,7 +89,8 @@ function loadRconConfig() {
 export function isPortOpen(port = state.port, host = '127.0.0.1', timeoutMs = 800) {
     return new Promise((resolve) => {
         const sock = net.connect({ port, host });
-        const done = (v) => { try { sock.destroy(); } catch { } resolve(v); };
+        // destroy 失败可忽略：socket 可能已被对端重置，探测结果 v 才是唯一的返回值。
+        const done = (v) => { try { sock.destroy(); } catch { /* 忽略：见上一行 */ } resolve(v); };
         const t = setTimeout(() => done(false), timeoutMs);
         sock.once('connect', () => { clearTimeout(t); done(true); });
         sock.once('error', () => { clearTimeout(t); done(false); });

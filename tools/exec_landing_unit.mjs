@@ -127,7 +127,9 @@ const types = (ev) => ev.map((e) => e.type).join(',');
 //   这里要锁的是"库**真的**打不开时不许静默"，所以用一个必然打不开的路径：
 //   父级是一个普通文件 ⇒ mkdir 必然失败 ⇒ 开库必然抛。
 {
-    const blocker = join(tmpdir(), `landing-blocker-${Date.now()}`);
+    // ★ R10-t6：原来只有 `Date.now()`，同一毫秒启动的两路进程会撞同一个路径，
+    //   后结束的那路 rmSync 会把另一路正在用的文件删掉（并行互删）。加 pid + 随机后缀。
+    const blocker = join(tmpdir(), `landing-blocker-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
     writeFileSync(blocker, 'not a directory', 'utf8');
     const bad = join(blocker, 'map');
     const { r, events, moved } = await walkOnto(null, { mapDir: bad });

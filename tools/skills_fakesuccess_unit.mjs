@@ -11,6 +11,20 @@
  */
 import Vec3 from 'vec3';
 import mcDataLoader from 'minecraft-data';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+// ══════════════════════════════════════════════════════════════════════════
+// 并行隔离（R10-t6）：本测试会经 `botsRootOf()` 往 `bots/<name>/memory/…` 写文件。
+// 不设 `MC_BOTS_ROOT` 时就写到**仓库里**的 bots/ —— 两路并发跑 unit_all 会互删/争用
+// 同一份地标文件（实测：`bots/unit_fakesuccess/memory/*.json` 会被并行进程互相覆盖）。
+// 这里给每个进程一个独立的临时 bots 根，退出时删掉。
+// ══════════════════════════════════════════════════════════════════════════
+const __T6_BOTS_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-bots-unit_fakesuccess-'));
+process.env.MC_BOTS_ROOT = __T6_BOTS_ROOT;
+process.on('exit', () => { try { fs.rmSync(__T6_BOTS_ROOT, { recursive: true, force: true }); } catch { /* ignore */ } });
+
 
 const SKILLS = process.env.SKILLS_MODULE ?? '../src/agent/library/skills.js';
 const WORLD = process.env.WORLD_MODULE ?? '../src/agent/library/world.js';

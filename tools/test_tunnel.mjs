@@ -350,10 +350,12 @@ console.log('\n=== 12) 找干燥可爬升列 ===');
 // 真实数据里 47.7% 的实心面在水下，全禁会无路可走，所以用高代价而非禁止。
 console.log('\n=== 13) 水下地面（SUBMERGED）===');
 {
-    const { mkdirSync, rmSync } = await import('node:fs');
+    const { mkdtempSync, mkdirSync, rmSync } = await import('node:fs');
+    const os_sys = await import('node:os');
+    const path = await import('node:path');
     const { saveSurfaces, T } = await import('../src/agent/library/terrain3d.js');
     const { plan3D } = await import('../src/agent/library/path_3d.js');
-    const tmp = 'C:/Users/zeh/AppData/Local/Temp/submerged-' + Date.now();
+    const tmp = mkdtempSync(path.join(os_sys.tmpdir(), 'submerged-'));   // ★ R10-t6：原 Date.now() 会并行撞车
     mkdirSync(tmp, { recursive: true });
 
     // 造一条走廊：y=50 是"水下地面"（SUBMERGED），y=62 是水面，两侧 y=62 是陆地

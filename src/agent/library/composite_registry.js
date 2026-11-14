@@ -573,16 +573,16 @@ export function makeCtx(agent, job = null, manifest = null) {    const bot = age
         },
 
         /** 读断点：有单走 board_client，没单读内存。 */
-        async checkpoint(key = 'default') {
-            if (board?.getCheckpoint) return board.getCheckpoint(jobId, key);
-            return mem.checkpoint?.[key] ?? null;
+        checkpoint(key = 'default') {
+            if (board?.getCheckpoint) return Promise.resolve(board.getCheckpoint(jobId, key));
+            return Promise.resolve(mem.checkpoint?.[key] ?? null);
         },
 
         /** 存断点：同上。resumable 的流程每完成一个计数单位就该调一次（§4.4 第 8 条）。 */
-        async save(obj, key = 'default') {
-            if (board?.saveCheckpoint) return board.saveCheckpoint(jobId, key, obj);
+        save(obj, key = 'default') {
+            if (board?.saveCheckpoint) return Promise.resolve(board.saveCheckpoint(jobId, key, obj));
             mem.checkpoint = { ...(mem.checkpoint ?? {}), [key]: obj };
-            return true;
+            return Promise.resolve(true);
         },
 
         /**
@@ -658,15 +658,15 @@ export function makeCtx(agent, job = null, manifest = null) {    const bot = age
         },
 
         /** 释放预约：同上（形状一致）。 */
-        async release(_key) {
+        release(_key) {
             const keys = Array.isArray(_key) ? _key : [_key];
             for (const k of keys) runtimeClaims.delete(String(k));
-            if (board?.release) return board.release(jobId, keys);
+            if (board?.release) return Promise.resolve(board.release(jobId, keys));
             warnCtxOnce('release-no-board', '[ctx.release] 没有任务板：释放**没有发生**（noBoard）。');
-            return {
+            return Promise.resolve({
                 ok: false, code: 'NO_BOARD', message: '没有任务板，未释放',
                 data: { jobId, keys, noBoard: true },
-            };
+            });
         },
     };
 }
@@ -713,23 +713,23 @@ export function listSkills() {
  *   这条属「传参漏了 → 分支永不走」家族（今晚第 4 例：`availableSkills`、
  *   `planNeeds` 5 字段、`ctx.board`、现在 `ctx.jobId`）。
  */
-export async function runSkill(agent, name, argString, job = null) {
+export function runSkill(agent, name, argString, job = null) {
     const entry = getSkill(name);
     if (!entry) {
         // 同理：技能名写错 ≠ 目标找不到，不产生错误码
-        return {
+        return Promise.resolve({
             ok: false, code: null, message: `没有叫 ${name} 的复合技能（可用：${SKILL_NAMES.join(' ')}）`,
             data: { paramError: true },
-        };
+        });
     }
     const parsed = parseSkillArgs(entry.manifest, argString);
     if (!parsed.ok) {
         // 参数错**不是运行失败，不产生错误码**（§4.5）。所以 code 显式给 null：
         // 给 NO_TARGET 会被模型读成"目标找不到 → 换个目标重试"，而实际是"你参数写错了"。
         // 上层（!do）据 data.paramError 直接回人话，不经过 code 的语义。
-        return { ok: false, code: null, message: `参数错：${parsed.error}`, data: { paramError: true } };
+        return Promise.resolve({ ok: false, code: null, message: `参数错：${parsed.error}`, data: { paramError: true } });
     }
     // ★ t63：`job` 要真的透传（原来硬编码 null → ctx.jobId 恒 null）
     const ctx = makeCtx(agent, job, entry.manifest);
-    return entry.run(agent?.bot ?? agent, parsed.args, ctx);
+    return Promise.resolve(entry.run(agent?.bot ?? agent, parsed.args, ctx));
 }

@@ -65,7 +65,7 @@ export function speak(text, speak_model) {
     if (!isSpeaking) continueQueue();
 }
 
-async function fetchRemoteAudio(txt, model) {
+function fetchRemoteAudio(txt, model) {
     function getModelUrl(prov) {
         if (prov === 'openai') return gptTTSConfig.baseUrl;
         if (prov === 'google') return geminiTTSConfig.baseUrl;
@@ -84,12 +84,16 @@ async function fetchRemoteAudio(txt, model) {
     }
 
     if (prov === 'openai') {
-        return gptTTSConfig.sendAudioRequest(txt, mdl, voice, url);
+        return Promise.resolve(gptTTSConfig.sendAudioRequest(txt, mdl, voice, url));
     } else if (prov === 'google') {
-        return geminiTTSConfig.sendAudioRequest(txt, mdl, voice, url);
+        return Promise.resolve(geminiTTSConfig.sendAudioRequest(txt, mdl, voice, url));
     }
     else {
-        throw new Error(`TTS Provider ${prov} is not supported.`);
+        // ★ R10-W3：这里原先是 `throw`。本函数以前是 async，抛出 = 返回 rejected Promise；
+        //   去掉 async 之后必须**显式 reject** —— 调用点 `fetchRemoteAudio(...).then().catch()`
+        //   （speak() 里 `item.ready = fetchRemoteAudio(...)` 那一行）靠的就是 promise 的 rejection，
+        //   同步抛会从那里直接逃出 speak()，不进入 item.error 分支。
+        return Promise.reject(new Error(`TTS Provider ${prov} is not supported.`));
     }
 }
 
@@ -194,13 +198,13 @@ async function processQueue() {
                 });
                 player.on('error', async (err) => {
                     console.error('[TTS] ffplay error', err);
-                    try { await fs.unlink(tmpPath); } catch {}
+                    try { await fs.unlink(tmpPath); } catch { /* 忽略：临时音频可能已被 ffplay 自己删掉，unlink 失败不影响播放队列 */ }
                     isSpeaking = false;
                     // ★ T32：这两个回调本来就是 async 的 → 直接 await 最直白
                     await processQueue();
                 });
                 player.on('exit', async () => {
-                    try { await fs.unlink(tmpPath); } catch {}
+                    try { await fs.unlink(tmpPath); } catch { /* 忽略：临时音频可能已被 ffplay 自己删掉，unlink 失败不影响播放队列 */ }
                     isSpeaking = false;
                     await processQueue();
                 });

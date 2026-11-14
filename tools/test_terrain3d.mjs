@@ -3,9 +3,11 @@
 // 核心验收：**她那个"5 米角落"的问题，3D 能不能识别出来。**
 // 2.5D 地图说那块地 72% 连通可走、代价 1，但她实际被墙夹住。
 import { openDb3d, scanSphere, columnSurfaces, boxSurfaces, hasSurface, stats3d, classifyBlock, T } from '../src/agent/library/terrain3d.js';
-import { rmSync, existsSync, mkdirSync } from 'node:fs';
+import { rmSync, existsSync, mkdtempSync, mkdirSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
-const DIR = 'C:/Users/zeh/AppData/Local/Temp/t3d-test-' + Date.now();
+const DIR = mkdtempSync(path.join(os.tmpdir(), 't3d-test-'));   // ★ R10-t6：原 Date.now() 会并行撞车
 mkdirSync(DIR, { recursive: true });
 
 let passed = 0, failed = 0;

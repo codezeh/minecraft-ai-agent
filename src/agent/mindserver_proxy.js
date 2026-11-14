@@ -1,5 +1,9 @@
 import { io } from 'socket.io-client';
 import convoManager from './conversation.js';
+// ★ R10 环拆解：这个文件仍然 import conversation（收消息要 convoManager，是真实需求），
+//   但 conversation 反过来**不再** import 本文件 —— 它只认识这层接线叶子。
+//   方向因此是 conversation → wire ← proxy，单向无环。见 mindserver_wire.js 的注释。
+import { bindSocket, sendBotChat } from './mindserver_wire.js';
 import { mapDirOf } from './library/bot_paths.js';
 import { setSettings } from './settings.js';
 import { getFullState } from './library/full_state.js';
@@ -46,6 +50,9 @@ class MindServerProxy {
             // token 由 mindserver spawn 子进程时写进 process.env.MINDSERVER_TOKEN 继承下来。
             auth: (cb) => cb({ token: process.env.MINDSERVER_TOKEN || '' }),
         });
+        // ★ R10：把这条连接登记到接线叶子 —— 只此一处赋值，conversation.js 只通过叶子发消息。
+        //   放在 await 之前：任何一方的首条消息都可能早于 connect 的 resolve。
+        bindSocket(this.socket);
 
         let settled = false;
         await new Promise((resolve, reject) => {
@@ -408,9 +415,15 @@ class MindServerProxy {
 // Create and export a singleton instance
 export const serverProxy = new MindServerProxy();
 
-// for chatting with other bots
+/**
+ * bot 间对话的发送入口。
+ *
+ * ★ R10：真正的实现已挪到 `mindserver_wire.js`（conversation.js 只 import 那个叶子，
+ *   不再 import 本文件 —— 否则 conversation ↔ proxy 那条环会回来）。
+ *   这个导出**保留**只是为了不破坏既有调用点/测试的外部契约；新代码请直接用 wire。
+ */
 export function sendBotChatToServer(agentName, json) {
-    serverProxy.getSocket().emit('chat-message', agentName, json);
+    sendBotChat(agentName, json);
 }
 
 // for sending general output to server for display

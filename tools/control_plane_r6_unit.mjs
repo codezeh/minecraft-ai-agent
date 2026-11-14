@@ -222,8 +222,14 @@ const check = (name, cond, detail = '') => {
     // ★ S-3 收尾：摘注册项统一走 forgetAgentConn（连输出缓冲一起清），
     //   断言随之升级：原来只钉 `delete agent_connections[...]`，现在要求走 helper，
     //   且 helper 必须同时清 botOutputBuffers（否则又回到"自杀后缓冲残留"）。
+    // ★ R10-W2（跨范围修补）：原断言是 `isStaleAgentConn\(settings\.profile\.name\)`。
+    //   第 5 条环（mindcraft ↔ mindserver）拆解后，mindserver 不再 import mindcraft，
+    //   进程表判据由**注入的**控制面提供 ⇒ 调用点变成
+    //   `isStaleAgentConn(settings.profile.name, mindcraft)`。
+    //   断言随之改成"仍然拿 profile.name 去问、并且把注入的控制面一起传进去"，
+    //   守卫的意图（残留注册项先摘掉再重建）没有变松。
     check('C12 create-agent 遇到"无进程无通道"的残留注册项先摘掉再重建',
-        /isStaleAgentConn\(settings\.profile\.name\)/.test(ms)
+        /isStaleAgentConn\(settings\.profile\.name, mindcraft\)/.test(ms)
         && /forgetAgentConn\(settings\.profile\.name\)/.test(ms)
         && /function forgetAgentConn\(name\)/.test(ms)
         && /botOutputBuffers\.delete\(name\)/.test(ms));

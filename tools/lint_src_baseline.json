@@ -1,0 +1,7 @@
+{
+  "scope": "src/（含 main.js，与 npm run lint 同口径）",
+  "note": "由 tools/lint_ratchet.mjs 维护：棘轮上限，只许降不许升。--update 收紧。",
+  "filesScanned": 190,
+  "total": 0,
+  "byRule": {}
+}

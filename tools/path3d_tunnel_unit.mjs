@@ -12,14 +12,19 @@
  */
 import { plan3D, C3 } from '../src/agent/library/path_3d.js';
 import { saveSurfaces, T } from '../src/agent/library/terrain3d.js';
-import { mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 let pass = 0, fails = 0;
 const ok = (n, e = '') => { pass++; console.log(`PASS ${n} ${e}`); };
 const bad = (n, a) => { fails++; console.log(`FAIL ${n} ${JSON.stringify(a)}`); };
 const check = (n, c, e = '') => (c ? ok(n, e) : bad(n, e));
 
-const dir = 'C:/Users/zeh/AppData/Local/Temp/tunnel-' + Date.now();
+// ★ R10-t6：原来用 `Date.now()` 当"唯一"目录名 —— 同一毫秒启动的两路进程会撞进同一个
+//   目录，于是同一个 terrain3d.db 被两个进程写 ⇒ `database is locked`（errcode 5），
+//   而且两边退出时都 rmSync 同一个目录 ⇒ **并行互删**。用 mkdtempSync 原子创建唯一目录。
+const dir = mkdtempSync(path.join(os.tmpdir(), 'tunnel-'));
 mkdirSync(dir, { recursive: true });
 
 // 造一条走廊：地面 y=62 两侧是陆地；x∈[20,21] 是一堵 2 格厚、5 格高的墙（top=66）

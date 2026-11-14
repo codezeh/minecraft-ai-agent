@@ -341,7 +341,7 @@ export class History {
      *
      * @returns {Promise<boolean>} 是否真的写成功了
      */
-    async save() {
+    save() {
         try {
             const data = {
                 memory: this.memory,
@@ -387,7 +387,7 @@ export class History {
             }
             console.log('Saved memory to:', this.memory_fp);
             this.saveError = null;
-            return true;
+            return Promise.resolve(true);
         } catch (error) {
             // ★ R6 #13：**不抛**。抛出去就是 unhandled rejection ⇒ 整个进程被带走。
             this.saveError = error;
@@ -395,7 +395,7 @@ export class History {
                 `[memory] 保存 ${this.name} 的 memory.json 失败（本批记忆未落盘，进程继续运行）: `
                 + `${error?.message ?? error}`,
             );
-            return false;
+            return Promise.resolve(false);
         }
     }
 

@@ -86,8 +86,10 @@ export function installPositionGuard(bot, opts = {}) {
     bot.on('physicsTick', onTick);
 
     return () => {
-        try { bot.removeListener('forcedMove', onForcedMove); } catch { }
-        try { bot.removeListener('physicsTick', onTick); } catch { }
+        // 移除监听失败可忽略：监听器可能已被别处移除，重复移除不会带来副作用；
+        // 这里的目标只是尽力解绑，抛错反而会让清理函数半途而废。
+        try { bot.removeListener('forcedMove', onForcedMove); } catch { /* 忽略：见上两行 */ }
+        try { bot.removeListener('physicsTick', onTick); } catch { /* 忽略：同上一处 removeListener */ }
     };
 }
 

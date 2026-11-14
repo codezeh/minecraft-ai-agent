@@ -467,7 +467,7 @@ export class Agent {
                 console.log(this.name, 'received message from', username, ':', message);
 
                 if (convoManager.isOtherAgent(username)) {
-                    console.warn('received whisper from other bot??')
+                    console.warn('received whisper from other bot??');
                 }
                 else {
                     let translation = await handleEnglishTranslation(message);
@@ -476,7 +476,7 @@ export class Agent {
             } catch (error) {
                 console.error('Error handling message:', error);
             }
-        }
+        };
 
 		this.respondFunc = respondFunc;
 
@@ -841,7 +841,7 @@ export class Agent {
             }
 
             if (res.trim().length === 0) {
-                console.warn('no response')
+                console.warn('no response');
                 break; // empty response ends loop
             }
 
@@ -870,7 +870,7 @@ export class Agent {
                 
                 if (!commandExists(command_name)) {
                     this.history.add('system', `Command ${command_name} does not exist.`);
-                    console.warn('Agent hallucinated command:', command_name)
+                    console.warn('Agent hallucinated command:', command_name);
                     continue;
                 }
 
@@ -978,8 +978,8 @@ export class Agent {
      * @param {string} message
      * @param {{internal?:boolean}} [opts]
      */
-    async routeResponse(to_player, message, opts = {}) {
-        if (this.shut_up) return;
+    routeResponse(to_player, message, opts = {}) {
+        if (this.shut_up) return Promise.resolve();
         // 只有显式的内部回合才允许"改投给上一位说话的人"；
         // 没传 opts 的旧调用点按"外部"处理（宁可回错人，也不把玩家的话改投）。
         const self_prompt = opts?.internal === true;
@@ -998,6 +998,7 @@ export class Agent {
             this.openChat(message);
             // note that to_player could be another bot, but if we get here the conversation has ended
         }
+        return Promise.resolve(); // 契约：恒返回 Promise（原来靠 async 关键字保证）
     }
 
     async openChat(message) {
@@ -1119,10 +1120,11 @@ export class Agent {
         this.bot.on('playerDeath', (deathEvent) => {
             this._handleDeath('playerDeath event', deathEvent?.getDeathMessage?.() || null);
         });
-        this.bot.on('messagestr', async (message, _, jsonMsg) => {
+        this.bot.on('messagestr', (message, _, jsonMsg) => {
             if (jsonMsg.translate && jsonMsg.translate.startsWith('death') && message.startsWith(this.name)) {
                 this._handleDeath('messagestr fallback', message);
             }
+            return Promise.resolve(); // 契约：恒返回 Promise（原来靠 async 关键字保证）
         });
         this.bot.on('idle', () => {
             this.bot.clearControlStates();

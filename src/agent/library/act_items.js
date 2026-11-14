@@ -73,8 +73,8 @@ export async function equip(bot, name, slot = 'hand') {
 }
 
 /** 旧名保留（上游与既有测试都在调它）；等价于 equip(bot, name, destination)。 */
-export async function equipItem(bot, name, destination = 'hand') {
-    return equip(bot, name, destination);
+export function equipItem(bot, name, destination = 'hand') {
+    return Promise.resolve(equip(bot, name, destination));
 }
 
 /**

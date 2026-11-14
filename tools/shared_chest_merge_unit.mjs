@@ -222,7 +222,25 @@ const itemsOf = (db) => (getShared(db, 'chest', KEY)?.value?.items ?? null);
     const flow = readFileSync('src/agent/library/flow_store.js', 'utf8');
 
     const serverWired = srv.includes("socket.on('board:shared-merge'") && srv.includes('mergeSharedChest(');
-    const clientWired = cli.includes('async sharedMerge(') && cli.includes("'board:shared-merge'");
+    // ★ R10-W2（跨范围修补，2026-11-14）：这条原先是
+    //     cli.includes('async sharedMerge(') && cli.includes("'board:shared-merge'")
+    //   —— 它把"有没有接好线"和"用了不用 async 关键字"绑在一起了。
+    //   而 W3 的 eslint 清理（require-await）把这里改成了
+    //     sharedMerge(...) { return Promise.resolve(this._call('board:shared-merge', ...)) }
+    //   语义完全等价（仍返回 Promise、仍发同一个事件），字符串匹配却落空 ⇒ 守卫误红。
+    //   现在按**契约**判三件事，判据没有变松：
+    //     ① 有 sharedMerge 方法，且方法体里发的是 board:shared-merge 事件；
+    //     ② 返回 Promise —— 两种合法写法都认：`async sharedMerge(...)`，
+    //        或非 async 但 `return Promise.resolve(...)` / `return await ...`；
+    //     ③ 反过来，**非 async 又直接 `return this._call(...)`（同步返回裸值）仍然红** ——
+    //        那是真把 Promise 契约改坏了（调用方 `.then`/`await` 的语义会变）。
+    const mergeBody = cli.match(/(async\s+)?sharedMerge\s*\([^)]*\)\s*\{([\s\S]{0,400}?)\n\s{4}\}/);
+    const mergeIsAsync = !!mergeBody?.[1];
+    const mergeReturnsPromise = /return\s+(?:await\s+)?Promise\.resolve\(/.test(mergeBody?.[2] ?? '')
+        || /return\s+await\s/.test(mergeBody?.[2] ?? '');
+    const clientWired = !!mergeBody
+        && cli.includes("'board:shared-merge'")
+        && (mergeIsAsync || mergeReturnsPromise);
     // ★ 关键：flow_store **不许**再出现"读+整份写"那条老路
     const flowUsesMerge = flow.includes('board.sharedMerge(');
     const flowOldPathGone = !flow.includes('board.sharedPut(') && !flow.includes('board.sharedGet(');

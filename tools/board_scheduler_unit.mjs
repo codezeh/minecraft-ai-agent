@@ -1166,6 +1166,25 @@ const waitUntil = async (fn, ms = 3000) => {
 };
 
 /**
+ * ★ R10-t6：**参照定时器**——在同一个事件循环里数"定时器到底跳了几拍"。
+ *
+ * 为什么要它：⑩-①/③ 的负向断言是"停手之后心跳计数**不许再涨**"。
+ * 但如果机器被压住、定时器根本没机会跑，"没涨"就是**假绿**（不是被停掉，是没轮到它）。
+ * 有了参照定时器，就能说清"这段时间里定时器确实跳了 N 拍，而心跳一拍没涨"
+ * —— 结论才与机器快慢无关。
+ *
+ * @returns {Promise<number>} 在 `timeoutMs` 内观察到的跳数（到 `need` 就提前返回）
+ */
+const countTimerTicks = (periodMs = 10, need = 3, timeoutMs = 5000) => new Promise((resolve) => {
+    let ticks = 0;
+    const h = setInterval(() => {
+        ticks += 1;
+        if (ticks >= need) { clearInterval(h); resolve(ticks); }
+    }, periodMs);
+    setTimeout(() => { clearInterval(h); resolve(ticks); }, timeoutMs);
+});
+
+/**
  * 带**租约语义**的假板：心跳真的把 `lease.until` 往前推，
  * 并且能模拟 store 的 `expireLeases` 判据（过期 → ready + 清 assignee + attempts+1）。
  *
@@ -1301,17 +1320,43 @@ async function runSlowScene({ midway, stepMs = 10, steps = 60 } = {}) {
     const hbBefore = board.heartbeatCount('j-a58');
     const releaseBefore = board.calls.filter((c) => c.op === 'update').length;
     await midway({ board, actions, sched, job: board.get('j-a58') });
-    await realSleep(120);                              // 给"如果不修"的心跳足够拍数（≥10 拍）
+
+    // ★★★ R10-t6（并行跑测抖动的根因修复）：**不许再用固定时长当断言窗口。**
+    //
+    //   原来这里是 `await realSleep(120)`，隐含两条时序假设：
+    //     ① 这 120ms 内那个 10ms 心跳**必然会跳**（跳了才会走到"停租"分支）；
+    //     ② 于是 120ms 足够让"该发生的收尾"发生。
+    //   两条在真实并发下都不成立（CPU 争用 / 事件循环被压住时，定时器一次都不跳），
+    //   现场就是并行跑 `unit_all` 时 `board_scheduler_unit` 随机红：
+    //   `hbBefore == hbAfter`（心跳没涨）且 `leasePatch == null`（谁都没摘租约）。
+    //
+    //   现在改成**事件驱动**：
+    //   ① 有界轮询等"停手收尾真的发生"（摘租约那条 update 出现）—— 不猜时间，等事实；
+    //   ② 再用一个同频的**参照定时器**证明"这段时间里定时器确实在跑"，
+    //      然后才断言心跳计数没涨（否则"没涨"可能只是"没轮到它"，是假绿）。
+    const hasLeaseRelease = () => board.calls.some((c) => c.op === 'update'
+        && c.patch && 'lease_owner' in c.patch && c.patch.lease_owner === null);
+    const releasedInTime = await waitUntil(hasLeaseRelease, 5000);
+    // 停手落地后再观察一个窗口：此刻若心跳没被停掉，10ms 间隔必然再涨（参照定时器保证窗口有效）
+    const canaryTicks = await countTimerTicks(10, 3, 5000);
     const hbAfter = board.heartbeatCount('j-a58');
     const leasePatch = board.calls.filter((c) => c.op === 'update'
         && c.patch && 'lease_owner' in c.patch && c.patch.lease_owner === null).pop() ?? null;
     await tickP;
-    return { board, actions, sched, hbBefore, hbAfter, leasePatch, releaseBefore };
+    return {
+        board, actions, sched, hbBefore, hbAfter, leasePatch, releaseBefore,
+        releasedInTime, canaryTicks,
+    };
 }
 
 // ⑩-① 暂停（可恢复）：心跳停 + 主动摘租约 + 单留在 paused（不被 finish 推回 ready）
 {
     const s = await runSlowScene({
+        // ★ R10-t6：跑单**故意迟钝**（150ms 才检查一次 stop）。
+        //   这样"按停之后"还有一段"跑单仍在飞"的窗口，能真正观察到
+        //   "续租判据把心跳停掉"这件事；否则跑单秒退 + clearInterval，
+        //   "心跳没涨"就变成空转断言（删掉续租判据也照样绿 —— 已用变异体证实）。
+        stepMs: 150,
         midway: async ({ board, actions, job }) => {
             // `!stop` 的真实链路：control.applyStop → board.update(patch{state:'paused'})
             await board.update(job.id, {
@@ -1328,13 +1373,18 @@ async function runSlowScene({ midway, stepMs = 10, steps = 60 } = {}) {
     const pausedKept = job.state === JOB_STATE.PAUSED
         && job.checkpoint?.pausedReason === 'player';
     const finished = s.board.calls.some((c) => c.op === 'finish');
-    if (noMoreRenew && s.leasePatch && pausedKept && !finished) {
+    // ★ R10-t6：两条"防假绿"条件（见 runSlowScene 的说明）
+    //   · releasedInTime：摘租约是**等来的事实**（有界轮询），不是"睡够 120ms 就该有了"
+    //   · canaryTicks：窗口里定时器真的跳了 ≥3 拍，所以"心跳没涨"是**被停掉**而不是**没轮到**
+    const windowValid = s.releasedInTime && s.canaryTicks >= 3;
+    if (noMoreRenew && s.leasePatch && pausedKept && !finished && windowValid) {
         okCase('★ ⑩-① paused 后**不再续租**（心跳计数停住）+ 主动摘租约 + 单留在 paused 不被 finish',
-            `心跳 ${s.hbBefore} → ${s.hbAfter} 拍；lease 已摘=${!!s.leasePatch}；state=${job.state}`);
+            `心跳 ${s.hbBefore} → ${s.hbAfter} 拍；lease 已摘=${!!s.leasePatch}；state=${job.state}；`
+            + `窗口有效（参照定时器 ${s.canaryTicks} 拍）`);
     } else {
         badCase('⑩-① 暂停后仍在续租 / 没摘租约 / 单被推回 ready（A5-8 回归）', {
             hbBefore: s.hbBefore, hbAfter: s.hbAfter, leasePatch: s.leasePatch,
-            state: job.state, finished,
+            state: job.state, finished, releasedInTime: s.releasedInTime, canaryTicks: s.canaryTicks,
         });
     }
 }
@@ -1381,6 +1431,7 @@ async function runSlowScene({ midway, stepMs = 10, steps = 60 } = {}) {
     //   否则 `JOB_STATE.CANCELLED` 是 undefined，用例会自己造出"没有状态"的假现场。
     const CANCELLED = 'cancelled';
     const s = await runSlowScene({
+        stepMs: 150,            // ★ R10-t6：同 ⑩-①（跑单迟钝，观察窗口才落在"跑单仍在飞"里）
         midway: async ({ board, actions, job }) => {
             await board.update(job.id, { state: CANCELLED });
             actions.state.stopReason = STOP_REASONS.PLAYER;
@@ -1391,13 +1442,15 @@ async function runSlowScene({ midway, stepMs = 10, steps = 60 } = {}) {
     const noMoreRenew = s.hbAfter === s.hbBefore;
     const cancelledKept = job.state === CANCELLED;
     const finished = s.board.calls.some((c) => c.op === 'finish');
-    if (noMoreRenew && s.leasePatch && cancelledKept && !finished) {
+    const windowValid = s.releasedInTime && s.canaryTicks >= 3;   // ★ R10-t6：同 ⑩-①
+    if (noMoreRenew && s.leasePatch && cancelledKept && !finished && windowValid) {
         okCase('★ ⑩-③ 取消（cancelled）同样停租 + 释放，且状态保持 cancelled（不被 finish/resume 复活）',
-            `心跳 ${s.hbBefore} → ${s.hbAfter} 拍；state=${job.state}`);
+            `心跳 ${s.hbBefore} → ${s.hbAfter} 拍；state=${job.state}；`
+            + `窗口有效（参照定时器 ${s.canaryTicks} 拍）`);
     } else {
         badCase('⑩-③ 取消后仍续租 / 状态被复活', {
             hbBefore: s.hbBefore, hbAfter: s.hbAfter, state: job.state, finished,
-            leasePatch: s.leasePatch,
+            leasePatch: s.leasePatch, releasedInTime: s.releasedInTime, canaryTicks: s.canaryTicks,
             updates: s.board.calls.filter((c) => c.op === 'update').map((c) => c.patch),
         });
     }

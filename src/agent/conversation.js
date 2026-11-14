@@ -1,6 +1,13 @@
 import settings from './settings.js';
-import { containsCommand } from './commands/index.js';
-import { sendBotChatToServer } from './mindserver_proxy.js';
+// ★ R10 环拆解①：containsCommand 从叶子模块取，**不再** import './commands/index.js'。
+//   原来那条链是 index → actions → conversation → index（本文件的第 305 行要用 containsCommand）。
+//   下沉后的形状是 conversation → command_core ← index，谁也不绕回谁。
+import { containsCommand } from './commands/command_core.js';
+// ★ R10 环拆解②：发消息走「接线叶子」，**不再** import './mindserver_proxy.js'。
+//   原来 conversation → proxy（发）与 proxy → conversation（收：chat-message / agents-status）
+//   是一对，环成对出现；第 4 条环还经 full_state 绕了一圈。
+//   叶子只持有 socket 引用与两个方向的事件名，business 逻辑仍在 proxy 与这里。
+import { sendBotChat } from './mindserver_wire.js';
 
 /**
  * ★ R6 #12：把「当前在飞操作」折算成模型层可用的取消信号。
@@ -180,7 +187,7 @@ class ConversationManager {
         };
 
         this.awaiting_response = true;
-        sendBotChatToServer(send_to, json);
+        sendBotChat(send_to, json);
     }
 
     async receiveFromBot(sender, received) {
@@ -310,7 +317,7 @@ async function _scheduleProcessInMessage(sender, received, convo) {
         // both are busy
         let canTalkOver = talkOverActions.some(a => agent.actions.currentActionLabel.includes(a));
         if (canTalkOver)
-            scheduleResponse(fastDelay)
+            scheduleResponse(fastDelay);
         // otherwise don't respond
     }
     else if (otherAgentBusy)

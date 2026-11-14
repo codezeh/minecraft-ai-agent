@@ -9,12 +9,31 @@ let agent_processes = {};
 let agent_count = 0;
 let mindserver_port = 8080;
 
-export async function init(host_public=false, port=8080, auto_open_ui=true) {
+/**
+ * 起整套控制面（mindserver + agent 进程表的所有者）。
+ *
+ * 注意它**不是** async 的：这里没有异步步骤（createMindServer 是同步建好 http/socket/任务板，
+ * UI 的自动打开是 setTimeout 里的 fire-and-forget）。原来的 `async` 只是把返回值包了一层
+ * Promise —— 两个调用点（main.js / init-mindcraft.js）都没 await 它，所以去掉 async 无行为差异。
+ */
+export function init(host_public=false, port=8080, auto_open_ui=true) {
     if (connected) {
         console.error('Already initiliazed!');
         return;
     }
-    mindserver = createMindServer(host_public, port);
+    // ★★ R10 环拆解（第 5 条既有环）：把**本文件的 agent 控制面**注入给 mindserver。
+    //   原来 mindserver 直接反向 import 本文件（为了调 createAgent/stopAgent/...），
+    //   两边互指成环。现在依赖只有一个方向：mindcraft → mindserver。
+    //   注意这里传的是函数引用（live binding 的模块作用域函数），不是快照，
+    //   所以本文件后续的行为变化对控制面自动生效。
+    mindserver = createMindServer(host_public, port, {
+        createAgent,
+        destroyAgent,
+        startAgent,
+        stopAgent,
+        shutdownAndWait,
+        getAgentProcess,
+    });
     mindserver_port = port;
     connected = true;
     if (auto_open_ui) {

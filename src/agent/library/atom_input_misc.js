@@ -60,21 +60,21 @@ export function checkCommand(cmd, opts = {}) {
  *   INTERRUPTED  → 被取消
  *   INTERNAL     → bot.chat 抛错
  */
-export async function command(bot, cmd, args = [], opts = {}) {
+export function command(bot, cmd, args = [], opts = {}) {
     const body = [normalizeCommand(cmd), ...(args ?? []).map((a) => String(a))].join(' ').trim();
     const full = `/${body}`;
     const check = checkCommand(cmd, opts);
     if (!check.allowed) {
-        return fail('NO_PERMISSION', check.why, { name: check.name, why: check.why });
+        return Promise.resolve(fail('NO_PERMISSION', check.why, { name: check.name, why: check.why }));
     }
-    if (bot?.interrupt_code) return fail('INTERRUPTED', '被取消了');
+    if (bot?.interrupt_code) return Promise.resolve(fail('INTERRUPTED', '被取消了'));
 
     try {
         bot.chat(full);
     } catch (e) {
-        return fail('INTERNAL', String(e?.message ?? e), { error: String(e?.message ?? e), command: full });
+        return Promise.resolve(fail('INTERNAL', String(e?.message ?? e), { error: String(e?.message ?? e), command: full }));
     }
-    return ok({ command: full, name: check.name, cheat: check.cheat, level: check.level });
+    return Promise.resolve(ok({ command: full, name: check.name, cheat: check.cheat, level: check.level }));
 }
 
 /**
@@ -85,40 +85,40 @@ export async function command(bot, cmd, args = [], opts = {}) {
  *
  * @returns ActionResult ok(data:{text}) / NO_PERMISSION / INTERRUPTED / INTERNAL
  */
-export async function say(bot, text) {
+export function say(bot, text) {
     const t = typeof text === 'string' ? text : String(text ?? '');
-    if (!t.trim()) return fail('INTERNAL', 'say 的文本是空的');
+    if (!t.trim()) return Promise.resolve(fail('INTERNAL', 'say 的文本是空的'));
     // 用 M1 的 inspectChatText 判：它连"多行里藏一行 /op"也拦（bot.chat 里换行 = 连发多条）。
     // 不要自己写 startsWith('/') —— 那只挡第一行，等于把后门留着。
     const verdict = inspectChatText(t);
     if (!verdict.allowed) {
-        return fail('NO_PERMISSION', `聊天内容里不能有以 / 开头的行（${verdict.reason}），命令要走 command()`, { text: t });
+        return Promise.resolve(fail('NO_PERMISSION', `聊天内容里不能有以 / 开头的行（${verdict.reason}），命令要走 command()`, { text: t }));
     }
-    if (bot?.interrupt_code) return fail('INTERRUPTED', '被取消了');
+    if (bot?.interrupt_code) return Promise.resolve(fail('INTERRUPTED', '被取消了'));
     try {
         bot.chat(t);
-        return ok({ text: t });
+        return Promise.resolve(ok({ text: t }));
     } catch (e) {
-        return fail('INTERNAL', String(e?.message ?? e), { error: String(e?.message ?? e) });
+        return Promise.resolve(fail('INTERNAL', String(e?.message ?? e), { error: String(e?.message ?? e) }));
     }
 }
 
 /** 私聊（`bot.whisper`）。同样拒绝 `/` 开头的文本。 */
-export async function whisper(bot, user, text) {
+export function whisper(bot, user, text) {
     const t = typeof text === 'string' ? text : String(text ?? '');
-    if (!user) return fail('NO_TARGET', 'whisper 需要一个用户名');
-    if (!t.trim()) return fail('INTERNAL', 'whisper 的文本是空的');
+    if (!user) return Promise.resolve(fail('NO_TARGET', 'whisper 需要一个用户名'));
+    if (!t.trim()) return Promise.resolve(fail('INTERNAL', 'whisper 的文本是空的'));
     const verdict = inspectChatText(t);
     if (!verdict.allowed) {
-        return fail('NO_PERMISSION', `私聊内容里不能有以 / 开头的行（${verdict.reason}）`, { text: t, user });
+        return Promise.resolve(fail('NO_PERMISSION', `私聊内容里不能有以 / 开头的行（${verdict.reason}）`, { text: t, user }));
     }
-    if (bot?.interrupt_code) return fail('INTERRUPTED', '被取消了');
+    if (bot?.interrupt_code) return Promise.resolve(fail('INTERRUPTED', '被取消了'));
     try {
         if (typeof bot.whisper === 'function') bot.whisper(user, t);
         else bot.chat(`/msg ${user} ${t}`);
-        return ok({ user, text: t });
+        return Promise.resolve(ok({ user, text: t }));
     } catch (e) {
-        return fail('INTERNAL', String(e?.message ?? e), { error: String(e?.message ?? e) });
+        return Promise.resolve(fail('INTERNAL', String(e?.message ?? e), { error: String(e?.message ?? e) }));
     }
 }
 
@@ -148,11 +148,11 @@ export async function dismount(bot) {
 }
 
 /** 死亡后重生（`bot.respawn`）。 */
-export async function respawn(bot) {
+export function respawn(bot) {
     try {
         bot.respawn?.();
-        return ok({});
+        return Promise.resolve(ok({}));
     } catch (e) {
-        return fail('INTERNAL', String(e?.message ?? e), { error: String(e?.message ?? e) });
+        return Promise.resolve(fail('INTERNAL', String(e?.message ?? e), { error: String(e?.message ?? e) }));
     }
 }

@@ -401,7 +401,6 @@ export async function craft(bot, itemName, count = 1, opts = {}) {
     //   `lastData` 是最后一轮 `craftOnce` 的 data，里面已经有 `invBefore`/`invAfter`。
     return ok({
         craftedItem: itemName,
-        count: produced,
         want,
         got: produced,
         usedTable: !!table,

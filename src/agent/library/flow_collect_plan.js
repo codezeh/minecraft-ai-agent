@@ -302,16 +302,16 @@ export function makeHandlers(ctx = {}) {
             return (await withNav(bot, () => moveTo(bot, args.target, opts)))
                 ?? fail('BLOCKED', '导航被别的任务占用（moveTo 这一步没做成）', { retryable: true });
         },
-        digBlock: async (bot, args) => digBlock(bot, args.target),
-        collectDrops: async (bot, args) => {
+        digBlock: (bot, args) => Promise.resolve(digBlock(bot, args.target)),
+        collectDrops: (bot, args) => {
             const opts = { countFn, onStep: onEvent };
             // 只有调用方显式给了 baseCount 才传：否则让原子自己快照"本次调用前"的数量。
             // 传任务级基准会导致捡过 1 个之后，后续全部判成功而不再真捡（实测 bug）。
             if (Number.isFinite(baseCount)) opts.baseCount = baseCount;
-            return collectDrops(bot, args.origin, opts);
+            return Promise.resolve(collectDrops(bot, args.origin, opts));
         },
         // 备用：查询（暂时 plan 里没产出这类步骤，但保留扩展点）
-        query: async (bot, args) => query(bot, args.target),
+        query: (bot, args) => Promise.resolve(query(bot, args.target)),
     };
 }
 

@@ -34,8 +34,8 @@ export const DEFAULT_DIG_TIMEOUT = 10000;
 /**
  * 看向某个目标（转给 `atom_look.lookAt`，含后置 yaw/pitch 校验）。
  */
-export async function lookAt(bot, target, opts = {}) {
-    return _lookAt(bot, target, opts);
+export function lookAt(bot, target, opts = {}) {
+    return Promise.resolve(_lookAt(bot, target, opts));
 }
 
 /**
@@ -76,13 +76,13 @@ export async function setLook(bot, yaw, pitch, opts = {}) {
 }
 
 /** 挥一下手臂（`bot.swingArm`），纯表现，不改世界。 */
-export async function swing(bot, hand = 'right') {
-    if (bot?.interrupt_code) return fail('INTERRUPTED', '被取消了');
+export function swing(bot, hand = 'right') {
+    if (bot?.interrupt_code) return Promise.resolve(fail('INTERRUPTED', '被取消了'));
     try {
         bot.swingArm?.(hand);
-        return ok({ hand });
+        return Promise.resolve(ok({ hand }));
     } catch (e) {
-        return fail('INTERNAL', String(e?.message ?? e), { hand });
+        return Promise.resolve(fail('INTERNAL', String(e?.message ?? e), { hand }));
     }
 }
 
@@ -300,9 +300,9 @@ export async function holdDig(bot, block, opts = {}) {
 }
 
 /** 停止挖掘（`bot.stopDigging`）。不给目标也安全。 */
-export async function stopDig(bot) {
+export function stopDig(bot) {
     try { bot?.stopDigging?.(); } catch { /* ignore */ }
-    return ok({});
+    return Promise.resolve(ok({}));
 }
 
 /**
@@ -386,20 +386,20 @@ export async function useOnEntity(bot, entity) {
 }
 
 /** 使用手上的物品（`bot.activateItem`）：吃东西、拉弓、放桶。 */
-export async function useHeld(bot) {
-    if (bot?.interrupt_code) return fail('INTERRUPTED', '被取消了');
+export function useHeld(bot) {
+    if (bot?.interrupt_code) return Promise.resolve(fail('INTERRUPTED', '被取消了'));
     try {
         bot.activateItem?.();
-        return ok({ usedItem: bot.heldItem?.name ?? null });
+        return Promise.resolve(ok({ usedItem: bot.heldItem?.name ?? null }));
     } catch (e) {
-        return fail('INTERNAL', String(e?.message ?? e), { error: String(e?.message ?? e) });
+        return Promise.resolve(fail('INTERNAL', String(e?.message ?? e), { error: String(e?.message ?? e) }));
     }
 }
 
 /** 松开手上的物品（`bot.deactivateItem`）。 */
-export async function releaseUse(bot) {
+export function releaseUse(bot) {
     try { bot.deactivateItem?.(); } catch { /* ignore */ }
-    return ok({});
+    return Promise.resolve(ok({}));
 }
 
 /**
@@ -408,13 +408,13 @@ export async function releaseUse(bot) {
  * 与 `atom_attack.attackEntity`（打到死 + 后置校验）分工不同：
  * 那个是动作层，本原子是它的最底层输入。
  */
-export async function attackOnce(bot, entity) {
-    if (bot?.interrupt_code) return fail('INTERRUPTED', '被取消了');
-    if (!entity) return fail('NO_TARGET', 'attackOnce 需要一个实体');
+export function attackOnce(bot, entity) {
+    if (bot?.interrupt_code) return Promise.resolve(fail('INTERRUPTED', '被取消了'));
+    if (!entity) return Promise.resolve(fail('NO_TARGET', 'attackOnce 需要一个实体'));
     try {
         bot.attack(entity);
-        return ok({ entity: entity.name ?? null });
+        return Promise.resolve(ok({ entity: entity.name ?? null }));
     } catch (e) {
-        return fail('INTERNAL', String(e?.message ?? e), { error: String(e?.message ?? e) });
+        return Promise.resolve(fail('INTERNAL', String(e?.message ?? e), { error: String(e?.message ?? e) }));
     }
 }

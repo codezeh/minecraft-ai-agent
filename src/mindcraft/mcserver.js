@@ -9,7 +9,8 @@ import mc from 'minecraft-protocol';
  * @param {boolean} verbose - Whether to print output on connection errors.
  * @returns {Promise<Array>} - A Promise that resolves to an array of server info objects.
  */
-export async function serverInfo(ip, port, timeout = 1000, verbose = false) {
+export function serverInfo(ip, port, timeout = 1000, verbose = false) {
+    // 本来就是 Promise：不需要再包 Promise.resolve（去掉 async 后直接 return 即可）
     return new Promise((resolve) => {
 
         let timeoutId = setTimeout(() => {

@@ -89,14 +89,14 @@ export async function sleepInBed(bot, target, opts = {}) {
  *
  * @returns ActionResult ok(data:{sleeping:false, wasSleeping}) / INTERNAL
  */
-export async function wake(bot) {
-    if (bot?.interrupt_code) return fail('INTERRUPTED', '被取消了');
+export function wake(bot) {
+    if (bot?.interrupt_code) return Promise.resolve(fail('INTERRUPTED', '被取消了'));
     const wasSleeping = !!bot.isSleeping;
-    if (!wasSleeping) return ok({ sleeping: false, wasSleeping: false, already: true });
+    if (!wasSleeping) return Promise.resolve(ok({ sleeping: false, wasSleeping: false, already: true }));
     try {
         bot.wake?.();
     } catch (e) {
-        return fail('INTERNAL', String(e?.message ?? e), { error: String(e?.message ?? e) });
+        return Promise.resolve(fail('INTERNAL', String(e?.message ?? e), { error: String(e?.message ?? e) }));
     }
-    return ok({ sleeping: !!bot.isSleeping, wasSleeping: true });
+    return Promise.resolve(ok({ sleeping: !!bot.isSleeping, wasSleeping: true }));
 }

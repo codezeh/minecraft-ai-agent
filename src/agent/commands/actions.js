@@ -79,7 +79,7 @@ function runAsAction (actionFn, resume = false, timeout = -1, stopReason = null)
             return partial || `${actionLabel}: INTERRUPTED — 被打断了，没做完`;
         }
         return formatActionResult(actionLabel, code_return, result);
-    }
+    };
 
     return wrappedAction;
 }
@@ -156,7 +156,7 @@ export const actionsList = [
     {
         name: '!stfu',
         description: 'Stop all chatting and self prompting, but continue current action.',
-        perform: async function (agent) {
+        perform: function (agent) {
             agent.openChat('Shutting up.');
             agent.shutUp();
             return;
@@ -165,14 +165,14 @@ export const actionsList = [
     {
         name: '!restart',
         description: 'Restart the agent process.',
-        perform: async function (agent) {
+        perform: function (agent) {
             agent.cleanKill();
         }
     },
     {
         name: '!clearChat',
         description: 'Clear the chat history.',
-        perform: async function (agent) {
+        perform: function (agent) {
             agent.history.clear();
             return agent.name + "'s chat history was cleared, starting new conversation from scratch.";
         }
@@ -348,7 +348,7 @@ export const actionsList = [
         name: '!rememberHere',
         description: 'Save the current location with a given name.',
         params: {'name': { type: 'string', description: 'The name to remember the location as.' }},
-        perform: async function (agent, name) {
+        perform: function (agent, name) {
             const pos = agent.bot.entity.position;
             agent.memory_bank.rememberPlace(name, pos.x, pos.y, pos.z);
             return `Location saved as "${name}".`;
@@ -632,7 +632,7 @@ export const actionsList = [
             'mode_name': { type: 'string', description: 'The name of the mode to enable.' },
             'on': { type: 'boolean', description: 'Whether to enable or disable the mode.' }
         },
-        perform: async function (agent, mode_name, on) {
+        perform: function (agent, mode_name, on) {
             const modes = agent.bot.modes;
             if (!modes.exists(mode_name))
             return `Mode ${mode_name} does not exist.` + modes.getDocs();
@@ -648,7 +648,7 @@ export const actionsList = [
         params: {
             'selfPrompt': { type: 'string', description: 'The goal prompt.' },
         },
-        perform: async function (agent, prompt) {
+        perform: function (agent, prompt) {
             // ★ 2026-11-01（M1，08 §5）：记下这个目标是**谁**设的。
             // 自提示回合里模型发出的命令，等级按这个人算（executeCommand 的 author 从这里来），
             // 所以「先骗她设个目标、再靠自提示循环执行」这条提权路走不通。
@@ -664,7 +664,7 @@ export const actionsList = [
     {
         name: '!endGoal',
         description: 'Call when you have accomplished your goal. It will stop self-prompting and the current action. ',
-        perform: async function (agent) {
+        perform: function (agent) {
             agent.self_prompter.stop();
             return 'Self-prompting stopped.';
         }
@@ -696,7 +696,7 @@ export const actionsList = [
             'player_name': { type: 'string', description: 'The name of the player to send the message to.' },
             'message': { type: 'string', description: 'The message to send.' },
         },
-        perform: async function (agent, player_name, message) {
+        perform: function (agent, player_name, message) {
             if (!convoManager.isOtherAgent(player_name))
                 return player_name + ' is not a bot, cannot start conversation.';
             if (convoManager.inConversation() && !convoManager.inConversation(player_name)) 
@@ -712,7 +712,7 @@ export const actionsList = [
         params: {
             'player_name': { type: 'string', description: 'The name of the player to end the conversation with.' }
         },
-        perform: async function (agent, player_name) {
+        perform: function (agent, player_name) {
             if (!convoManager.inConversation(player_name))
                 return `Not in conversation with ${player_name}.`;
             convoManager.endConversation(player_name);
@@ -763,7 +763,7 @@ export const actionsList = [
         description: 'Digs down a specified distance. Will stop if it reaches lava, water, or a fall of >=4 blocks below the bot.',
         params: {'distance': { type: 'int', description: 'Distance to dig down', domain: [1, Number.MAX_SAFE_INTEGER] }},
         perform: runAsAction(async (agent, distance) => {
-            await skills.digDown(agent.bot, distance)
+            await skills.digDown(agent.bot, distance);
         })
     },
     {

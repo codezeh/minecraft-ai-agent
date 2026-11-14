@@ -708,7 +708,7 @@ export async function clearNearestFurnace(bot) {
 
     console.log('clearing furnace...');
     const furnace = await bot.openFurnace(furnaceBlock);
-    console.log('opened furnace...')
+    console.log('opened furnace...');
     // take the items out of the furnace
     let smelted_item, intput_item, fuel_item;
     if (furnace.outputItem())
@@ -717,7 +717,7 @@ export async function clearNearestFurnace(bot) {
         intput_item = await furnace.takeInput();
     if (furnace.fuelItem())
         fuel_item = await furnace.takeFuel();
-    console.log(smelted_item, intput_item, fuel_item)
+    console.log(smelted_item, intput_item, fuel_item);
     let smelted_name = smelted_item ? `${smelted_item.count} ${smelted_item.name}` : `0 smelted items`;
     let input_name = intput_item ? `${intput_item.count} ${intput_item.name}` : `0 input items`;
     let fuel_name = fuel_item ? `${fuel_item.count} ${fuel_item.name}` : `0 fuel items`;
@@ -769,14 +769,14 @@ export async function attackEntity(bot, entity, kill=true) {
         return false;
     }
     let pos = entity.position;
-    await equipHighestAttack(bot)
+    await equipHighestAttack(bot);
 
     if (!kill) {
         if (bot.entity.position.distanceTo(pos) > 5) {
-            console.log('moving to mob...')
+            console.log('moving to mob...');
             await goToPosition(bot, pos.x, pos.y, pos.z);
         }
-        console.log('attacking mob...')
+        console.log('attacking mob...');
         // 挥击 = 鼠标输入，走 atom_input_mouse（旧代码是裸 bot.attack，返回值本来也不用）
         await attackOnce(bot, entity);
     }
@@ -927,7 +927,7 @@ export async function collectBlock(bot, blockType, num=1, exclude=null) {
             }
             await bot.equip(bucket, 'hand');
         }
-        const itemId = bot.heldItem ? bot.heldItem.type : null
+        const itemId = bot.heldItem ? bot.heldItem.type : null;
         if (!block.canHarvest(itemId)) {
             log(bot, `Don't have right tools to harvest ${blockType}.`);
             log(bot, `MISSING_ITEM`);
@@ -1121,7 +1121,7 @@ export async function breakBlockAt(bot, x, y, z) {
             if (bot.tool && bot.tool.equipForBlock) {
                 await bot.tool.equipForBlock(block);
             }
-            const itemId = bot.heldItem ? bot.heldItem.type : null
+            const itemId = bot.heldItem ? bot.heldItem.type : null;
             if (!block.canHarvest(itemId)) {
                 log(bot, `Don't have right tools to break ${block.name}.`);
                 log(bot, `MISSING_ITEM`);
@@ -1280,7 +1280,7 @@ export async function placeBlock(bot, blockType, x, y, z, placeOn='bottom', dont
         'south': Vec3(0, 0, 1),
         'east': Vec3(1, 0, 0),
         'west': Vec3(-1, 0, 0),
-    }
+    };
     let dirs = [];
     if (placeOn === 'side') {
         dirs.push(dir_map['north'], dir_map['south'], dir_map['east'], dir_map['west']);
@@ -2000,7 +2000,7 @@ function startDoorInterval(bot) {
                 bot.entity.position.offset(0, 0, -1), 
                 bot.entity.position.offset(1, 0, 0),
                 bot.entity.position.offset(-1, 0, 0),
-            ]
+            ];
             let elevated_positions = positions.map(position => position.offset(0, 1, 0));
             positions.push(...elevated_positions);
             positions.push(bot.entity.position.offset(0, 2, 0)); // above head
@@ -2971,7 +2971,7 @@ export async function goToSurface(bot) {
             continue;
         }
         await goToPosition(bot, block.position.x, block.position.y + 1, block.position.z, 0); // this will probably work most of the time but a custom mining and towering up implementation could be added if needed
-        log(bot, `Going to the surface at y=${y+1}.`);``
+        log(bot, `Going to the surface at y=${y+1}.`);
         return true;
     }
     return false;
@@ -3062,7 +3062,7 @@ export async function useToolOn(bot, toolName, targetName) {
         return blockInView && 
             !blockInView.position.equals(block.position) && 
             blockInView.position.distanceTo(headPos) < block.position.distanceTo(headPos);
-    }
+    };
     const blockInView = bot.blockAtCursor(5);
     if (viewBlocked()) {
         log(bot, `Block ${blockInView.name} is in the way, moving closer...`);
@@ -3465,7 +3465,7 @@ export async function fillAreaSafely(bot, blockType, x1, y1, z1, x2, y2, z2) {
     return stats;
 }
 
-export async function findFlatBuildingSpot(bot, width = 5, depth = 5, height = 2, radius = 12) {
+export function findFlatBuildingSpot(bot, width = 5, depth = 5, height = 2, radius = 12) {
     /**
      * Find a clear, flat place to build a house without having to clear anything.
      * Scans outward from the bot and returns the first spot where EVERY position the house
@@ -3524,7 +3524,7 @@ export async function findFlatBuildingSpot(bot, width = 5, depth = 5, height = 2
     } else {
         log(bot, `No clear ${width}x${depth} building spot within ${radius} blocks. Walk somewhere flatter instead of breaking blocks.`);
     }
-    return best;
+    return Promise.resolve(best);
 }
 
 export async function findBuildingSite(bot, size = 50, searchRadius = 40) {
@@ -3886,7 +3886,7 @@ export async function buildHouse(bot, blockType, x, y, z, width, depth, height) 
 // 新增能力（第十轮）
 // ===========================================================================
 
-export async function surveyInventory(bot) {
+export function surveyInventory(bot) {
     /**
      * Gives a complete picture of what the bot is carrying, grouped so it is easy to reason about.
      * Use this BEFORE planning any multi-step task: it tells you what you can build, what you must
@@ -3941,7 +3941,7 @@ export async function surveyInventory(bot) {
         `Planks: ${planksCount}. Chest in bag: ${result.hasChest}.`);
     if (Object.keys(materials).length) log(bot, `Materials: ${Object.entries(materials).map(([k, v]) => `${k}x${v}`).join(', ')}`);
     if (junk.length) log(bot, `Small junk stacks (candidates to stash): ${junk.join(', ')}`);
-    return result;
+    return Promise.resolve(result);
 }
 
 export async function makeRoomForBot(bot, needed = 2) {
@@ -4406,7 +4406,7 @@ import { logLine } from './outcome.js';
 /**
  * 在脚下附近找一个能放箱子的空位（侧后方优先，不挡路）。
  */
-export async function setupStorage(bot, x = null, y = null, z = null) {
+export function setupStorage(bot, x = null, y = null, z = null) {
     /**
      * Mark a place as the bot's main storage area and remember it permanently.
      * After this, skills.createStorageChests() builds the labelled chests there and
@@ -4425,7 +4425,7 @@ export async function setupStorage(bot, x = null, y = null, z = null) {
     };
     landmarks.rememberStorageArea(bot, area, 'main_storage');
     log(bot, `Storage area set at (${area.x},${area.y},${area.z}). Remembered permanently.`);
-    return { ok: true, area };
+    return Promise.resolve({ ok: true, area });
 }
 
 export async function createStorageChests(bot, options = {}) {
@@ -4696,7 +4696,7 @@ function itemDurabilityLeft(item) {
     return Math.max(0, item.maxDurability - used);
 }
 
-export async function checkLoadout(bot) {
+export function checkLoadout(bot) {
     /**
      * Health check before starting a long job: is the tool good enough, is there food,
      * is the inventory close to full. Call this BEFORE mining, chopping or building -
@@ -4764,7 +4764,7 @@ export async function checkLoadout(bot) {
         `HP=${Math.round(bot.health)}/${Math.round(bot.food)}`);
     if (warnings.length) log(bot, `Warnings: ${warnings.join(' | ')}`);
 
-    return { tools, food, freeSlots, health: bot.health, hunger: bot.food, warnings };
+    return Promise.resolve({ tools, food, freeSlots, health: bot.health, hunger: bot.food, warnings });
 }
 
 export async function planMaterials(bot, required = {}) {
@@ -5083,7 +5083,7 @@ async function placeChestFacing(bot, x, y, z, facing) {
 // 这样某一步失败时，能立刻看出是"选不到地"、"房间没建"还是"箱子没摆"。
 // ===========================================================================
 
-export async function findStorageSite(bot, options = {}) {
+export function findStorageSite(bot, options = {}) {
 /**
  * 第 1 步：选一块能建 9x9 仓库的地方。只读世界，不改任何方块。
  * 判据：地面高差 ≤1（忽略树叶/花草）、上方净空足够、附近没有水/岩浆。
@@ -5127,7 +5127,7 @@ export async function findStorageSite(bot, options = {}) {
 
     if (!cands.length) {
         log(bot, `No suitable site found within 56 blocks (need a flat ${OUT}x${OUT} area). Move somewhere flatter.`);
-        return { ok: false, reason: 'no_flat_site' };
+        return Promise.resolve({ ok: false, reason: 'no_flat_site' });
     }
     cands.sort((a, b) => a.score - b.score);
     const best = cands[0];
@@ -5135,7 +5135,7 @@ export async function findStorageSite(bot, options = {}) {
 
     log(bot, `Best site: (${best.x},${best.z}) floor y=${best.floorY}, ${best.dist} blocks away, ` +
         `${cands.length} candidate(s) evaluated, wet samples=${best.wet}.`);
-    return { ok: true, center: { x: best.x, z: best.z }, floorY: best.floorY, warnings, candidates: cands.length };
+    return Promise.resolve({ ok: true, center: { x: best.x, z: best.z }, floorY: best.floorY, warnings, candidates: cands.length });
 }
 
 export async function buildStorageRoom(bot, options = {}) {
@@ -5480,7 +5480,7 @@ export async function verifyChest(bot, chestPos = null) {
     return { ok: true, pos: target, contents, changed, category: old?.category || null };
 }
 
-export async function markDanger(bot, x = null, y = null, z = null, reason = 'unknown', radius = 8) {
+export function markDanger(bot, x = null, y = null, z = null, reason = 'unknown', radius = 8) {
     /**
      * Remember that a place is dangerous (lava, a mob pit, a cliff, water you drowned in).
      * Once recorded, skills.isSafeHere() will warn about it and skills.recoverDeathItems()
@@ -5510,7 +5510,7 @@ export async function markDanger(bot, x = null, y = null, z = null, reason = 'un
         if (reason && reason !== 'unknown') near.reason = reason;
         store.writeStore(bot, 'dangers', list);
         log(bot, `Danger area near (${near.x},${near.y},${near.z}) recorded ${near.hits} time(s): ${near.reason}.`);
-        return { ok: true, entry: near, repeated: true };
+        return Promise.resolve({ ok: true, entry: near, repeated: true });
     }
 
     const entry = { ...pos, radius, reason, hits: 1, lastHit: Date.now() };
@@ -5518,10 +5518,10 @@ export async function markDanger(bot, x = null, y = null, z = null, reason = 'un
     // 只保留最近 32 条，避免无限增长
     store.writeStore(bot, 'dangers', list.slice(-32));
     log(bot, `Marked danger at (${pos.x},${pos.y},${pos.z}) r=${radius}: ${reason}.`);
-    return { ok: true, entry, repeated: false };
+    return Promise.resolve({ ok: true, entry, repeated: false });
 }
 
-export async function isSafeHere(bot, x = null, y = null, z = null) {
+export function isSafeHere(bot, x = null, y = null, z = null) {
     /**
      * Check whether a place is safe to work in: looks for remembered danger zones,
      * lava/water right next to the spot, and **all** hostile mobs within 12 blocks
@@ -5607,10 +5607,10 @@ export async function isSafeHere(bot, x = null, y = null, z = null) {
     log(bot, safe
         ? `(${pos.x},${pos.y},${pos.z}) looks safe.`
         : `(${pos.x},${pos.y},${pos.z}) NOT safe: ${reasons.join('; ')}.`);
-    return { safe, reasons, dangers: hitDangers, hazards: hitHazards, liquids, nearHazards, hostiles, pos };
+    return Promise.resolve({ safe, reasons, dangers: hitDangers, hazards: hitHazards, liquids, nearHazards, hostiles, pos });
 }
 
-export async function recordTaskProgress(bot, taskId, total, done, note = '') {
+export function recordTaskProgress(bot, taskId, total, done, note = '') {
     /**
      * Save how far a long job has got, so it can be resumed after a restart or interruption.
      * Use it inside long loops: building 3784 blocks, levelling a 50x50 area, mining a vein.
@@ -5634,10 +5634,10 @@ export async function recordTaskProgress(bot, taskId, total, done, note = '') {
     store.writeStore(bot, 'tasks', tasks);
     const pct = tasks[taskId].total > 0 ? Math.round(tasks[taskId].done / tasks[taskId].total * 100) : 0;
     log(bot, `Task "${taskId}" progress saved: ${tasks[taskId].done}/${tasks[taskId].total} (${pct}%).`);
-    return { ok: true, task: tasks[taskId] };
+    return Promise.resolve({ ok: true, task: tasks[taskId] });
 }
 
-export async function resumeTask(bot, taskId = null) {
+export function resumeTask(bot, taskId = null) {
     /**
      * Read back how far a long job had got. Call this after a restart to continue where
      * you stopped instead of starting over. With no taskId it lists every unfinished task.
@@ -5656,25 +5656,25 @@ export async function resumeTask(bot, taskId = null) {
     if (!taskId) {
         if (!unfinished.length) {
             log(bot, 'No unfinished tasks recorded.');
-            return { found: false, task: null, remaining: 0, unfinished: [] };
+            return Promise.resolve({ found: false, task: null, remaining: 0, unfinished: [] });
         }
         log(bot, `Unfinished tasks: ${unfinished.map(t => `${t.id} ${t.done}/${t.total}`).join('; ')}`);
-        return { found: true, task: null, remaining: 0, unfinished };
+        return Promise.resolve({ found: true, task: null, remaining: 0, unfinished });
     }
 
     const t = tasks[taskId];
     if (!t) {
         log(bot, `No task recorded under "${taskId}".`);
-        return { found: false, task: null, remaining: 0, unfinished };
+        return Promise.resolve({ found: false, task: null, remaining: 0, unfinished });
     }
     const remaining = Math.max(0, t.total - t.done);
     const pct = t.total > 0 ? Math.round(t.done / t.total * 100) : 0;
     log(bot, `Task "${taskId}": ${t.done}/${t.total} done (${pct}%), ${remaining} left` +
         (t.note ? `, note: ${t.note}` : '') + '.');
-    return { found: true, task: t, remaining, unfinished };
+    return Promise.resolve({ found: true, task: t, remaining, unfinished });
 }
 
-export async function clearTask(bot, taskId) {
+export function clearTask(bot, taskId) {
     /**
      * Remove a finished or abandoned job from the progress list.
      * @param {MinecraftBot} bot, reference to the minecraft bot.
@@ -5686,12 +5686,12 @@ export async function clearTask(bot, taskId) {
     const tasks = store.readStore(bot, 'tasks') || {};
     if (!tasks[taskId]) {
         log(bot, `No task named "${taskId}".`);
-        return { ok: false, removed: false };
+        return Promise.resolve({ ok: false, removed: false });
     }
     delete tasks[taskId];
     store.writeStore(bot, 'tasks', tasks);
     log(bot, `Cleared task "${taskId}".`);
-    return { ok: true, removed: true };
+    return Promise.resolve({ ok: true, removed: true });
 }
 
 /**
@@ -6122,10 +6122,10 @@ export async function digTunnel(bot, dx, dz, steps, opts = {}) {
         deadlineMs,
         onStep: (e) => { if (e?.type === 'step-failed') onEvent({ type: 'tunnel-step-failed', ...e }); },
         handlers: {
-            tunnelStep: async (b) => {
+            tunnelStep: (b) => {
                 // 每步重新算安全范围（她可能已经移动了）
                 const zone = computeSafeZone(b, { radius: 4, up: 3, down: 3 });
-                return tunnelStep(b, { dx, dz }, { zone, onEvent });
+                return Promise.resolve(tunnelStep(b, { dx, dz }, { zone, onEvent }));
             },
         },
     });

@@ -68,8 +68,8 @@ export class ActionManager {
         this._retiredOpId = null;
     }
 
-    async resumeAction(actionFn, timeout) {
-        return this._executeResume(actionFn, timeout);
+    resumeAction(actionFn, timeout) {
+        return Promise.resolve(this._executeResume(actionFn, timeout));
     }
 
     /**
@@ -78,11 +78,11 @@ export class ActionManager {
      * @param {{timeout?:number, resume?:boolean, stopReason?:string}} [opts]
      *   stopReason：这一轮要打断上一轮时用的原因（07 §4）。默认 brief（即时命令 / 反射）。
      */
-    async runAction(actionLabel, actionFn, { timeout, resume = false, stopReason = DEFAULT_STOP_REASON } = {}) {
+    runAction(actionLabel, actionFn, { timeout, resume = false, stopReason = DEFAULT_STOP_REASON } = {}) {
         if (resume) {
-            return this._executeResume(actionLabel, actionFn, timeout, stopReason);
+            return Promise.resolve(this._executeResume(actionLabel, actionFn, timeout, stopReason));
         } else {
-            return this._executeAction(actionLabel, actionFn, timeout, stopReason);
+            return Promise.resolve(this._executeAction(actionLabel, actionFn, timeout, stopReason));
         }
     }
 

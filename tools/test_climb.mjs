@@ -6,7 +6,9 @@
 //   3) 原子：atom_climb 的 climbableUp / climbableDown 能正确算出可爬格数
 //
 // 不依赖真实世界（用合成库），保证库一清空也不会误报。
-import { mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { plan3D } from '../src/agent/library/path_3d.js';
 import { saveSurfaces, classifyBlock, columnSurfaces, T } from '../src/agent/library/terrain3d.js';
 import { isClimbableName, climbableUp, climbableDown } from '../src/agent/library/act_climb.js';
@@ -56,7 +58,7 @@ console.log('=== 1) 方块分类 ===');
 // ---------- 2) 规划：竖直藤蔓柱 ----------
 console.log('\n=== 2) 规划：竖直藤蔓柱 ===');
 {
-    const dir = 'C:/Users/zeh/AppData/Local/Temp/climb-test-' + Date.now();
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'climb-test-'));   // ★ R10-t6：原 Date.now() 会并行撞车
     mkdirSync(dir, { recursive: true });
 
     // 造场景：地面 y=50 的平台，x=5 那一条是藤蔓柱（y=51..55）
@@ -142,7 +144,7 @@ console.log('\n=== 3) 原子：isClimbableName ===');
 // ---------- 4) 回归：没藤蔓时行为不变 ----------
 console.log('\n=== 4) 回归：普通地形不受影响 ===');
 {
-    const dir = 'C:/Users/zeh/AppData/Local/Temp/climb-plain-' + Date.now();
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'climb-plain-'));  // ★ R10-t6
     mkdirSync(dir, { recursive: true });
     const cells = [];
     for (let x = 0; x < 20; x++) for (let z = 0; z < 20; z++) cells.push({ x, z, y: 64, t: T.SOLID });
@@ -158,7 +160,7 @@ console.log('\n=== 4) 回归：普通地形不受影响 ===');
 // ---------- 5) 回归：过水不许规划成"潜到水底走" ----------
 console.log('\n=== 5) 回归：水面路径不能潜底 ===');
 {
-    const dir = 'C:/Users/zeh/AppData/Local/Temp/water-path-' + Date.now();
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'water-path-'));   // ★ R10-t6
     mkdirSync(dir, { recursive: true });
     // 造一条水沟：y=62 水面（连续 20 格），y=58 水下地面。两侧 y=62 是陆地。
     // 她应该"浮着走水面"，绝不该潜到 y=58 走。

@@ -101,8 +101,8 @@ export class SkillLibrary {
         this.docReport = reportSkillDocs(skillDocs);
     }
 
-    async getAllSkillDocs() {
-        return this.skill_docs;
+    getAllSkillDocs() {
+        return Promise.resolve(this.skill_docs);
     }
 
     /** 全量技能目录：name + 一句话说明。给模型判断「有没有现成函数可用」。 */

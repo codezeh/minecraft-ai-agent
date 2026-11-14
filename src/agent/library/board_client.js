@@ -579,12 +579,12 @@ export class BoardClient {
     }
 
     /** 存断点。 */
-    async checkpoint(id, checkpoint) {
+    checkpoint(id, checkpoint) {
         const payload = { id: String(id), checkpoint };
         // ★ BOARD-003：迟到 checkpoint 不得修改新尝试字段
         const seq = this._attemptOf(id);
         if (seq !== undefined) payload.attemptSeq = seq;
-        return this._call('board:checkpoint', payload);
+        return Promise.resolve(this._call('board:checkpoint', payload));
     }
 
     /** 回报结果（完成与否由 store 判）。 */
@@ -637,8 +637,8 @@ export class BoardClient {
         return r;
     }
 
-    async release(id, keys = null) {
-        return this._call('board:release', { id: String(id), owner: this.name, keys });
+    release(id, keys = null) {
+        return Promise.resolve(this._call('board:release', { id: String(id), owner: this.name, keys }));
     }
 
     /**
@@ -657,8 +657,8 @@ export class BoardClient {
         return this.update(key, { lease_owner: null, lease_until: null });
     }
     /** 这张单持有哪些预约（诊断）。 */
-    async claims(id = null) {
-        return this._call('board:claims', id ? { id: String(id) } : {});
+    claims(id = null) {
+        return Promise.resolve(this._call('board:claims', id ? { id: String(id) } : {}));
     }
 
     /** 读断点（makeCtx 的 ctx.checkpoint）。 */
@@ -668,22 +668,22 @@ export class BoardClient {
     }
 
     /** 存断点（makeCtx 的 ctx.save）。 */
-    async saveCheckpoint(id, key, value) {
-        return this._call('board:save-checkpoint', { id: String(id), key, value });
+    saveCheckpoint(id, key, value) {
+        return Promise.resolve(this._call('board:save-checkpoint', { id: String(id), key, value }));
     }
 
     // ── B4：共享数据（06 §9.3）地标 / 危险点 / 箱子内容 ────────────────
 
-    async sharedPut(kind, key, value) {
-        return this._call('board:shared-put', { kind, key, value, owner: this.name });
+    sharedPut(kind, key, value) {
+        return Promise.resolve(this._call('board:shared-put', { kind, key, value, owner: this.name }));
     }
 
-    async sharedList(kind = null) {
-        return this._call('board:shared-list', kind ? { kind } : {});
+    sharedList(kind = null) {
+        return Promise.resolve(this._call('board:shared-list', kind ? { kind } : {}));
     }
 
-    async sharedGet(kind, key) {
-        return this._call('board:shared-get', { kind, key });
+    sharedGet(kind, key) {
+        return Promise.resolve(this._call('board:shared-get', { kind, key }));
     }
 
     /**
@@ -696,17 +696,17 @@ export class BoardClient {
      * @param {object} delta `{ oak_log: +5, stone: -3 }`
      * @param {{x:number,y:number,z:number}|null} [pos] 首次写入时用来种下坐标
      */
-    async sharedMerge(key, delta, pos = null) {
-        return this._call('board:shared-merge', { key, delta, pos, owner: this.name });
+    sharedMerge(key, delta, pos = null) {
+        return Promise.resolve(this._call('board:shared-merge', { key, delta, pos, owner: this.name }));
     }
 
-    async sharedDel(kind, key) {
-        return this._call('board:shared-del', { kind, key });
+    sharedDel(kind, key) {
+        return Promise.resolve(this._call('board:shared-del', { kind, key }));
     }
 
     /** ★ B4 验收核心：不开箱就知道哪个箱子有某物品。 */
-    async sharedFindItem(item, minCount = 1) {
-        return this._call('board:shared-find-item', { item, minCount });
+    sharedFindItem(item, minCount = 1) {
+        return Promise.resolve(this._call('board:shared-find-item', { item, minCount }));
     }
 
     /** 是否连上过（诊断用）。 */

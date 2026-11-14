@@ -249,9 +249,20 @@ function makeProc(name, { dieOn = 'SIGINT' } = {}) {
         return c;
     };
     p.start();
-    await new Promise((r) => setTimeout(r, 20));
+    // ★ R10-t6：这里原来 `await new Promise((r) => setTimeout(r, 20))`，
+    //   等于假设"0ms 排的那个 error 事件一定在 20ms 内跑完"。CPU 被别的测试抢走时不成立
+    //   （与 board_scheduler_unit ⑩-③ 同一族抖动）。改成**有界轮询等事实**：
+    //   断言本身一个字没动，只是不再拿固定的墙钟时长当"事件必然已发生"的证据。
+    const spawnErrWaited = await (async () => {
+        const t0 = Date.now();
+        while (Date.now() - t0 < 3000) {
+            if (p.running === false) return true;
+            await new Promise((r) => setTimeout(r, 5));
+        }
+        return false;
+    })();
     check('B5 spawn 失败后 running=false（原来永远是 true ⇒ start/stop/forceRestart 全都以为它还在跑）',
-        p.running === false);
+        p.running === false && spawnErrWaited);
     const again = p.start();
     check('B5b 失败之后可以重新拉起（不会永久卡在"以为在跑"）', again === true && kids.length === 2);
     kids[1].emit('exit', 0, null);

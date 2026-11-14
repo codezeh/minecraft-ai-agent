@@ -1,9 +1,9 @@
 // 控制层（M2，08 §2）：有任务单在跑或排队时不催模型
 import { jobsBusy } from './library/control.js';
 
-const STOPPED = 0
-const ACTIVE = 1
-const PAUSED = 2
+const STOPPED = 0;
+const ACTIVE = 1;
+const PAUSED = 2;
 
 /**
  * ★ R4 §7-③：目标循环**连续**抛错多少次才认定"真的坏了"并停下状态。
@@ -78,7 +78,7 @@ export class SelfPrompter {
             console.warn('Self-prompt loop is already active. Ignoring request.');
             return;
         }
-        console.log('starting self-prompt loop')
+        console.log('starting self-prompt loop');
         this.loop_active = true;
         let no_command_count = 0;
         const MAX_NO_COMMAND = 3;
@@ -132,7 +132,7 @@ export class SelfPrompter {
                 try { this.agent.openChat?.(out)?.catch?.(() => {}); } catch { /* 播报失败不影响停循环 */ }
             }
         } finally {
-            console.log('self prompt loop stopped')
+            console.log('self prompt loop stopped');
             this.loop_active = false;
             this.interrupt = false;
         }
@@ -168,7 +168,7 @@ export class SelfPrompter {
         // you can call this without await if you don't need to wait for it to finish
         if (this.interrupt)
             return;
-        console.log('stopping self-prompt loop')
+        console.log('stopping self-prompt loop');
         this.interrupt = true;
         while (this.loop_active) {
             await new Promise(r => setTimeout(r, 500));

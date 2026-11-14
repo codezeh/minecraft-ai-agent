@@ -28,7 +28,7 @@
         "mineflayer-schem": "^1.5.2",
         "node-canvas-webgl": "^0.3.0",
         "open": "^10.2.0",
-        "openai": "^4.4.0",
+        "openai": "^4.104.0",
         "prismarine-item": "^1.15.0",
         "prismarine-schematic": "^1.3.0",
         "prismarine-viewer": "^1.32.0",
@@ -38,11 +38,18 @@
         "socket.io-client": "^4.7.2",
         "three": "^0.128.0",
         "vec3": "^0.1.10",
-        "yargs": "^17.7.2"
+        "yargs": "^17.7.2",
+        "zod": "^4.6.7"
     },
     "overrides": {
         "canvas": "^3.1.0",
-        "gl": "^8.1.6"
+        "gl": "^8.1.6",
+        "tar": "^7.5.23",
+        "glob": "^14.0.6",
+        "openai": {
+            "zod": "^4.6.7"
+        },
+        "uuid": "^11.1.1"
     },
     "scripts": {
         "//postinstall": "R5-007（2026-11-08）：patch-package 之后必须复验 patches/ 还在 —— 缺目录时 patch-package 只打印 No patch files found 就 EXIT 0，等于静默跳过全部补丁（含 mineflayer 4.39.0 的 BUG-001 前提）。",

@@ -260,7 +260,7 @@ export async function runEscape(bot, plan, opts = {}) {
  *
  * @returns ActionResult（同 runEscape；code 可区分 BLOCKED / NO_ITEM / STUCK / INTERRUPTED）
  */
-export async function escapeUp(bot, opts = {}) {
+export function escapeUp(bot, opts = {}) {
     const { onEvent = () => { }, targetY = null, maxBlocks = 24 } = opts;
     const plan = planEscape(bot, { targetY, maxBlocks });
     onEvent({
@@ -269,12 +269,12 @@ export async function escapeUp(bot, opts = {}) {
     });
 
     if (!plan.ok) {
-        return fail(plan.code, plan.message, { ...plan.data, doneSteps: 0, step: 0 });
+        return Promise.resolve(fail(plan.code, plan.message, { ...plan.data, doneSteps: 0, step: 0 }));
     }
     if (!plan.data.steps.length) {
         // 已经够高：不是失败
-        return ok({ doneSteps: 0, step: 0, fromY: plan.data.fromY, toY: bot.entity.position.y, climbed: 0, failed: [] });
+        return Promise.resolve(ok({ doneSteps: 0, step: 0, fromY: plan.data.fromY, toY: bot.entity.position.y, climbed: 0, failed: [] }));
     }
     // 把 targetY 传下去：runEscape 现在自己按层重规划，必须知道要挖到哪
-    return runEscape(bot, plan, { onEvent, targetY, maxLayers: maxBlocks });
+    return Promise.resolve(runEscape(bot, plan, { onEvent, targetY, maxLayers: maxBlocks }));
 }

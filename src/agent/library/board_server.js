@@ -145,6 +145,9 @@ export function validateAddFields(job) {
     }
     if (job.assignee != null) {
         const a = String(job.assignee).trim();
+        // 这里**故意**匹配控制字符：assignee 要挡住「粘贴时带了换行/\u0000」这类脏值，
+        // 不是手滑写坏了正则 → 就地 disable，不改成 new RegExp 绕门禁。
+        // eslint-disable-next-line no-control-regex
         if (!a || a.length > 64 || /[\s\u0000-\u001f]/.test(a)) {
             return { ok: false, reason: `assignee 不合法（收到 ${JSON.stringify(job.assignee)}）` };
         }

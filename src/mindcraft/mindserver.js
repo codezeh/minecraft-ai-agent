@@ -3,7 +3,14 @@ import express from 'express';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import * as mindcraft from './mindcraft.js';
+// ★★ R10 环拆解（第 5 条既有环）：**不再 import mindcraft.js**。
+//   原状：mindcraft.js → mindserver.js（要 createMindServer/registerAgent/token 那几个），
+//   而 mindserver.js → mindcraft.js（面板的 create/start/stop/destroy/shutdown 要落到进程表）。
+//   这一对是**真实运行时需要**（控制面确实要指挥进程表），所以不能靠下沉原语解决；
+//   正确手法是**依赖注入**：谁组装谁传入 —— `mindcraft.js` 是唯一的组装点，它调
+//   createMindServer(host, port, 自己的 agent 控制面)，mindserver 只认这个参数。
+//   另一种写法是"运行时注册 provider"（createMindServer 里 setAgentOps(...)），
+//   那种写法会在"只起了 mindserver、没人注册"的场景下**静默失效**（R9 已踩过），禁止。
 import * as procCtrl from './proc_control.js';
 import { allowLocalOnly } from './local_only.js';
 // 第一轮审查 第1条 ①②：握手 token 门 + set-agent-settings 字段白名单（见 auth_gate.js 顶部说明）
@@ -627,15 +634,50 @@ function agentNameOfSocket(socket) {
 }
 
 /**
+ * ★ R10：agent 控制面的**默认实现**（没有注入时用它）。
+ *
+ * 谁会走到这里：只起了 mindserver、**没有** mindcraft 进程监管者的场景 ——
+ * 例如 tools/ 下的 live 冒烟脚本（它们只验 socket/HTTP 协议，不建 bot）。
+ * 明确回答"这个进程里没有监管者"，而不是让面板点了没反应或者抛 undefined 崩溃。
+ *
+ * 注意 `shutdownAndWait` **有真实实现**：关服这件事不依赖有没有 bot（没有 bot 就当"立刻退"），
+ * 否则 `shutdown` 事件 + SIGINT 在独立 mindserver 下会静默变成"不退出"。
+ */
+const NO_AGENT_SUPERVISOR = {
+    __noSupervisor: true,
+    getAgentProcess: () => undefined,
+    // 这几个不用 `async`：它们体内没有 await（eslint require-await），
+    // 而调用点一律 `await`，所以同步返回与返回 Promise 的用法完全等价。
+    createAgent: () => ({
+        success: false,
+        error: '这个进程里没有 agent 监管者（mindserver 是独立启动的）：请用 main.js/启动面板起控制面',
+    }),
+    destroyAgent: () => ({
+        ok: false, removed: false, exited: true, reason: 'no-supervisor',
+    }),
+    startAgent: () => ({ started: false, exited: true, reason: 'no-supervisor' }),
+    stopAgent: () => ({ exited: true, sent: false, reason: 'no-supervisor' }),
+    shutdownAndWait: ({ exitAfter = true } = {}) => {
+        if (exitAfter) {
+            console.log('Exiting MindServer（本进程没有 agent 监管者，无需等子进程）');
+            process.exit(0);
+        }
+        return [];
+    },
+};
+
+/**
  * ★ R6 #72：注册项是不是"已经没有进程、也没有通道"的残留（子进程自杀只删 agent_processes）。
  * 判据全取服务端状态（通道 + 进程表），不信客户端。
+ *
+ * R10：`supervisor` 由调用方传入（原来是模块级 import 的 mindcraft 命名空间）。
  */
-function isStaleAgentConn(name) {
+function isStaleAgentConn(name, supervisor) {
     const conn = agent_connections[name];
     if (!conn) return false;
     if (conn.socket) return false;                              // 还有通道 ⇒ 活的
     try {
-        if (mindcraft.getAgentProcess?.(name)) return false;    // 进程表里还有 ⇒ 只是没连上
+        if (supervisor?.getAgentProcess?.(name)) return false;   // 进程表里还有 ⇒ 只是没连上
     } catch { /* 取不到就当"没有进程" */ }
     return true;
 }
@@ -1585,7 +1627,23 @@ function attachConfigApi(app) {
     app.use('/api/config', router);
 }
 
-export function createMindServer(host_public = false, port = 8080) {
+/**
+ * 起控制面（express + socket.io + 任务板）。
+ *
+ * @param {boolean} host_public
+ * @param {number} port
+ * @param {object} [mindcraft] **agent 控制面**（依赖注入，R10）。传给它的这个对象上要有
+ *   createAgent / destroyAgent / startAgent / stopAgent / shutdownAndWait / getAgentProcess。
+ *   唯一的生产注入点是 `src/mindcraft/mindcraft.js`（它拥有进程表）；
+ *   独立起 mindserver 的场景（tools/ 冒烟）不传，走 NO_AGENT_SUPERVISOR。
+ *
+ *   为什么用参数而不是 `import * as mindcraft from './mindcraft.js'`：
+ *   那会让 mindcraft → mindserver（建服务、签 token）与 mindserver → mindcraft（指挥进程）
+ *   互指成环。参数化之后依赖是单向的：mindcraft → mindserver，mindserver 谁都不认识。
+ *   名字仍然叫 `mindcraft`，是刻意的 —— 它是"那个东西"的唯一真相，
+ *   改名会把几十处调用点（连同守着它们的既有单测）变成一次纯噪声重构。
+ */
+export function createMindServer(host_public = false, port = 8080, mindcraft = NO_AGENT_SUPERVISOR) {
     const app = express();
     server = http.createServer(app);
 
@@ -1870,8 +1928,13 @@ export function createMindServer(host_public = false, port = 8080) {
         return null;
     }
 
-    /** 带"同 key 合并 + 缓存 + 并发上限 + 硬超时 + finally"的取图入口。 */
-    async function getTexture(itemName, candidates) {
+    /**
+     * 带"同 key 合并 + 缓存 + 并发上限 + 硬超时 + finally"的取图入口。
+     *
+     * 不用 `async`：函数体本身没有 await（等待都在下面那个 task IIFE 里），
+     * 它返回的就是 task 这个 Promise；调用点都 `await`，语义与之前一样。
+     */
+    function getTexture(itemName, candidates) {
         const key = `${candidates.join('|')}:${itemName}`;
         if (TEX_CACHE.has(key)) return TEX_CACHE.get(key);
         if (TEX_INFLIGHT.has(key)) return TEX_INFLIGHT.get(key);      // ① 合并
@@ -2458,7 +2521,7 @@ export function createMindServer(host_public = false, port = 8080) {
                     //   原来只在 destroy-agent 成功时删表，而子进程自杀走的是 unregister → destroyAgent
                     //   （mindcraft 只管 agent_processes）⇒ agent_connections 里留下**永久**条目：
                     //   面板显示"还在"、同名 create-agent 被永久拒（Agent already exists）。
-                    if (isStaleAgentConn(settings.profile.name)) {
+                    if (isStaleAgentConn(settings.profile.name, mindcraft)) {
                         console.warn(`[mindserver] create-agent：${settings.profile.name} 的注册项是残留`
                             + '（无进程、无通道），先摘掉再重建');
                         forgetAgentConn(settings.profile.name);

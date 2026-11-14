@@ -136,10 +136,10 @@ export async function pressKey(bot, key, ms = 200, opts = {}) {
 }
 
 /** 冲刺键（`setControlState('sprint', on)`）。 */
-export async function setSprint(bot, on = true) {
-    if (bot?.interrupt_code) return fail('INTERRUPTED', '被取消了');
+export function setSprint(bot, on = true) {
+    if (bot?.interrupt_code) return Promise.resolve(fail('INTERRUPTED', '被取消了'));
     setKey(bot, 'sprint', !!on);
-    return ok({ sprint: !!on });
+    return Promise.resolve(ok({ sprint: !!on }));
 }
 
 /**
@@ -148,10 +148,10 @@ export async function setSprint(bot, on = true) {
  * 注意：**水里下沉不需要 sneak**（重力 + 阻尼就够了，见 executor 潜水那段实测），
  * 这里的 sneak 只用来限制水平漂移速度。
  */
-export async function setSneak(bot, on = true) {
-    if (bot?.interrupt_code) return fail('INTERRUPTED', '被取消了');
+export function setSneak(bot, on = true) {
+    if (bot?.interrupt_code) return Promise.resolve(fail('INTERRUPTED', '被取消了'));
     setKey(bot, 'sneak', !!on);
-    return ok({ sneak: !!on });
+    return Promise.resolve(ok({ sneak: !!on }));
 }
 
 /**
@@ -164,15 +164,15 @@ export async function setSneak(bot, on = true) {
  * @param {string|string[]} [keys]
  * @returns ActionResult data: { keys: 'all'|string[] }
  */
-export async function releaseAll(bot, keys = null) {
+export function releaseAll(bot, keys = null) {
     const list = toKeyList(keys);
     if (list.length === 0) {
         try { bot?.clearControlStates?.(); } catch { /* ignore */ }
         // 假 bot 的记录表不会因 clearControlStates 之外的原因清空，这里顺手同步，
         // 免得单测断言"松没松"时看到残留（见 tools/fixtures/fake_bot.mjs）。
         if (bot?.__controls instanceof Map) bot.__controls.clear();
-        return ok({ keys: 'all' });
+        return Promise.resolve(ok({ keys: 'all' }));
     }
     for (const k of list) setKey(bot, k, false);
-    return ok({ keys: list });
+    return Promise.resolve(ok({ keys: list }));
 }

@@ -43,7 +43,8 @@ const ERROR_DEFINITIONS = {
 export const log = (agentName, msg) => {
     // Use console.error for visibility in terminal
     console.error(msg);
-    try { sendOutputToServer(agentName || 'system', msg); } catch (_) {}
+    // 落盘/上报是**尽力而为**：MindServer 不在线时不能因为记一条日志打断 agent 主流程。
+    try { sendOutputToServer(agentName || 'system', msg); } catch (_) { /* 忽略：见上一行 */ }
 };
 
 // Analyzes the kick reason and returns a full, human-readable sentence.
@@ -65,7 +66,7 @@ export function parseKickReason(reason) {
     try {
         const obj = typeof reason === 'string' ? JSON.parse(reason) : reason;
         fallback = obj.translate || obj.text || (obj.value?.translate) || raw;
-    } catch (_) {}
+    } catch (_) { /* 忽略：reason 不是 JSON（就是纯文本），fallback 保持原始字符串即可 */ }
     
     return { type: 'other', msg: `Disconnected: ${fallback}`, isFatal: true };
 }

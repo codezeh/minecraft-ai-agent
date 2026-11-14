@@ -1,6 +1,9 @@
 import * as world from '../library/world.js';
 import * as mc from '../../utils/mcdata.js';
-import { getCommandDocs } from './index.js';
+// ★ R10 环拆解：本文件**不再** import './index.js'（哪怕动态 import 也不行 ——
+//   任何形式的 queries → index 都会把 `index ↔ queries` 那条环带回来）。
+//   '!help' 的文档汇总已搬回汇总层（commands/index.js），'!checkTask' 需要的三条命令
+//   在本文件的 queryList 里就有，直接查本地表即可（见下方 localQuery）。
 import * as skills from '../library/skills.js';
 import * as store from '../library/memory_store.js';
 
@@ -14,7 +17,7 @@ import { listSkills } from '../library/composite_registry.js';
 
 const pad = (str) => {
     return '\n' + str + '\n';
-}
+};
 
 // queries are commands that just return strings and don't affect anything in the world
 export const queryList = [
@@ -56,7 +59,9 @@ export const queryList = [
             let action = agent.actions.currentActionLabel;
             if (agent.isIdle())
                 action = 'Idle';
-            res += `\- Current Action: ${action}`;
+            // ★ R10：原来写的是 `\- Current Action`。模板字符串里 `\-` 只是 NonEscapeCharacter，
+            //   输出与 `-` 完全相同，去掉反斜杠即可（eslint no-useless-escape）。
+            res += `- Current Action: ${action}`;
 
 
             let players = world.getNearbyPlayerNames(bot);
@@ -229,7 +234,7 @@ export const queryList = [
     {
         name: '!savedPlaces',
         description: 'List all saved locations.',
-        perform: async function (agent) {
+        perform: function (agent) {
             return "Saved place names: " + agent.memory_bank.getKeys();
         }
     }, 
@@ -322,7 +327,7 @@ export const queryList = [
             'query': { type: 'string', description: 'The query to search for.' }
         },
         perform: async function (agent, query) {
-            const url = `https://minecraft.wiki/w/${query}`
+            const url = `https://minecraft.wiki/w/${query}`;
             try {
                 const response = await fetch(url);
                 if (response.status === 404) {
@@ -340,7 +345,7 @@ export const queryList = [
                 return divContent.trim();
               } catch (error) {
                 console.error("Error fetching or parsing HTML:", error);
-                return `The following error occurred: ${error}`
+                return `The following error occurred: ${error}`;
               }
         }
     },
@@ -370,21 +375,29 @@ export const queryList = [
         },
         perform: async function (agent, task) {
             const bot = agent.bot;
-            // 这里必须用动态 import：queries.js 与 commands/index.js 本身是循环依赖，
-            // 顶层 import getCommand 会在「先加载 queries.js」的场景下踩 TDZ
-            // （Cannot access 'queryList' before initialization）。
-            const { getCommand } = await import('./index.js');
+            // ★ R10：原来是用**动态 import** 去 index.js 取 getCommand。
+            //   注释当时说"顶层 import 会踩 TDZ" —— 那是真的，但**动态 import 同样是环**
+            //   （静态图与动态图都算依赖），所以它不是解法，只是把问题挪到了运行时。
+            //   现在 !checkTask 要的三条命令（!stats / !inventory / !nearbyBlocks）都在本文件的
+            //   queryList 里，直接查本地表：既没有环，也没有 TDZ（perform 必然在模块求值之后才跑）。
+            //   查不到就**大声抛**（下面三个 try/catch 会把它写进 evidence 并标明是哪一项），
+            //   而不是让 `.perform of undefined` 变成一条读不懂的 TypeError。
+            const localQuery = (name) => {
+                const found = queryList.find((c) => c.name === name);
+                if (!found) throw new Error(`queryList 里没有 ${name}（!checkTask 取证据依赖它）`);
+                return found;
+            };
             let evidence = `TASK: ${task}\n`;
 
             // 事实优先：这些都是回读世界状态，不是模型自己的记忆
             try {
-                evidence += '\n' + await getCommand('!stats').perform(agent);
+                evidence += '\n' + await localQuery('!stats').perform(agent);
             } catch (e) { evidence += `\n(stats 读取失败: ${e.message})`; }
             try {
-                evidence += '\n' + await getCommand('!inventory').perform(agent);
+                evidence += '\n' + await localQuery('!inventory').perform(agent);
             } catch (e) { evidence += `\n(inventory 读取失败: ${e.message})`; }
             try {
-                evidence += '\n' + await getCommand('!nearbyBlocks').perform(agent);
+                evidence += '\n' + await localQuery('!nearbyBlocks').perform(agent);
             } catch (e) { evidence += `\n(nearbyBlocks 读取失败: ${e.message})`; }
             try {
                 const status = await skills.reportStatus(bot);
@@ -533,13 +546,6 @@ ${s.ascii}`);
                 .map((w, i) => `${i + 1}.(${w.x},${w.z})${w.action && w.action !== 'walk' ? ' ' + w.action : ''}`)
                 .join(' ');
             return pad(`${head}\n途经点：${pts}${p.waypoints.length > 12 ? ' …' : ''}`);
-        }
-    },
-    {
-        name: '!help',
-        description: 'Lists all available commands and their descriptions.',
-        perform: async function (agent) {
-            return getCommandDocs(agent);
         }
     },
     {

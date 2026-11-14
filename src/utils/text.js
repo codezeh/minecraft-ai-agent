@@ -46,6 +46,8 @@ export function fenceUntrusted(text, speaker = 'unknown') {
 export function sanitizeExternalText(text, maxLen = 1500) {
     let s = String(text ?? '')
         .replace(INVISIBLE_CHARS, '')
+        // 故意匹配控制字符：剥的就是不可见字符（R3-4 的净化要求），正则不该被当成笔误。
+        // eslint-disable-next-line no-control-regex
         .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
         .replace(/\r\n?/g, '\n')
         .replace(/\n{3,}/g, '\n\n');

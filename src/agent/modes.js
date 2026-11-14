@@ -7,7 +7,7 @@ import { idleTick } from './library/idle_planner.js';
 const protectIgnored = new Map();
 import * as world from './library/world.js';
 import * as mc from '../utils/mcdata.js';
-import settings from './settings.js'
+import settings from './settings.js';
 import convoManager from './conversation.js';
 // 控制层（M2，07 §4）：停的原因 + 被打断的是任务单时不叫模型
 import { STOP_REASONS, isJobLabel, noteJobInterrupted } from './library/control.js';
@@ -127,7 +127,7 @@ const modes_list = [
         on: true,
         active: false,
         fall_blocks: ['sand', 'gravel', 'concrete_powder'], // includes matching substrings like 'sandstone' and 'red_sand'
-        update: async function (agent) {
+        update: function (agent) {
             const bot = agent.bot;
             let block = bot.blockAt(bot.entity.position);
             let blockAbove = bot.blockAt(bot.entity.position.offset(0, 1, 0));
@@ -190,6 +190,7 @@ const modes_list = [
             else if (agent.isIdle()) {
                 bot.clearControlStates(); // clear jump if not in danger or doing anything else
             }
+            return Promise.resolve(); // 契约：恒返回 Promise（原来靠 async 关键字保证）
         }
     },
     {
@@ -204,11 +205,11 @@ const modes_list = [
         last_time: Date.now(),
         max_stuck_time: 20,
         prev_dig_block: null,
-        update: async function (agent) {
+        update: function (agent) {
             if (agent.isIdle()) { 
                 this.prev_location = null;
                 this.stuck_time = 0;
-                return; // don't get stuck when idle
+                return Promise.resolve(); // don't get stuck when idle
             }
             const bot = agent.bot;
             const cur_dig_block = bot.targetDigBlock;
@@ -242,6 +243,7 @@ const modes_list = [
                 });
             }
             this.last_time = Date.now();
+            return Promise.resolve(); // 契约：恒返回 Promise（原来靠 async 关键字保证）
         },
         unpause: function () {
             this.prev_location = null;
@@ -290,14 +292,14 @@ const modes_list = [
         interrupts: ['action:followPlayer', 'job:follow'],
         on: true,
         active: false,
-        update: async function (agent) {
+        update: function (agent) {
             // 门禁：没在跟随主人 → 什么都不做（self_defense 只保护她自己）
             const following = !!agent.follow_target;
             const owner = agent.prompter?.profile?.permissions?.owner ?? null;
-            if (!following || !owner || agent.follow_target !== owner) return;
+            if (!following || !owner || agent.follow_target !== owner) return Promise.resolve();
 
             const ownerEnt = agent.bot.players?.[owner]?.entity;
-            if (!ownerEnt) return;
+            if (!ownerEnt) return Promise.resolve();
 
             const now = Date.now();
             const selfHp = Number(agent.bot.health ?? 20);
@@ -322,10 +324,10 @@ const modes_list = [
                 ignored: protectIgnored,
                 now,
             });
-            if (!verdict.act) return;
+            if (!verdict.act) return Promise.resolve();
 
             const target = agent.bot.entities?.[verdict.target.id];
-            if (!target) return;
+            if (!target) return Promise.resolve();
 
             say(agent, `Protecting ${owner}! (${verdict.reason})`);
             fireModeAction(this, agent, async () => {
@@ -350,6 +352,7 @@ const modes_list = [
                     protectIgnored.set(verdict.target.id, Date.now() + PROTECT.IGNORE_MS);
                 }
             });
+            return Promise.resolve(); // 契约：恒返回 Promise（原来靠 async 关键字保证）
         }
     },
     {
@@ -432,7 +435,7 @@ const modes_list = [
         on: true,
         active: false,
         distance: 0.5,
-        update: async function (agent) {
+        update: function (agent) {
             const player = world.getNearestEntityWhere(agent.bot, entity => entity.type === 'player', this.distance);
             if (player) {
                 fireModeAction(this, agent, async () => {
@@ -444,6 +447,7 @@ const modes_list = [
                     }
                 });
             }
+            return Promise.resolve(); // 契约：恒返回 Promise（原来靠 async 关键字保证）
         }
     },
     {

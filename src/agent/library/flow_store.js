@@ -365,9 +365,9 @@ export async function store(bot, item, count = 1, opts = {}) {
  * 取用入口。`opts.shared === true` ⇒ 先预占 → 取用 → 结算；不传 ⇒ 与原来**完全一致**
  * （`!do fetch` 与真机 E2E 都走那条路）。
  */
-export async function fetch(bot, item, count = 1, opts = {}) {
-    if (isShared(opts)) return fetchShared(bot, item, count, opts);
-    return fetchLocal(bot, item, count, opts);
+export function fetch(bot, item, count = 1, opts = {}) {
+    if (isShared(opts)) return Promise.resolve(fetchShared(bot, item, count, opts));
+    return Promise.resolve(fetchLocal(bot, item, count, opts));
 }
 
 /**

@@ -51,8 +51,20 @@ const walk = (dir, out = []) => {
 const files = walk(SRC);
 check('扫到源码文件', files.length > 0, `${files.length} 个 .js/.mjs`);
 
+// 三种写法都要认（R10 补第 ③ 种）：
+//   ① `import x from 'spec'` / `export { x } from 'spec'`  —— 常规
+//   ② `import('spec')`                                     —— 动态（**也是依赖**，别想绕）
+//   ③ `import 'spec'`                                      —— 纯副作用 import
+// ③ 是 R10 做变异验证时发现的**盲区**：`import './mindserver_proxy.js';` 这种写法
+//   在旧正则下完全扫不到（它要求出现 from），于是"把边加回去"能静默过关。
+//   src 里也确实有这种写法（`import 'ses'`）。
+//   注意这里**只认行首**的 ③：真正的副作用 import 永远写在行首，而注释里提到的
+//   （`// 不再 import './x.js'`、JSDoc 的 ` * import ...`）都不在行首 ⇒ 不会误报。
+//   本门禁是**纯文本扫**，不解析 AST，所以"注释里别写带引号的 import 形式"这条约定依然有效。
 const IMPORT_RE = /(?:^|[\s;])(?:import|export)\s[^;'"]*?from\s+['"]([^'"]+)['"]/g;
 const DYN_RE = /import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+const SIDE_EFFECT_RE = /^[ \t]*import\s+['"]([^'"]+)['"]/gm;
+const SPEC_RES = [IMPORT_RE, DYN_RE, SIDE_EFFECT_RE];
 
 const resolveRel = (fromFile, spec) => {
     if (!spec.startsWith('.')) return null;            // node: / 包名：不参与
@@ -67,7 +79,7 @@ const unresolved = [];
 for (const f of files) {
     const src = fs.readFileSync(f, 'utf8');
     const deps = new Set();
-    for (const re of [IMPORT_RE, DYN_RE]) {
+    for (const re of SPEC_RES) {
         re.lastIndex = 0;
         let m;
         while ((m = re.exec(src))) {
@@ -107,28 +119,42 @@ const dfs = (n) => {
 for (const n of graph.keys()) if (!color.get(n)) dfs(n);
 const cycles = [...cycleKeys].sort();
 
-// ★ 既有环基线（R9 冻结）：这 5 条与本轮范围无关，但**确实存在**。
-//   不假装没有（那样门禁要么永久红、要么被绕过），也不在本轮顺手改别人模块的 import 结构
-//   （那会把一次"债务清理"变成跨模块重构）。所以按 lint 棘轮的做法冻结：
-//   只允许集合内、不允许新增；将来有人拆掉一条，请把这条基线收紧（只许减）。
-const KNOWN_CYCLES = [
-    // ① commands 索引 ↔ 动作/查询
-    ['src\\agent\\commands\\index.js', 'src\\agent\\commands\\actions.js', 'src\\agent\\conversation.js'].sort().join(' + '),
-    ['src\\agent\\commands\\index.js', 'src\\agent\\commands\\queries.js'].sort().join(' + '),
-    // ② conversation ↔ mindserver_proxy（两条：经 full_state 与不经）
-    ['src\\agent\\conversation.js', 'src\\agent\\mindserver_proxy.js'].sort().join(' + '),
-    ['src\\agent\\conversation.js', 'src\\agent\\mindserver_proxy.js', 'src\\agent\\library\\full_state.js'].sort().join(' + '),
-    // ③ 进程管理 ↔ 控制面
-    ['src\\mindcraft\\mindcraft.js', 'src\\mindcraft\\mindserver.js'].sort().join(' + '),
-];
+// ★ 既有环基线（R9 冻结 → R10 清零）。
+//
+//   R9 时这里冻结了 5 条既有环（只许减不许增）。R10 把 5 条**全部真拆掉**了，
+//   所以基线现在是**空的**：`src/**` 一条环都不许有。
+//
+//   曾经有哪 5 条、怎么拆的（细节见 docs/audit-r10/环依赖清零.md）：
+//     ① commands/index + actions + conversation
+//        —— conversation 只想复用 containsCommand 这个**纯正则判定**，下沉成叶子
+//           `commands/command_core.js`，两边都只 import 叶子。
+//     ② commands/index + queries
+//        —— 环源是 '!help'（要枚举全部命令）住在 queries 里。它本来就属于"汇总层"，
+//           搬回 commands/index.js；queries 里那句 `!checkTask` 的动态 import 改成查本地表。
+//     ③ conversation + mindserver_proxy
+//     ④ conversation + mindserver_proxy + library/full_state
+//        —— 收发两个方向都是**真实需求**（收要 convoManager，发要这条 socket），下沉不出东西；
+//           于是依赖倒置：socket 引用下沉到接线叶子 `mindserver_wire.js`，
+//           conversation 只认识叶子，proxy 连上后 bind 一次。
+//     ⑤ mindcraft + mindserver
+//        —— 同样是真实需求（控制面要指挥进程表），用**依赖注入**：
+//           mindcraft.js（唯一组装点）把 agent 控制面当第 3 个参数传给 createMindServer。
+//
+//   为什么不会复发（只看基线清空是不够的，所以下面还有反向断言）：
+//     · 每条被拆掉的边都有对应的"禁止方向"断言（见 ⑤ 段）：谁再 import 回去就会红，
+//       而不是等"新增环"这条通用门禁在组合爆炸里给出一个难读的环名。
+//     · 三个叶子模块（command_core / mindserver_wire / bot_paths_core）都有"必须是叶子"的断言。
+//
+//   收紧规则不变：只许减不许增 —— 现在减无可减，所以是 0。
+const KNOWN_CYCLES = [];
 const known = new Set(KNOWN_CYCLES);
 const newCycles = cycles.filter((c) => !known.has(c));
-check('src/** 没有**新增**循环依赖（既有 5 条已冻结，只许减不许增）',
+check('src/** 一条循环依赖都没有（R10 起基线为 0，只许 0）',
     newCycles.length === 0,
     newCycles.length
-        ? `新增 ${newCycles.length} 条：${newCycles.slice(0, 3).join(' || ')}`
-        : `当前 ${cycles.length} 条，均已登记在基线里`);
-check('既有的 bot_paths ↔ world_store 环已消失（R9 本轮的修复目标）',
+        ? `发现 ${newCycles.length} 条：${newCycles.slice(0, 3).join(' || ')}`
+        : `当前 ${cycles.length} 条`);
+check('既有的 bot_paths ↔ world_store 环已消失（R9 的修复目标）',
     !cycles.some((c) => /bot_paths/.test(c) && /world_store/.test(c)),
     '无 bot_paths↔world_store 环');
 
@@ -157,7 +183,64 @@ if (fs.existsSync(core)) {
 }
 
 // ────────────────────────────────────────────────────────────────
-// ④ 行为：两种 import 顺序都必须能加载，且结果一致
+// ③b R10：三个叶子模块 + 四条"禁止方向"（把每条被拆掉的边钉死）
+// ────────────────────────────────────────────────────────────────
+// 只靠 ② 的"不许有环"是不够的：环是组合出来的，红了以后给的是环名，
+// 排查时不容易看出"是谁把哪条边加回来了"。所以把 R10 拆掉的**每条边**单独断言，
+// 并在注释里写清"它一旦回来会重新长出哪条环"。这就是变异验证的机器化版本：
+// 把任何一处改回旧写法，这里会立刻红，且错误信息直接点名那条边。
+const normPath = (p) => p.split(path.sep).join('/');
+const edgesFrom = (fileRel) => (graph.get(path.join(ROOT, ...fileRel.split('/'))) || [])
+    .map((a) => normPath(path.relative(ROOT, a)));
+const hasEdge = (fromRel, toRel) => edgesFrom(fromRel).includes(toRel);
+
+check('conversation 不再 import commands/index（否则 ① index↔actions↔conversation 回来）',
+    !hasEdge('src/agent/conversation.js', 'src/agent/commands/index.js'),
+    hasEdge('src/agent/conversation.js', 'src/agent/commands/index.js')
+        ? '又 import 回去了'
+        : '已下沉到 commands/command_core.js');
+check('queries 不再 import commands/index（否则 ② index↔queries 回来）',
+    !hasEdge('src/agent/commands/queries.js', 'src/agent/commands/index.js'),
+    hasEdge('src/agent/commands/queries.js', 'src/agent/commands/index.js')
+        ? '又 import 回去了（注意：动态 import 也算）'
+        : '!help 已搬回汇总层，!checkTask 改查本地表');
+check('conversation 不再 import mindserver_proxy（否则 ③④ 两条环回来）',
+    !hasEdge('src/agent/conversation.js', 'src/agent/mindserver_proxy.js'),
+    hasEdge('src/agent/conversation.js', 'src/agent/mindserver_proxy.js')
+        ? '又 import 回去了'
+        : '发消息已走 mindserver_wire.js');
+check('mindserver 不再 import mindcraft（否则 ⑤ 进程管理↔控制面 回来）',
+    !hasEdge('src/mindcraft/mindserver.js', 'src/mindcraft/mindcraft.js'),
+    hasEdge('src/mindcraft/mindserver.js', 'src/mindcraft/mindcraft.js')
+        ? '又 import 回去了（应该用 createMindServer 的第 3 个参数注入）'
+        : '改为 createMindServer(host, port, agent控制面) 注入');
+
+/** 取一个文件 import 的所有 specifier（含动态 import），用于"必须是叶子"的断言。 */
+const importSpecsOf = (absFile) => {
+    if (!fs.existsSync(absFile)) return null;
+    const src = fs.readFileSync(absFile, 'utf8');
+    const specs = [];
+    for (const re of SPEC_RES) {
+        re.lastIndex = 0;
+        let m;
+        while ((m = re.exec(src))) specs.push(m[1]);
+    }
+    return specs;
+};
+
+for (const leafRel of ['src/agent/commands/command_core.js', 'src/agent/mindserver_wire.js']) {
+    const abs = path.join(ROOT, ...leafRel.split('/'));
+    const specs = importSpecsOf(abs);
+    check(`${leafRel} 存在（R10 下沉出来的叶子）`, specs !== null);
+    if (specs === null) continue;
+    const relativeImports = specs.filter((s) => s.startsWith('.'));
+    check(`${leafRel} 是叶子：不 import 任何业务模块`,
+        relativeImports.length === 0,
+        relativeImports.length ? relativeImports.join(', ') : '无相对 import');
+    const bare = specs.filter((s) => !s.startsWith('.') && !s.startsWith('node:'));
+    check(`${leafRel} 没有第三方裸包依赖`, bare.length === 0, bare.length ? bare.join(', ') : '干净');
+}
+
 // ────────────────────────────────────────────────────────────────
 const load = async (order) => {
     const wsUrl = pathToFileURL(path.join(SRC, 'mindcraft', 'world_store.js')).href;
@@ -182,6 +265,38 @@ check('两种 import 顺序都能加载（world_store 先）', typeof a.worldsRo
 check('两种 import 顺序都能加载（bot_paths 先）', typeof b.worldsRoot === 'string', b.worldsRoot);
 check('两种顺序的路径完全一致', JSON.stringify(a) === JSON.stringify(b), JSON.stringify(a));
 check('boardDirForWorld 带上 worldId', a.boardForWorld.includes('w-test-1'), a.boardForWorld);
+
+// ────────────────────────────────────────────────────────────────
+// ④b 行为：R10 下沉出来的两个叶子真的能用（不是只"结构好看"）
+// ────────────────────────────────────────────────────────────────
+// 为什么要测：拆环最怕的是"图变干净了、行为悄悄变了"。这两个叶子都是**被搬走的**代码，
+// 所以至少要证明搬完之后判据没漂（命令识别）与接线没断（socket 发送）。
+{
+    const core = await import(pathToFileURL(path.join(SRC, 'agent', 'commands', 'command_core.js')).href);
+    check('containsCommand：命令在开头 ⇒ 认出', core.containsCommand('!stats') === '!stats');
+    check('containsCommand：句中提到命令 ⇒ 不认（玩家聊天不算命令）',
+        core.containsCommand('帮我看下 !stats') === null);
+    check('containsCommand：模型输出允许"先说一句话再给命令"',
+        core.containsCommand('好的\n!stats', { fromModel: true }) === '!stats');
+    check('containsCommand：没有命令 ⇒ null', core.containsCommand('今天天气不错') === null);
+}
+{
+    const wire = await import(pathToFileURL(path.join(SRC, 'agent', 'mindserver_wire.js')).href);
+    let threw = false;
+    try { wire.sendBotChat('someone', { message: 'hi', start: false, end: false }); }
+    catch { threw = true; }
+    check('wire：还没 bindSocket 时发送要大声报错（不静默丢消息）', threw);
+    const sent = [];
+    wire.bindSocket({ connected: true, emit: (...args) => sent.push(args) });
+    wire.sendBotChat('zed', { message: 'hi', start: true, end: false });
+    check('wire：bind 之后走 chat-message（事件名是唯一真相，不许各写一份）',
+        sent.length === 1 && sent[0][0] === 'chat-message' && sent[0][1] === 'zed'
+        && sent[0][2]?.message === 'hi');
+    check('wire：hasSocket 反映绑定状态', wire.hasSocket() === true);
+    wire.bindSocket(null);
+    check('wire：解绑后 hasSocket=false 且发送再次报错',
+        wire.hasSocket() === false && (() => { try { wire.sendBotChat('x', {}); return false; } catch { return true; } })());
+}
 
 console.log('');
 console.log(`模块循环依赖回归：${pass} passed, ${fail} failed`);

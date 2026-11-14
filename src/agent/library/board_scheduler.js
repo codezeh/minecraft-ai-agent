@@ -879,6 +879,25 @@ export class BoardScheduler {
             if (stopKindAtEnd) {
                 this.onEvent({ type: 'skip-finish-stopped', id: job.id, kind: stopKindAtEnd });
             }
+            // ★★★ R10-t6（并行跑测才发现）：**停手收尾不许只挂在心跳那一拍上。**
+            //
+            //   病根（本轮用 `node --import ./tmp/late_hb_hook.mjs` 确定性复现）：
+            //   `_releaseOnStop()` 的唯一调用点在**心跳回调内部**；而跑单一结束，
+            //   上面那句 `clearInterval(hb)` 就把心跳这个唯一入口掐掉了。
+            //   于是存在这样一条竞态：
+            //     ① 跑单流程先发现"被按停/被取消"→ 返回 INTERRUPTED；
+            //     ② 心跳那一拍还没来得及跳 → 已被 clearInterval 清掉；
+            //     ③ ⇒ **没有任何人摘租约**，只能等 30 秒自然过期。
+            //   这正是 A5-8 要消灭的"僵尸租约"，只是触发顺序不同（原来只堵了
+            //   "心跳还活着期间"那条路径）。实测现场：`hbBefore == hbAfter`（心跳没涨）
+            //   且 `leasePatch == null`（谁都没摘租约）。
+            //
+            //   修法：把**同一套幂等收尾**（`_releaseOnStop`：内部按 `_leaseDropped` 去重，
+            //   `lost` 时只放预约、绝不动库）在跑单结束时再调一次。
+            //   不新增判据、不新增写库路径 —— 只是让"该发生的收尾"不再取决于定时器调度。
+            if (stopKindAtEnd && !leaseReleased) {
+                await this._releaseOnStop(job, ctx, reserved, stopKindAtEnd);
+            }
             if (!wasPreempted && !pausedByPlayer && !leaseReleased && !stopKindAtEnd) try {
                 await board.finish?.(job.id, {
                     ok: result?.ok === true,
@@ -1062,16 +1081,16 @@ export class BoardScheduler {
      * 找一个"该抢我这单"的候选（06 §7）。
      * @returns {object|null}
      */
-    async _findPreemptor() {
+    _findPreemptor() {
         const runningPrio = Number(this.agent?.actions?.currentPriority ?? this._runningPriority() ?? -1);
-        if (!Number.isFinite(runningPrio) || runningPrio < 0) return null;
+        if (!Number.isFinite(runningPrio) || runningPrio < 0) return Promise.resolve(null);
         let ready = [];
         try {
             ready = this.boardClient?.list?.({ states: [JOB_STATE.READY] }) ?? [];
-        } catch { return null; }
+        } catch { return Promise.resolve(null); }
         const eligible = ready.filter((j) => preempts(Number(j?.priority), runningPrio)
             && meetsRequires(j, this._who()));
-        return pickBest(eligible, this.agent?.bot?.entity?.position ?? null);
+        return Promise.resolve(pickBest(eligible, this.agent?.bot?.entity?.position ?? null));
     }
 
     /** 正在跑的那张单的优先级（从本地镜像取；取不到就当最低）。 */

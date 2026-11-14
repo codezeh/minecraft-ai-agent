@@ -81,7 +81,7 @@ function claim(agent, code) {
     }
     const raw = String(code ?? '').trim();
     if (!raw) {
-        return `[身份] 用法：!claim <码>（例如 !claim ABCD-EFGH）。码从面板取：${PANEL_CODE_LOCATION}。`
+        return `[身份] 用法：!claim <码>（例如 !claim ABCD-EFGH）。码从面板取：${PANEL_CODE_LOCATION}。`;
     }
 
     // ★ 决策 A：先只读检查人表 —— 这只分身已归别人时当场拒绝（**不烧码**）

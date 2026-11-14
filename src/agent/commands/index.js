@@ -1,6 +1,11 @@
 import { getBlockId, getItemId } from "../../utils/mcdata.js";
 import { actionsList } from './actions.js';
 import { queryList } from './queries.js';
+// ★ R10 环拆解：命令的**词法识别**下沉到叶子模块。conversation.js 也要用它，
+//   而本文件必须 import actions.js（→ conversation.js）来汇总命令表 ⇒
+//   只要 containsCommand 还在本文件里，就必然有 index ↔ actions ↔ conversation 那条环。
+//   叶子模块只有正则和纯函数，谁 import 谁都不会绕回去。见 docs/audit-r10/环依赖清零.md。
+import { commandRegex, argRegex, containsCommand } from './command_core.js';
 // 第四轮审计 ①：身份绑定命令（!claim）
 import { identityList } from './identity.js';
 import settings from '../settings.js';
@@ -59,7 +64,29 @@ export function isVisibleToModel(commandName) {
 
 let suppressNoDomainWarning = true;
 
+/**
+ * `!help` 的**定义位置**（R10 环拆解）：它在汇总层，不在 queries.js。
+ *
+ * 为什么：`!help` 的语义是"把**全部**命令的文档列出来"，而"全部命令"只有本文件知道
+ * （`commandList = queryList + actionsList + identityList`）。它原来住在 `queries.js`，
+ * 于是 queries 得反向 import 本文件的 getCommandDocs —— 而 index 又要 import
+ * `queryList` 来组装命令表 ⇒ `index ↔ queries` 成环（R10 前的第 2 条既有环）。
+ * 这不是"运行时真的需要双向调用"，而是"只有一个命令需要汇总层的视图"。
+ * 把它搬到汇总层，环就没了，而且语义更准：它本来就是汇总层的功能。
+ */
+const helpCommand = {
+    name: '!help',
+    description: 'Lists all available commands and their descriptions.',
+    perform: function (agent) {
+        return getCommandDocs(agent);
+    }
+};
+
+// ★ R10：`!help` 的定义位置在**汇总层**（见下面 helpCommand 的注释），但拼装方式保持
+// "先把三个来源 concat 起来、再追加本层自己的命令" —— 这样"命令表由哪三份组成"
+// 仍然是一眼可读的一句（`identity_binding_unit` 的 D6 就钉着这个字面量）。
 const commandList = queryList.concat(actionsList, identityList);
+commandList.push(helpCommand);
 const commandMap = {};
 for (let command of commandList) {
     commandMap[command.name] = command;
@@ -81,20 +108,11 @@ export function blacklistCommands(commands) {
     }
 }
 
-const commandRegex = /!(\w+)(?:\(((?:-?\d+(?:\.\d+)?|true|false|"[^"]*")(?:\s*,\s*(?:-?\d+(?:\.\d+)?|true|false|"[^"]*"))*)\))?/
-const argRegex = /-?\d+(?:\.\d+)?|true|false|"[^"]*"/g;
-
-export function containsCommand(message, { fromModel = false } = {}) {
-    // 玩家聊天：只认「以命令开头」，避免「用 !buildPlatform 命令铺平台」这种句子被误当命令。
-    // 模型输出：仍允许「先说一句话，再另起一行给命令」，那是它的正常播报格式。
-    const text = String(message ?? '');
-    const trimmed = text.trimStart();
-    const commandMatch = trimmed.match(commandRegex);
-    if (!commandMatch) return null;
-    if (fromModel) return "!" + commandMatch[1];
-    if (commandMatch.index === 0 && trimmed === text.trimStart()) return "!" + commandMatch[1];
-    return null;
-}
+/**
+ * 对外签名保持不变（`agent.js`、`conversation.js` 都调它），实现已下沉到 `command_core.js`。
+ * 这里只做转出：**不要再在本地实现一遍**，否则两处判据会漂。
+ */
+export { containsCommand };
 
 export function commandExists(commandName) {
     if (!commandName.startsWith("!"))
@@ -141,7 +159,7 @@ function checkInInterval(number, lowerBound, upperBound, endpointType) {
         case '[]':
             return lowerBound <= number && number <= upperBound;
         default:
-            throw new Error('Unknown endpoint type:', endpointType)
+            throw new Error('Unknown endpoint type:', endpointType);
     }
 }
 
@@ -165,7 +183,7 @@ export function parseCommandMessage(message) {
     else args = [];
 
     const command = getCommand(commandName);
-    if(!command) return `${commandName} is not a command.`
+    if(!command) return `${commandName} is not a command.`;
 
     const params = commandParams(command);
     const paramNames = commandParamNames(command);
@@ -201,15 +219,20 @@ export function parseCommandMessage(message) {
             case 'BlockName':
             case 'BlockOrItemName':
             case 'ItemName':
+                // 常见手误：oak_plank / wheat_seed（游戏里是复数）。
+                // ★ R10：原来这里靠**落穿**到下面的 'string' 分支来结束 ——
+                //   行为一样但 eslint 的 no-fallthrough 会报，且"落穿到空分支"读起来像 bug。
+                //   改成显式 break，语义逐字不变。
                 if (arg.endsWith('plank') || arg.endsWith('seed'))
-                    arg += 's'; // add 's' to for common mistakes like "oak_plank" or "wheat_seed"
+                    arg += 's';
+                break;
             case 'string':
                 break;
             default:
                 throw new Error(`Command '${commandName}' parameter '${paramNames[i]}' has an unknown type: ${param.type}`);
         }
         if(arg === null || Number.isNaN(arg))
-            return `Error: Param '${paramNames[i]}' must be of type ${param.type}.`
+            return `Error: Param '${paramNames[i]}' must be of type ${param.type}.`;
 
         if(typeof arg === 'number') { //Check the domain of numbers
             const domain = param.domain;
@@ -225,15 +248,15 @@ export function parseCommandMessage(message) {
                     //Alternatively arg could be set to the nearest value in the domain.
                 }
             } else if (!suppressNoDomainWarning) {
-                console.warn(`Command '${commandName}' parameter '${paramNames[i]}' has no domain set. Expect any value [-Infinity, Infinity].`)
+                console.warn(`Command '${commandName}' parameter '${paramNames[i]}' has no domain set. Expect any value [-Infinity, Infinity].`);
                 suppressNoDomainWarning = true; //Don't spam console. Only give the warning once.
             }
         } else if(param.type === 'BlockName') { //Check that there is a block with this name
-            if(getBlockId(arg) == null) return  `Invalid block type: ${arg}.`
+            if(getBlockId(arg) == null) return  `Invalid block type: ${arg}.`;
         } else if(param.type === 'ItemName') { //Check that there is an item with this name
-            if(getItemId(arg) == null) return `Invalid item type: ${arg}.`
+            if(getItemId(arg) == null) return `Invalid item type: ${arg}.`;
         } else if(param.type === 'BlockOrItemName') {
-            if(getBlockId(arg) == null && getItemId(arg) == null) return  `Invalid block or item type: ${arg}.`
+            if(getBlockId(arg) == null && getItemId(arg) == null) return  `Invalid block or item type: ${arg}.`;
         }
         args[i] = arg;
     }
@@ -528,7 +551,7 @@ export function getCommandDocs(agent) {
         'ItemName':          'string',
         'BlockOrItemName':   'string',
         'boolean':           'bool'
-    }
+    };
     let docs = `\n*COMMAND DOCS\n You can use the following commands to perform actions and get information about the world. 
     Use the commands with the syntax: !commandName or !commandName("arg1", 1.2, ...) if the command takes arguments.\n
     Do not use codeblocks. Use double quotes for strings. Only use one command in each response, trailing commands and comments will be ignored.\n`;
