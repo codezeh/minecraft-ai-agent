@@ -34,8 +34,15 @@
         宿主侧的存档/板库（它们是 bind mount，不是 volume）。
 
 .PARAMETER DockerExe
-    docker 命令前缀。默认 'docker'。本机 docker 在 WSL 里时：
-        -DockerExe 'wsl -e sudo docker' -ProbeExe 'wsl -e curl'
+    docker 命令前缀。默认 'docker'。本机 docker 在 WSL 里时（本仓 2026-11-14 真机验证过的写法）：
+        -DockerExe 'wsl -e sudo -E docker' -ProbeExe 'wsl -e curl'
+    ★ 为什么必须带 -E：compose 文件里 `MINDSERVER_TOKEN: "${MINDSERVER_TOKEN:?…}"` 要的是
+      **docker CLI 进程自己的环境变量**。这条链有三道墙，缺一道就必然 `up` 失败：
+        ① PowerShell 里 `$env:MINDSERVER_TOKEN = <临时 token>`（本脚本 [2/8] 之前做）；
+        ② wsl.exe 只把 **WSLENV 里点名**的变量转发进发行版（本脚本自动帮你加 `MINDSERVER_TOKEN/u`）；
+        ③ `sudo` 默认 env_reset 会把变量清空 ⇒ 必须 `-E`（已实测：不带 -E 时 `docker compose
+           config` 直接报 "请先设置 MINDSERVER_TOKEN"，带了就正常插值）。
+      compose 前的 `build`/`config` 子命令同样需要它，所以 `-E` 要挂在前缀上，不是只给 `up`。
     （与 scripts/release.ps1 的 -DockerExe 同义；compose 文件路径会自动翻成 /mnt/<drive>/…）
 
 .PARAMETER ProbeExe
@@ -54,6 +61,13 @@
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/compose-smoke.ps1
     本机有 docker：真起容器验证；本机没有 docker：打印 [SKIP] 未验证 并 exit 2。
+
+.EXAMPLE
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/compose-smoke.ps1 `
+        -DockerExe 'wsl -e sudo -E docker' -ProbeExe 'wsl -e curl'
+    本机 docker 只在 WSL 里（Ubuntu-24.04 + docker 29.1.3 + compose v2 2.40.3）时的真机跑法。
+    前置：WSL 里装 compose v2 插件 —— `wsl -e sudo -n apt-get install -y docker-compose-v2`；
+           `wsl -e sudo -n docker compose version` 必须是 2.x（本机实测 2.40.3+ds1-0ubuntu1~24.04.1）。
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/compose-smoke.ps1 -KeepOnFailure
@@ -192,6 +206,34 @@ function New-Token {
     return (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
 }
 
+# ★ 真机坑（2026-11-14 实测）：构建上下文里若存在**谁都读不出来**的凭据文件，
+#   buildkit 的 `load build context` 会以
+#       failed to xattr /mnt/e/.../mindcraft/tmp/<某次演练>/.mindserver-token: permission denied
+#   失败 —— 而这句话要等**整个上下文发完**才出现（本机：711 秒），读日志的人只会看到
+#   "构建失败"，很难把原因对到"某个 tmp 目录里的 token 文件"上。
+#   成因链：mindserver 写 token 时会把该文件的 DACL 清空（deny all，F-RT-003 的减少暴露窗口），
+#   进程被强杀 ⇒ 文件留在 mindcraft/tmp/ 里 ⇒ 下一次 compose build 直接死在这上面。
+#   （本机已复现：`icacls <file> /reset` 恢复正常继承后，同一份上下文即可构建。）
+#   这里只查"凭据形状"的文件名 —— 这类文件才会被 ACL 硬化；对全部 10 万文件做可读性探测太贵。
+function Get-UnreadableCredentialFile {
+    param([string]$Root)
+    $bad = New-Object System.Collections.Generic.List[string]
+    $cands = @(Get-ChildItem -LiteralPath $Root -Recurse -File -Force -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.FullName -notmatch '[\\/]node_modules[\\/]' -and
+                ($_.Name -eq 'keys.json' -or $_.Name -eq '.env' -or $_.Name -like '.env.*' -or
+                    $_.Name -like '*.token' -or $_.Name -like '.mindserver-token*')
+            })
+    foreach ($f in $cands) {
+        try {
+            $fs = [System.IO.File]::Open($f.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            $fs.Dispose()
+        }
+        catch { $bad.Add($f.FullName) }
+    }
+    return $bad
+}
+
 # 只取 HTTP 状态码（跟随重定向），与 release.ps1 的 Get-HttpProbe 同口径
 function Get-HttpCode {
     param([string]$Url)
@@ -311,7 +353,7 @@ Write-Info2 ('compose 文件存在：' + (Split-Path -Leaf $ComposeFile))
 $dockerCmd = Split-CommandPrefix $DockerExe
 $dv = Invoke-Capture -Command $dockerCmd -Arguments @('--version')
 if ($dv.Code -ne 0) {
-    Write-Skip ('docker 不可用（`' + $DockerExe + ' --version` 退出码 ' + $dv.Code + '）') '装 Docker Desktop/Engine；docker 在 WSL 里时用 -DockerExe "wsl -e sudo docker" -ProbeExe "wsl -e curl"。'
+    Write-Skip ('docker 不可用（`' + $DockerExe + ' --version` 退出码 ' + $dv.Code + '）') '装 Docker Desktop/Engine；docker 在 WSL 里时用 -DockerExe "wsl -e sudo -E docker" -ProbeExe "wsl -e curl"（-E 不能省：compose 的 MINDSERVER_TOKEN 插值靠它活下来）。'
 }
 Write-Info2 ('docker: ' + $dv.Text.Trim())
 
@@ -329,7 +371,7 @@ else {
         Write-Warn2 ('只有 compose v1：' + $cv1.Text.Trim() + '（建议升级到 v2，`docker compose` 是官方路线）')
     }
     else {
-        Write-Skip 'docker compose / docker-compose 都不可用' '装 compose v2 插件（Docker Desktop 自带）后重试。'
+        Write-Skip 'docker compose / docker-compose 都不可用' '装 compose v2 插件：Docker Desktop 自带；纯 WSL/Ubuntu 里执行 `wsl -e sudo -n apt-get install -y docker-compose-v2`（本机 2026-11-14 实测装到 2.40.3+ds1-0ubuntu1~24.04.1），然后 `wsl -e sudo -n docker compose version` 自证。'
     }
 }
 
@@ -348,6 +390,14 @@ if (Test-PortBusy -Port $ConsolePort) {
     Write-Skip ('宿主 127.0.0.1:' + $ConsolePort + ' 已被占用（很可能是正在运行的网页面板）') '先关掉面板（powershell -NoProfile -ExecutionPolicy Bypass -File scripts/stop-panel.ps1）再跑烟测；compose 的宿主端口是写死的，本脚本不会替你杀进程。'
 }
 Write-Info2 ('宿主 127.0.0.1:' + $ConsolePort + ' 空闲')
+
+# 构建上下文里读不出来的凭据文件会让 buildkit 在**发完上下文之后**才报
+# `failed to xattr …: permission denied`（本机实测要 12 分钟）。在这里先花几秒查掉。
+$stuckFiles = @(Get-UnreadableCredentialFile -Root $MindDir)
+if ($stuckFiles.Count -gt 0) {
+    Write-Skip ('构建上下文里有 ' + $stuckFiles.Count + ' 个读不出来的凭据文件（buildkit 会以 failed to xattr 失败）：' + "`n        " + ($stuckFiles -join "`n        ")) '这些文件多半是某次演练/面板被强杀后留下的 token（DACL 被清空 = 谁都读不出来）。修法：icacls "<上面那个文件>" /reset（恢复继承，非破坏）；确认是废弃物再删。'
+}
+Write-Info2 '构建上下文里没有读不出来的凭据文件（tmp/ 下被强杀留下的 deny-all token 会被这一步拦下）'
 
 # 系统临时文件：板计数用的 node 助手（等价于 release.ps1 里写临时 .mjs 的做法）
 $script:BoardHelper = Join-Path ([System.IO.Path]::GetTempPath()) ('mc-board-count-' + [guid]::NewGuid().ToString('N') + '.mjs')
@@ -387,6 +437,19 @@ if ($dockerCmd[0] -eq 'wsl') { $composeArgPath = Convert-ToWslPath $ComposeFile 
 
 $prevToken = $env:MINDSERVER_TOKEN
 $env:MINDSERVER_TOKEN = $token
+
+# ★ 真机坑（2026-11-14 实测）：docker 在 WSL 里时，token 要跨三道墙才到得了 `docker compose`
+#   的插值上下文 —— PowerShell 进程环境 → wsl.exe（**只转发 WSLENV 点名的变量**）→ sudo（`-E`）。
+#   第 ① 道由下面两行补（不这么做时，`wsl -e sudo -E docker compose config` 里拿不到 token，
+#   compose 的 `:?` 会立刻报"请先设置 MINDSERVER_TOKEN"，而人看到的却是"我明明设了"）。
+$prevWslEnv = $env:WSLENV
+if ($dockerCmd[0] -eq 'wsl') {
+    $wslEnvParts = @($env:WSLENV -split ':' | Where-Object { $_ -ne '' })
+    $alreadyNamed = @($wslEnvParts | Where-Object { ($_ -split '/')[0] -eq 'MINDSERVER_TOKEN' })
+    if ($alreadyNamed.Count -eq 0) { $wslEnvParts += 'MINDSERVER_TOKEN/u' }
+    $env:WSLENV = ($wslEnvParts -join ':')
+}
+
 $started = $false
 $failed = $false
 $keep = $false
@@ -396,12 +459,30 @@ try {
     # [2/8] 起容器（独立 project + 临时 token）
     # ──────────────────────────────────────────────────────────
     Write-Phase ('起容器：' + (($composeCmd + @('-p', $ProjectName, '-f', $composeArgPath, 'up', '-d', '--build')) -join ' '))
+    # ★ 先用 `compose config` 花 1 秒验证"token 真的到得了 compose 的插值上下文"。
+    #   不做这一步时，代价是：--build 跑完 5~15 分钟（npm ci + 原生模块）才在 up 阶段报一句
+    #   "请先设置 MINDSERVER_TOKEN"，而且报错点看起来与真实原因（sudo 清了环境变量）无关。
+    #   这一条是**前置检查**：不满足就是"未验证"（exit 2），不是断言失败（exit 1）。
+    $cfg = Invoke-Capture -Command $composeCmd -Arguments @('-p', $ProjectName, '-f', $composeArgPath, 'config') -WorkDir $MindDir
+    if ($cfg.Code -ne 0) {
+        Write-Skip ('compose config 解析失败（退出码 ' + $cfg.Code + '）—— 多半是 MINDSERVER_TOKEN 没到得了 docker 进程' + "`n" + ($cfg.Text.Trim())) 'docker 在 WSL 里且经 sudo 调用时，前缀必须带 -E：-DockerExe "wsl -e sudo -E docker"（sudo 默认 env_reset 会清空 MINDSERVER_TOKEN）。'
+    }
+    if ($cfg.Text -notmatch [regex]::Escape($token)) {
+        Write-Skip 'MINDSERVER_TOKEN 没有出现在 compose 插值结果里（token 真的传到了 shell，但没传到 docker 进程）' '同上：给 -DockerExe 前缀加 -E；若你自定义了前缀，确认它不吞掉环境变量（例如 `sudo -n docker` 一定吞）。'
+    }
+    Write-Info2 'compose config 插值通过：MINDSERVER_TOKEN 已进入容器环境（不是只在宿主 shell 里）'
 
     $up = Invoke-Capture -Command $composeCmd -Arguments @('-p', $ProjectName, '-f', $composeArgPath, 'up', '-d', '--build') -WorkDir $MindDir -Echo
     if ($up.Code -ne 0) {
         $failed = $true
         Write-Host '  --- compose logs（末 60 行）---' -ForegroundColor Yellow
         Invoke-Capture -Command $composeCmd -Arguments @('-p', $ProjectName, '-f', $composeArgPath, 'logs', '--tail', '60') -WorkDir $MindDir -Echo | Out-Null
+        # 这一类失败在日志末尾只有一行 `failed to xattr <path>: permission denied`，
+        # 与"构建上下文里有读不出来的文件"之间的关系不直观 —— 直接点名并给修法。
+        if ($up.Text -match 'failed to xattr\s+(\S+?):') {
+            $badPath = $Matches[1]
+            Stop-Smoke ('compose build 读不了构建上下文里的文件：' + $badPath) ('这是 DACL 被清空的凭据文件（多为某次演练被强杀后留下的 token），不是 Dockerfile/产物的问题。修法（非破坏）：在 Windows 上对同一文件执行 icacls "<该文件的 E:\ 路径>" /reset —— 上面的路径是 WSL 形式，/mnt/e/… 对应 E:\…；随后重跑本脚本。')
+        }
         Stop-Smoke ('docker compose up 失败（退出码 ' + $up.Code + '）') '看上面日志：build 失败多为缺 web-dist（先跑 scripts/release.ps1 -SkipDocker）；端口/挂载报错见 compose 文件里的注释。'
     }
     $started = $true
@@ -551,6 +632,9 @@ finally {
     if (Test-Path -LiteralPath $script:BoardHelper) { Remove-Item -LiteralPath $script:BoardHelper -Force -ErrorAction SilentlyContinue }
     if ($null -eq $prevToken) { Remove-Item Env:\MINDSERVER_TOKEN -ErrorAction SilentlyContinue }
     else { $env:MINDSERVER_TOKEN = $prevToken }
+    # WSLENV 也要还原：本脚本只是借它转发一次临时 token，不该给调用方留下副作用。
+    if ($null -eq $prevWslEnv) { Remove-Item Env:\WSLENV -ErrorAction SilentlyContinue }
+    else { $env:WSLENV = $prevWslEnv }
 }
 
 Write-Host ''

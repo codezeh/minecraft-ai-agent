@@ -37,14 +37,17 @@
     等 `Done (` 的上限秒数，默认 180。
 
 .EXAMPLE
-    pwsh scripts/e2e.ps1 -Scenario restart
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/e2e.ps1 -Scenario restart
     起服 → 建场地 → 停服 → 起服 → 断言 → 停服 → 重置 → 汇总。
 
 .EXAMPLE
-    pwsh scripts/e2e.ps1 -Scenario all
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/e2e.ps1 -Scenario all
     两个场景顺序跑（每个场景独立运行目录，互不影响）。
 
 .NOTES
+    ★ 本机只有 Windows PowerShell 5.1，**没有 pwsh**（PowerShell 7）。所以示例统一写
+      `powershell -NoProfile -ExecutionPolicy Bypass -File`；装了 pwsh 的机器把它换成 `pwsh` 亦可。
+      （R10 实测：写在文档里的 `pwsh ...` 在这台机器上直接跑不了。）
     退出码：0 = 全部场景/断言通过；1 = 有失败（逐条 PASS/FAIL 已打印，日志留在运行目录）。
 #>
 [CmdletBinding()]
@@ -180,7 +183,24 @@ function Start-TestServer {
     $err = Join-Path $RunDir 'server.err.log'
     $pidFile = Join-Path $RunDir 'server.pid'
     $ctl = Join-Path $MindDir 'tools/e2e_server_ctl.mjs'
-    if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log -Force }
+    # 取证（第十轮 W5 真机 E2E 发现）：原来每次起服都 `Remove-Item server.log`，
+    #   于是一个"起服→停服→再起服"的场景（restart/chest 都是）跑完后，磁盘上只剩**最后一次**
+    #   起服的原始日志：第一次的 `Done (x.xxxs)!`、bot 上线/离开、优雅停服的收尾行全被覆盖，
+    #   只剩汇总里那句"PASS 第一次起服"。要证明"真起过、真停过"就缺原文。
+    #   这里改成**滚动保留**（server.log → .1 → .2），文件名确定、不依赖时间戳，
+    #   取证时 `.2` = 第 1 次起服、`.1` = 第 2 次起服、无后缀 = 最后一次。
+    #   失败场景本来就保留运行目录（见主流程末尾），所以这些归档不会在出错时被清掉。
+    foreach ($base in @('server.log', 'server.err.log')) {
+        $cur = Join-Path $RunDir $base
+        if (-not (Test-Path -LiteralPath $cur)) { continue }
+        for ($i = 2; $i -ge 1; $i--) {
+            $prev = Join-Path $RunDir ($base + '.' + $i)
+            if (Test-Path -LiteralPath $prev) {
+                Move-Item -LiteralPath $prev -Destination (Join-Path $RunDir ($base + '.' + ($i + 1))) -Force
+            }
+        }
+        Move-Item -LiteralPath $cur -Destination (Join-Path $RunDir ($base + '.1')) -Force
+    }
     if (Test-Path -LiteralPath $pidFile) { Remove-Item -LiteralPath $pidFile -Force }
 
     # 用 `cmd /c start /b` 起守护器：让它脱离 PowerShell 的控制台（实测直接 Start-Process 时，

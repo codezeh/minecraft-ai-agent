@@ -1,33 +1,33 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-11-14T13:22:07Z",
+  "verifiedAt": "2026-11-14T17:46:36Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "1be570671ef709a2105956c0213fdf6a32035d8e",
-    "short": "1be5706",
+    "commit": "4819916d55e0f42571a176ab1eeaa5080a9dabb2",
+    "short": "4819916",
     "branch": "main",
-    "subject": "docs(audit-r8): 13 项修复的验收记录（含 captain 变异验证与两次无效变异的纠正、未验证边界、既有债务）",
+    "subject": "chore(r9): 前端 vue-tsc 升 major 清掉 3 条 moderate；重建产物；依赖与债务清理记录",
     "dirty": true,
     "dirtyCount": 2,
     "dirtyFiles": [
-      "M web/package-lock.json",
-      " M web/package.json"
+      "M scripts/compose-smoke.ps1",
+      " M scripts/e2e.ps1"
     ],
     "untrackedCount": 1,
     "untrackedSample": [
-      "docs/audit-r9/"
+      "docs/audit-r10/"
     ],
     "uiSourceHash": "sha256:e6ed4489d4212e94d5b4829ebdd90856622d3889aaa01a00022d367ce7a44db3",
     "uiSourceFiles": 43
   },
   "mindcraft": {
-    "commit": "3d09cf724e26b84b189f289899bdeabda14f2cb1",
-    "short": "3d09cf7",
+    "commit": "582ff49736de21298e4f19145af0679ff732c70b",
+    "short": "582ff49",
     "branch": "main",
-    "subject": "chore(r9): 拆掉 bot_paths↔world_store 环依赖；lint 棘轮降回基线；body-parser/glob 非破坏性升级",
+    "subject": "chore(r10): 依赖告警 24→0、5 条环依赖清零、src lint 197→0 并建棘轮、修 board 调度僵尸租约竞态与测试并行不安全",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -83,11 +83,11 @@
     "sources": [
       {
         "path": "mindcraft/src/agent/library/board_server.js",
-        "sha256": "290cfbb54a74ab89a07bdce2c1da2af08e6b3de0a9b569b5e54e5c1ab8205435"
+        "sha256": "74dfa61b75eae12abad616f225f0faa4fd5f360171898850017ea5dcbbb1cafe"
       },
       {
         "path": "mindcraft/src/mindcraft/mindserver.js",
-        "sha256": "bb2ef751c8a4ab81231761ec02526b09b70cdf1a89cfeef5a3a8518e2a69a30f"
+        "sha256": "0c1db176e9f6802973462fb2b948bc1b24f59a4f98e6be807a8112650e188d62"
       },
       {
         "path": "web/src/App.vue",
@@ -245,7 +245,7 @@
         "uiSites": [
           "web/src/stores/board.ts:73"
         ],
-        "serverHandler": "mindcraft/src/agent/library/board_server.js:649",
+        "serverHandler": "mindcraft/src/agent/library/board_server.js:652",
         "serverHandlerCount": 1
       },
       {
@@ -254,7 +254,7 @@
         "uiSites": [
           "web/src/stores/board.ts:105"
         ],
-        "serverHandler": "mindcraft/src/agent/library/board_server.js:832",
+        "serverHandler": "mindcraft/src/agent/library/board_server.js:835",
         "serverHandlerCount": 1
       },
       {
@@ -263,7 +263,7 @@
         "uiSites": [
           "web/src/views/SetupView.vue:131"
         ],
-        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2371",
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2434",
         "serverHandlerCount": 1
       },
       {
@@ -272,7 +272,7 @@
         "uiSites": [
           "web/src/views/SetupView.vue:126"
         ],
-        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2001",
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2064",
         "serverHandlerCount": 1
       },
       {
@@ -281,7 +281,7 @@
         "uiSites": [
           "web/src/views/SetupView.vue:84"
         ],
-        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:1996",
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2059",
         "serverHandlerCount": 1
       },
       {
@@ -290,7 +290,7 @@
         "uiSites": [
           "web/src/views/SetupView.vue:21"
         ],
-        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2499",
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2562",
         "serverHandlerCount": 1
       },
       {
@@ -299,7 +299,7 @@
         "uiSites": [
           "web/src/stores/agents.ts:611"
         ],
-        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2272",
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2335",
         "serverHandlerCount": 1
       },
       {
@@ -308,7 +308,7 @@
         "uiSites": [
           "web/src/stores/agents.ts:573"
         ],
-        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2151",
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2214",
         "serverHandlerCount": 1
       },
       {
@@ -317,7 +317,7 @@
         "uiSites": [
           "web/src/stores/agents.ts:595"
         ],
-        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2218",
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2281",
         "serverHandlerCount": 1
       },
       {
@@ -326,7 +326,7 @@
         "uiSites": [
           "web/src/stores/agents.ts:601"
         ],
-        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2248",
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2311",
         "serverHandlerCount": 1
       },
       {
@@ -335,7 +335,7 @@
         "uiSites": [
           "web/src/stores/agents.ts:579"
         ],
-        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2074",
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2137",
         "serverHandlerCount": 1
       },
       {
@@ -344,7 +344,7 @@
         "uiSites": [
           "web/src/stores/agents.ts:589"
         ],
-        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2186",
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2249",
         "serverHandlerCount": 1
       },
       {
@@ -355,7 +355,7 @@
           "web/src/stores/agents.ts:184",
           "web/src/stores/agents.ts:311"
         ],
-        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2926",
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2989",
         "serverHandlerCount": 1
       },
       {
@@ -365,7 +365,7 @@
           "web/src/stores/agents.ts:625",
           "web/src/stores/agents.ts:643"
         ],
-        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:3296",
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:3359",
         "serverHandlerCount": 1
       },
       {
@@ -374,7 +374,7 @@
         "uiSites": [
           "web/src/stores/agents.ts:434"
         ],
-        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2877",
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2940",
         "serverHandlerCount": 1
       },
       {
@@ -383,7 +383,7 @@
         "uiSites": [
           "web/src/views/SetupView.vue:196"
         ],
-        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2362",
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2425",
         "serverHandlerCount": 1
       },
       {
@@ -392,7 +392,7 @@
         "uiSites": [
           "web/src/views/SetupView.vue:194"
         ],
-        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2338",
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2401",
         "serverHandlerCount": 1
       }
     ],

@@ -1,0 +1,44 @@
+﻿
+dir     Name                        Length
+---     ----                        ------
+claims  banned-ips.json                  2
+claims  banned-players.json              2
+claims  bukkit.yml                    1148
+claims  commands.yml                   491
+claims  eula.txt                        11
+claims  help.yml                      2868
+claims  ops.json                         2
+claims  permissions.yml                  0
+claims  scenario-claims.log           7014
+claims  server.err.log                 126
+claims  server.log                    7621
+claims  server.pid                       5
+claims  server.properties             1762
+claims  spigot.yml                    4901
+claims  usercache.json                 108
+claims  version_history.json            51
+claims  whitelist.json                   2
+restart banned-ips.json                  2
+restart banned-players.json              2
+restart bukkit.yml                    1148
+restart commands.yml                   491
+restart eula.txt                        11
+restart help.yml                      2868
+restart ops.json                         2
+restart permissions.yml                  0
+restart restart-expect.json            644
+restart scenario-restart-stage.log     485
+restart scenario-restart-verify.log    846
+restart server.err.log                 126
+restart server.err.log.1               126
+restart server.log                    6535
+restart server.log.1                  8218
+restart server.pid                       5
+restart server.properties             1762
+restart spigot.yml                    4901
+restart usercache.json                 336
+restart version_history.json            51
+restart whitelist.json                   2
+
+
+
