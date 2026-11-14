@@ -15,7 +15,7 @@
  * 需要刷新时用 `!map refresh`（会扫一次球）。
  */
 import { mapDirOf } from './bot_paths.js';
-import { scanSphere, boxSurfaces, columnSurfaces, stats3d, T } from './terrain3d.js';
+import { scanSphere, scanOutcome, boxSurfaces, columnSurfaces, stats3d, T } from './terrain3d.js';
 import { loadLandmarks } from './landmarks.js';
 
 // 2026-11-02：不再自己拼路径，统一走 bot_paths.mapDirOf（零依赖 infra）
@@ -54,8 +54,18 @@ export function mapSummary(bot, opts = {}) {
         const scanR = Math.min(32, Math.max(16, spanBlocks));
         const r = scanSphere(bot, dir, { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) },
             scanR);
-        lines.push(`刚扫了半径 ${scanR} 格的球：新增 ${r.cells} 个可站立面` +
-            `（${r.columns} 列 / ${r.chunks} 区块），用时 ${r.ms}ms。`);
+        // ★ R7 第 3 项：扫描失败要**如实说出来**，不能当成"新增 0 个面"。
+        //   旧写法在失败时打出「新增 0 个可站立面」—— 读的人会以为扫过了、只是这里没东西；
+        //   真相是这一轮地图根本没更新，而**下面几段读的正是那张没更新的图**。
+        //   返回结构不动（mapSummary 返回的仍是这几行拼出来的文本），只多一行说明。
+        const oc = scanOutcome(r);
+        if (!oc.ok) {
+            lines.push(`刚扫了半径 ${scanR} 格的球：**扫描失败**（${oc.reason.slice(0, 60)}）` +
+                `—— 地图没有更新，下面的数据可能已经过时。`);
+        } else {
+            lines.push(`刚扫了半径 ${scanR} 格的球：新增 ${r.cells} 个可站立面` +
+                `（${r.columns} 列 / ${r.chunks} 区块），用时 ${r.ms}ms。`);
+        }
     }
 
     // ---- 二、库里有什么 ----

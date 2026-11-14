@@ -22,6 +22,9 @@
  */
 import { DatabaseSync } from 'node:sqlite';
 import Vec3 from 'vec3';
+// ★ R7 第 3 项：扫描失败要用**注册过的**错误码返回（`fail()` 对未注册码直接 throw）。
+//   注册点为什么在这里、不在 contract.js，见下面 TERRAIN_SCAN_FAILED 的说明。
+import { CODES } from './contract.js';
 
 /** 表面类型（与旧 SURF 保持一致，便于迁移） */
 export const T = {
@@ -246,17 +249,81 @@ export function classifyBlock(name) {
 }
 
 /**
+ * 「3D 扫描失败」的错误码（R7 第 3 项）。
+ *
+ * 为什么必须是一个**独立的码**：调用方对它的处置和别的失败完全不同 ——
+ * 扫描失败 = **地图没更新**，此时按库里那张旧图继续规划 = 拿旧地图当新地图用，
+ * 表现为"规划得很好、走起来全错"。所以它必须一路传到 walkTo 的返回值里，
+ * 让上层立刻停手（本轮不规划、不重扫），而不是被折成 NO_PATH 或一句 cells=0。
+ */
+export const TERRAIN_SCAN_FAILED = 'TERRAIN_SCAN_FAILED';
+
+// ★ 注册进 `contract.CODES`（`fail()` 对未注册码直接 throw；`tools/test_codes.mjs`
+//   也会把「用于 fail() 却没注册」的码判红）。
+//
+// 为什么注册点在这里而不是 contract.js：本项（R7 第 3 项）的写权限只有 terrain3d /
+// executor / map_query / skills 四个文件 + 两个新文件，contract.js **不在其中** ——
+// 四个分项并行实施，谁都能改它就会互相踩。所以注册做成**幂等的一行**，放在错误码
+// 定义旁边（唯一真相旁），并有用例守着（tools/terrain_scan_fail_unit.mjs 断言 CODES
+// 里确实有它、且 fail() 拿它不 throw）。最终提交时若 Lead 愿意，把这一行搬进
+// contract.js 的 CODES 数组即可：本行有 includes 守卫，搬走后自动变空操作，不会重复注册。
+if (!CODES.includes(TERRAIN_SCAN_FAILED)) CODES.push(TERRAIN_SCAN_FAILED);
+
+/**
+ * 扫描结果的**纯判据**（不读文件、不碰 bot —— 所以能离线单测）。
+ *
+ * 规则只有一条：`error` 是非空字符串 ⇒ 这次扫描失败。
+ *
+ * 为什么必须收敛成一个函数，而不是让每个调用方自己写 `if (res.error)`：
+ * 那条判断一旦写错或写漏，失败就被读成"这次扫到 0 个面"，规划器接着用旧地图 ——
+ * 静默失效，日志里看不出来（旧代码 `if (s.cells)` 恰好就是这种写法：
+ * 失败时 cells=0 ⇒ 连日志都不打 ⇒ 现场只看到"走了但结果不对"）。
+ * 收敛到一个函数，才有地方写清"为什么"，也才有地方测。
+ *
+ * @param {{cells?:number, error?:string}|null|undefined} res scanSphere 的返回值
+ * @returns {{ok:boolean, code:string|null, reason:string|null}}
+ *   失败：`{ ok:false, code:'TERRAIN_SCAN_FAILED', reason:'<SQLite 错误消息>' }`
+ *   成功：`{ ok:true, code:null, reason:null }`
+ *
+ * 注意：**不**看 `cells`。扫到 0 个面是合法结果（头顶全是空气 / 整片区块没加载），
+ * 不是故障；把"0 个面"当失败会让正常的高空/加载边缘场景全部报错。
+ */
+export function scanOutcome(res) {
+    const reason = (res && typeof res.error === 'string') ? res.error : '';
+    if (reason.trim() !== '') return { ok: false, code: TERRAIN_SCAN_FAILED, reason };
+    return { ok: true, code: null, reason: null };
+}
+
+/**
  * 扫一个**球形范围**（用户要求：以她的脚为中心）。
  *
  * 对球内的每一列 (x,z)，从球顶往下扫，遇到"空气→实心"的边界就记一条。
  * 球形而不是方形：她在洞里时，方形扫描会把大量视距外的方块算进来，
  * 而球形保证"扫描范围内的所有可站立面都拿到"，范围语义清晰。
  *
+ * ═══════════════════════════════════════════════════════════════════
+ * ★★ R7 第 3 项：**这个函数有两种返回形状，调用方必须检查 `error`。**
+ *
+ *   事务里任何异常（磁盘满 / 库只读 / 触发器 ABORT / 约束冲突 / 库被锁）都会
+ *   ROLLBACK 后返回 `{ cells: 0, columns: 0, ms, chunks: 0, error: '<消息>' }`。
+ *   **不看 `error` 的调用方会拿到一个 cells=0 的"成功结果"，然后按库里那张旧地图
+ *   继续规划** —— 地图压根没更新，规划却当它更新了。这正是本轮要消灭的静默失效。
+ *
+ *   判据一律走 `scanOutcome(res)`（纯函数，离线可测），别自己写 `if (res.error)`：
+ *   `if (s.cells)` 那种写法在失败时恰好为假 ⇒ 连日志都跳过 ⇒ 现场看着"什么都没发生"。
+ * ═══════════════════════════════════════════════════════════════════
+ *
  * @param {object} bot
  * @param {string} baseDir 3D 库所在目录
  * @param {{x:number,y:number,z:number}} center 球心（一般传她的脚）
  * @param {number} radius 半径（格）
- * @returns {{cells:number, columns:number, ms:number, chunks:number}}
+ * @returns {
+ *   {cells:number, columns:number, ms:number, chunks:number}
+ *   | {cells:0, columns:0, ms:number, chunks:0, error:string}
+ * }
+ *   成功：只有 4 个计数字段（**没有** `error` 键）。
+ *   失败：带**非空字符串** `error`，cells/columns/chunks 一律 0
+ *        （已 ROLLBACK，这一轮一个面都没写进库）。
  */
 export function scanSphere(bot, baseDir, center, radius = 32) {
     const t0 = Date.now();
@@ -418,7 +485,15 @@ export function scanSphere(bot, baseDir, center, radius = 32) {
         db.exec('COMMIT');
     } catch (e) {
         try { db.exec('ROLLBACK'); } catch { /* ignore */ }
-        return { cells: 0, columns: 0, ms: Date.now() - t0, chunks: 0, error: e.message };
+        // ★ R7 第 3 项：`error` 必须**永远是非空字符串** —— scanOutcome 的判据就靠它。
+        //   原来直接 `e.message`：抛的不是 Error（`throw 'disk full'`、某些驱动抛裸字符串、
+        //   或 message 恰好是空串）时它就是 undefined/'' ⇒ 失败会被判成成功，
+        //   等于这一项根本没修。所以这里做兜底，保证"进 catch ⇒ error 非空"。
+        const msg = String(e?.message ?? e ?? '').trim();
+        return {
+            cells: 0, columns: 0, ms: Date.now() - t0, chunks: 0,
+            error: msg !== '' ? msg : '扫描事务失败（底层未给出错误消息）',
+        };
     }
 
     return { cells, columns, ms: Date.now() - t0, chunks: touched.size };

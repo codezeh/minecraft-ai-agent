@@ -27,7 +27,7 @@ import { digBlock, isDiggable, canDigWithInventory } from './act_dig.js';
 import { climbUp, climbDown, isClimbable } from './act_climb.js';
 // 坠落/虚空反射（2026-11-02）：落点下方没支撑就拒绝走过去
 import { fallRisk } from './query_safe.js';
-import { scanSphere, stats3d, columnSurfaces, T, forgetSurface, noteDugSurface, classifyBlock } from './terrain3d.js';
+import { scanSphere, scanOutcome, TERRAIN_SCAN_FAILED, stats3d, columnSurfaces, T, forgetSurface, noteDugSurface, classifyBlock } from './terrain3d.js';
 import { plan3D } from './path_3d.js';
 import { ensureTraced } from './trace_bus.js';
 import { findScaffoldItem } from './scaffold_blocks.js';
@@ -798,6 +798,27 @@ async function stepUp(bot, opts = {}) {
 }
 
 /**
+ * 扫描失败的**诊断数据**（walkTo 的 fail(...) 第三参）。
+ *
+ * 为什么单独抽出来：两处扫描 + 两处异常分支共 4 个出口，字段必须一致，
+ * 否则"同一个错误码、不同形状的 data"会让上层和排查脚本各自猜。
+ *
+ * 字段只放**能定位现场**的三样：
+ *   rounds —— 卡在第几轮（0 = 第一轮还没开始规划）
+ *   scans  —— 这一趟总共扫了几次（含失败的那次：失败也算"试过"）
+ *   reason —— 失败原因，**截断到 60 字符**（沿用本文件既有风格：日志/消息里的
+ *             截断长度一律 60/80，避免把整条 SQLite 错误塞进模型上下文）
+ *
+ * @param {number} rounds
+ * @param {number} scans
+ * @param {string} reason
+ * @returns {{rounds:number, scans:number, reason:string}}
+ */
+function scanFailDiag(rounds, scans, reason) {
+    return { rounds, scans, reason: String(reason ?? '').slice(0, 60) };
+}
+
+/**
  * 走到目标（唯一入口）。
  *
  * @param {object} bot
@@ -977,15 +998,40 @@ export async function walkTo(bot, dest, opts = {}) {
         lastPos = { x: p.x, y: p.y, z: p.z };
 
         // ---- 1) 扫球 ----
+        //
+        // ★ R7 第 3 项：**扫描失败必须停，本轮不规划。**
+        //
+        //   旧代码是 `const s = scanSphere(...); if (s.cells) onEvent(...)`：
+        //   失败时 scanSphere 返回 `{cells:0, ..., error}`，`if (s.cells)` 恰好为假 ⇒
+        //   连日志都不打 ⇒ 接着拿**库里那张没更新的旧地图**去 plan3D。
+        //   后果不是"报个错"，而是"规划得挺好、执行全错"，且现场看不出原因
+        //   （地图没更新这件事只存在于一个没人读的字段里）。
+        //
+        //   现在：失败 ⇒ 立刻 return fail(TERRAIN_SCAN_FAILED)，不规划、不重扫。
+        //   （注：这里写常量名而不是带引号的字面量 —— tools/test_codes.mjs 是**文本扫描**
+        //    fail() 实参里带引号的大写码的，注释里出现那种写法会被它当成未注册的码误报红。）
+        //   异常也算扫描失败（事务没起来/库打不开），一并折成同一个码 ——
+        //   否则"抛异常"和"扫失败"两条路会有一致性缺口。
         if (rescan) {
+            let s = null;
             try {
-                const s = scanSphere(bot, mapDir,
+                s = scanSphere(bot, mapDir,
                     { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) }, SCAN_R);
-                scans++;
-                if (s.cells) onEvent({ type: 'scan3d', cells: s.cells, ms: s.ms, chunks: s.chunks });
             } catch (e) {
-                console.log('[walkTo] 3D 扫描失败:', String(e?.message ?? e).slice(0, 60));
+                // 保留一句现场日志：返回值里只有 60 字符，剩下的细节得能在控制台看到
+                console.log('[walkTo] 3D 扫描异常:', String(e?.message ?? e).slice(0, 60));
+                return fail(TERRAIN_SCAN_FAILED,
+                    `3D 扫描抛异常，本轮不规划（避免按旧地图走）：${String(e?.message ?? e).slice(0, 60)}`,
+                    scanFailDiag(rounds, scans, String(e?.message ?? e)));
             }
+            scans++;
+            const oc = scanOutcome(s);
+            if (!oc.ok) {
+                return fail(TERRAIN_SCAN_FAILED,
+                    `3D 扫描失败，本轮不规划（避免按旧地图走）：${oc.reason.slice(0, 60)}`,
+                    scanFailDiag(rounds, scans, oc.reason));
+            }
+            if (s.cells) onEvent({ type: 'scan3d', cells: s.cells, ms: s.ms, chunks: s.chunks });
         }
 
         // ---- 2) 3D 规划下一段 ----
@@ -1022,10 +1068,26 @@ export async function walkTo(bot, dest, opts = {}) {
             const code1 = plan?.code ?? 'THREW';
             onEvent({ type: 'plan-fail', round: rounds, code: code1 });
             if (rescan) {
+                // ★ R7 第 3 项：这里的重扫**同样要判**，旧代码是 `catch { /* ignore */ }`
+                //   而且**完全不看返回值** —— 重扫失败后照样 plan3D，等于"规划失败 →
+                //   重扫失败（无声）→ 拿旧地图再规划一次"，把同一个错误又犯一遍，
+                //   还白烧掉一次预算。现在：重扫失败 ⇒ 立刻返错，不再规划。
+                let s2 = null;
                 try {
-                    scanSphere(bot, mapDir, { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) }, SCAN_R);
-                    scans++;
-                } catch { /* ignore */ }
+                    s2 = scanSphere(bot, mapDir, { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) }, SCAN_R);
+                } catch (e) {
+                    console.log('[walkTo] 3D 重扫异常:', String(e?.message ?? e).slice(0, 60));
+                    return fail(TERRAIN_SCAN_FAILED,
+                        `规划失败后的重扫抛异常，本轮不重规划（避免按旧地图走）：${String(e?.message ?? e).slice(0, 60)}`,
+                        scanFailDiag(rounds, scans, String(e?.message ?? e)));
+                }
+                scans++;
+                const oc2 = scanOutcome(s2);
+                if (!oc2.ok) {
+                    return fail(TERRAIN_SCAN_FAILED,
+                        `规划失败后的重扫也失败（${oc2.reason.slice(0, 60)}），本轮不重规划（避免按旧地图走）`,
+                        scanFailDiag(rounds, scans, oc2.reason));
+                }
                 try {
                     plan = plan3D(mapDir, { x: p.x, y: surfY, z: p.z }, { x: aim.x, y: surfY, z: aim.z },
                         { maxNodes: 80000, margin: 24 });

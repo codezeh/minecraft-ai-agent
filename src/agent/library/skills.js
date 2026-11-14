@@ -4394,7 +4394,7 @@ import * as storage from './storage.js';
 //   terrain3d   真 3D 面数据（扫球 / 查询）
 //   terrain_view 渲染 + 方位工具（纯函数）
 // 方块知识（isPlayerBuiltBlock / NOT_GROUND / 危险枚举）统一在 world_model
-import { scanSphere, columnSurfaces, stats3d } from './terrain3d.js';
+import { scanSphere, scanOutcome, columnSurfaces, stats3d } from './terrain3d.js';
 import { sampleTerrain, renderTerrain, summarizeTerrain, compassOf, relativeDirection, summarizeHeights } from './terrain_view.js';
 import { facingOf as wmFacingOf, collectHazards as wmCollectHazards,
          mergeHazardBlobs as wmMergeHazardBlobs, isPlayerBuiltBlock as wmIsPlayerBuilt,
@@ -5780,7 +5780,7 @@ export function surveyArea(bot, radius = 24, opts = {}) {
      * @param {number} radius, how far to scan in blocks. Defaults to 24 (hard cap 32).
      *   ★ 第13条：原来默认 64 —— 一次 scanSphere 约 110 万次 blockAt + 12868 次 DELETE，
      *   直接把主线程按住好几秒。默认降到 24，scanSphere 入口再硬夹到 ≤32 兜底。
-     * @returns {Object} { ok, radius, cell, summary, stats, ascii, legend, blockSize, covers }
+     * @returns {Object} { ok, radius, cell, summary, stats, ascii, legend, blockSize, covers, scanError }
      * @example
      * const s = skills.surveyArea(bot, 24);
      * log(bot, s.summary + '
@@ -5795,12 +5795,24 @@ export function surveyArea(bot, radius = 24, opts = {}) {
     const mapDir = mapDirOf(bot);
 
     // 扫一次球，保证数据新鲜（用户定的"走到哪扫到哪"）
+    //
+    // ★ R7 第 3 项：扫描失败必须**如实进返回值**，不许当成"本次新扫 0 个面"静默通过。
+    //   下面 sampleTerrain 读的就是这张（没更新的）库，所以"扫描失败"这件事对
+    //   调用方是**有信息量的**：它意味着这张图可能是旧的。为此只加一个 `scanError`
+    //   字段（失败时为错误消息，正常为 null），既有字段含义一个都没动。
     let scanInfo = null;
+    let scanError = null;
     try {
         scanInfo = scanSphere(bot, mapDir,
             { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) }, Math.max(16, radius));
+        const oc = scanOutcome(scanInfo);
+        if (!oc.ok) {
+            scanError = oc.reason;
+            console.log('[surveyArea] 3D 扫描失败:', oc.reason.slice(0, 60));
+        }
     } catch (e) {
-        console.log('[surveyArea] 3D 扫描失败:', String(e?.message ?? e).slice(0, 60));
+        scanError = String(e?.message ?? e);
+        console.log('[surveyArea] 3D 扫描失败:', scanError.slice(0, 60));
     }
 
     const view0 = sampleTerrain(mapDir, { x: p.x, y: p.y, z: p.z }, radius, 4);
@@ -5808,7 +5820,9 @@ export function surveyArea(bot, radius = 24, opts = {}) {
     const summary = `扫描结果（半径 ${radius} 格）：` +
         `可站立面 ${st.ground} 格、未记录 ${st.unknown} 格；` +
         `水 ${st.water}、岩浆 ${st.lava}、树 ${st.tree}、建筑 ${st.built}` +
-        (scanInfo ? `；本次新扫 ${scanInfo.cells} 个面（${scanInfo.ms}ms）` : '') + '。';
+        (scanError
+            ? `；本次扫描失败（${scanError.slice(0, 60)}），地图未更新，上面是旧数据`
+            : (scanInfo ? `；本次新扫 ${scanInfo.cells} 个面（${scanInfo.ms}ms）` : '')) + '。';
     log(bot, `surveyArea @(${Math.floor(p.x)},${Math.floor(p.z)}): ${summary}`);
 
     // 默认降采样到 9x9：整张图约 110 字符，不会撞上 action_manager 的 500 字符截断。
@@ -5818,6 +5832,10 @@ export function surveyArea(bot, radius = 24, opts = {}) {
     return {
         ok: true, radius, cell: view0.cell,
         summary, hazards: st.lava > 0 ? 1 : 0, stats: st,
+        // R7 第 3 项：扫描失败的错误消息（正常为 null）。
+        // 注意 `ok` 仍是 true —— 这个动作本身成功了（它给了一张图，只是可能是旧的）；
+        // 要不要因"图是旧的"而停下，由调用方按 scanError 决定，不能在这里替它决定。
+        scanError,
         ascii: view.text,
         legend: view.legend,
         style: view.style,
