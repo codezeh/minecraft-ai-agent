@@ -1,0 +1,438 @@
+{
+  "schemaVersion": 1,
+  "verifiedAt": "2026-11-14T07:17:26Z",
+  "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
+  "evidence": [
+    "docs/audit-r7/release-compat.md"
+  ],
+  "parent": {
+    "commit": "6785a4b4f08cb732d421972126d67c33cf91f055",
+    "short": "6785a4b",
+    "branch": "main",
+    "subject": "docs(fixes5): 归档恢复演练报告（备份 P1 修复的证据）",
+    "dirty": true,
+    "dirtyCount": 8,
+    "dirtyFiles": [
+      "M scripts/clone-all.ps1",
+      " M scripts/deny-rcon-25575-in.ps1",
+      " M scripts/release.ps1",
+      " M scripts/start-panel.ps1",
+      " M scripts/tests/ops-regression.mjs",
+      " M web/scripts/offline-audit-web-batch2.mjs",
+      " M web/src/api/socket.ts",
+      " M web/src/views/SetupView.vue"
+    ],
+    "untrackedCount": 9,
+    "untrackedSample": [
+      "compat.lock.json",
+      "docs/audit-r7/",
+      "scripts/compat-lock.mjs",
+      "scripts/compose-smoke.ps1",
+      "scripts/lib/node_toolchain.ps1",
+      "scripts/lib/rcon_exposure.ps1",
+      "scripts/tests/compat-lock-unit.mjs",
+      "web/scripts/ack-offline-unit.mjs"
+    ],
+    "uiSourceHash": "sha256:033c8795c274f6e33118f0b7de5f3c024de7e249e8351d3d570b124d06584303",
+    "uiSourceFiles": 40
+  },
+  "mindcraft": {
+    "commit": "8ed67af290b61da010bd4a2aa0aae831142ba908",
+    "short": "8ed67af",
+    "branch": "main",
+    "subject": "fix(nav): 地形扫描失败不再被当成寻路问题；补数据库故障注入单测",
+    "dirty": false,
+    "dirtyCount": 0,
+    "dirtyFiles": [],
+    "untrackedCount": 0,
+    "untrackedSample": []
+  },
+  "protocol": {
+    "extraction": {
+      "uiRoot": "web/src",
+      "serverFiles": [
+        "mindcraft/src/mindcraft/mindserver.js",
+        "mindcraft/src/agent/library/board_server.js"
+      ],
+      "lifecycleIgnored": [
+        "connect",
+        "connect_error",
+        "connection",
+        "disconnect",
+        "disconnect-reason",
+        "error",
+        "timeout",
+        "uncaughtException",
+        "unhandledRejection"
+      ],
+      "readOnlyAllowlist": [
+        "board:claims",
+        "board:get",
+        "board:get-checkpoint",
+        "board:list",
+        "board:shared-find-item",
+        "board:shared-get",
+        "board:shared-list",
+        "get-events",
+        "get-full-state",
+        "get-map",
+        "get-memory",
+        "get-output",
+        "get-profile",
+        "get-profiles",
+        "get-settings",
+        "get-task-state",
+        "get-terrain",
+        "identity-status",
+        "listen-to-agents",
+        "request-map",
+        "request-terrain",
+        "server-log",
+        "server-status",
+        "team:chest-list",
+        "team:list"
+      ]
+    },
+    "sources": [
+      {
+        "path": "mindcraft/src/agent/library/board_server.js",
+        "sha256": "290cfbb54a74ab89a07bdce2c1da2af08e6b3de0a9b569b5e54e5c1ab8205435"
+      },
+      {
+        "path": "mindcraft/src/mindcraft/mindserver.js",
+        "sha256": "4ec1fa53b7b15defeacfa857ea23e772b37d98ffd114d5ff8df17e06453911d4"
+      },
+      {
+        "path": "web/src/App.vue",
+        "sha256": "fc203f46492bdf56fb2aacadf34e22807eab0d81d3909c8ba359b98ddb81ab3f"
+      },
+      {
+        "path": "web/src/api/ack-core.mjs",
+        "sha256": "856e578e9c8d2150b5595060ba0d0758f8413cb02d8e8aa0967d9583e65fcfac"
+      },
+      {
+        "path": "web/src/api/humanize.ts",
+        "sha256": "2055dab52fd0872b314749da5039a42f16a36a0bde88b27e66b6bbee6fba8aae"
+      },
+      {
+        "path": "web/src/api/socket.ts",
+        "sha256": "4ca6920a4b9f210454456129016d80a8c92144f77296b854ad9e1603fd6c06a5"
+      },
+      {
+        "path": "web/src/api/time.ts",
+        "sha256": "992a8693002c4037b8d65d9b64e0bab4b6bb19a4493903e0110699e12574fa4b"
+      },
+      {
+        "path": "web/src/api/types.ts",
+        "sha256": "e32842d04b9071cd45402158cb694cb490b660b443c8c468f28177bf04be7c3e"
+      },
+      {
+        "path": "web/src/components/ChatStream.vue",
+        "sha256": "2c9c291e0196aaf9b211425c6f94566b477aebd89be3dfeabe499161ab0af77e"
+      },
+      {
+        "path": "web/src/components/IdentityPanel.vue",
+        "sha256": "6d1f5d54f2683ec5da1f661ad8d259a4b19bebc93ec9f91d91fd2dc952471965"
+      },
+      {
+        "path": "web/src/components/InventoryGrid.vue",
+        "sha256": "1989a31359bac768ffa68cada4a07b8cc3e89c2e4cb258e9da9c3b0b20f812db"
+      },
+      {
+        "path": "web/src/components/QuickCommands.vue",
+        "sha256": "799b433f97962d8392cfa9216f9f4f3ee4c344e332c138f7682b340f88dd3f47"
+      },
+      {
+        "path": "web/src/components/StatusCard.vue",
+        "sha256": "ea1e676a4a514301e09a0e9cd020e7c03e6ba1507d75f4188c81ae70da5f3cb8"
+      },
+      {
+        "path": "web/src/components/TerrainCanvas.vue",
+        "sha256": "e4f8423730bea91fae5cc865832cff74af544cf4f4716a5884ee8424b50ffe90"
+      },
+      {
+        "path": "web/src/components/world/EventsPanel.vue",
+        "sha256": "b8ac2d214a75c8070112f8f2850a6c116c0bf6e5f662a2623570a56f53d52b14"
+      },
+      {
+        "path": "web/src/components/world/FederationPanel.vue",
+        "sha256": "9e10e1a9a39071705a6ad3cdc8372f2fea2411906a064fd0c467a108c054967a"
+      },
+      {
+        "path": "web/src/components/world/StockPanel.vue",
+        "sha256": "dba3b28402eb7ef6f5755e5c02691fc1f5dadca14556adfbc000e5bf1897b7f1"
+      },
+      {
+        "path": "web/src/components/world/TeamPanel.vue",
+        "sha256": "daaf2cb22321b3861edf202345fdf54c16d352df7fb0b9db6f07b9ce49344cab"
+      },
+      {
+        "path": "web/src/main.ts",
+        "sha256": "7bfd2484b2d10090e21a990f7f23d6a225b46766c4748260b7ff41ca500f71bd"
+      },
+      {
+        "path": "web/src/router.ts",
+        "sha256": "50198c9ba74c6fb88c147a8a7853497f08cb0f484d7fe33cec82500f04727e2c"
+      },
+      {
+        "path": "web/src/stores/agents.ts",
+        "sha256": "129219a8af203f97a8020d57ec64596f7323be2aded8a5df6d5c0e433baba1ac"
+      },
+      {
+        "path": "web/src/stores/board.ts",
+        "sha256": "0c864fcfcad4bfb62f285298e3331185092179d815febcf1d05afefe45bee413"
+      },
+      {
+        "path": "web/src/stores/config.ts",
+        "sha256": "9a7d579c3df1d2d198617602900d8be705fa595ed1bbbefcc812eaa2baa2e72b"
+      },
+      {
+        "path": "web/src/stores/diag.ts",
+        "sha256": "247c3b78776f45f40dcb41701aed66eed61dd770625c4cebc6792ea48d99a771"
+      },
+      {
+        "path": "web/src/stores/terrain.ts",
+        "sha256": "7a0196932d3e1bfaa5ee318716354ef11a96e0b5b6d5ac7d5297df6e5258def2"
+      },
+      {
+        "path": "web/src/stores/vault.ts",
+        "sha256": "382df1689ca3721256550a69bd9306796d768efb3db573612df5d7768d95eefb"
+      },
+      {
+        "path": "web/src/stores/world.ts",
+        "sha256": "6bc0ccea8ac95ba9f9b38f88261ac343d7a5bb1ec4d7c41b8bb7de3c9c270de3"
+      },
+      {
+        "path": "web/src/types/three-shim.d.ts",
+        "sha256": "5a2cdd3660a2f0375e3522162f7971290fc05d95b20ec8fb88c6e161185c1a66"
+      },
+      {
+        "path": "web/src/views/BoardView.vue",
+        "sha256": "f2e5ce0fb6e2845512b20ebd1e1cb074f590f5a6b0c416242b3f600b11c034af"
+      },
+      {
+        "path": "web/src/views/ConsoleView.vue",
+        "sha256": "0b3218af68daa71bac0aaed82eb27bfe09f229c7ff86d5b0b82ee85dca622b54"
+      },
+      {
+        "path": "web/src/views/DebugView.vue",
+        "sha256": "63d93aabb721ce7d1ba575906b600b968bdc7702ed153aa82bbf39fac38bddd2"
+      },
+      {
+        "path": "web/src/views/SettingsView.vue",
+        "sha256": "10803cd794c70115de4af961b81b58aa556670a90f168bd9ccd098031c6177db"
+      },
+      {
+        "path": "web/src/views/SetupView.vue",
+        "sha256": "b4ebebcce8b711c780ec5f15bc52f45d100ba00b79e029e11415cd8c6a8f8595"
+      },
+      {
+        "path": "web/src/views/TerrainView.vue",
+        "sha256": "6afb680b41e13e9a9235d6fb5c1dcd3dd6127140a1ecf9f429dc5175a54602b0"
+      },
+      {
+        "path": "web/src/views/VaultView.vue",
+        "sha256": "48e87139b5f3170256e4e0d339986638bc7d1050a703b1180469ffed96c7ca14"
+      },
+      {
+        "path": "web/src/views/WorldView.vue",
+        "sha256": "bde771065a81a4209f3d3d8927a9ae362d3ca4682ef1d4c59e31ed1cb3f2ecd2"
+      }
+    ],
+    "uiEvents": [
+      {
+        "event": "board:list",
+        "sideEffect": false,
+        "uiSites": [
+          "web/src/stores/board.ts:73"
+        ],
+        "serverHandler": "mindcraft/src/agent/library/board_server.js:649",
+        "serverHandlerCount": 1
+      },
+      {
+        "event": "board:set-state",
+        "sideEffect": true,
+        "uiSites": [
+          "web/src/stores/board.ts:105"
+        ],
+        "serverHandler": "mindcraft/src/agent/library/board_server.js:832",
+        "serverHandlerCount": 1
+      },
+      {
+        "event": "create-agent",
+        "sideEffect": true,
+        "uiSites": [
+          "web/src/views/SetupView.vue:131"
+        ],
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2371",
+        "serverHandlerCount": 1
+      },
+      {
+        "event": "get-profile",
+        "sideEffect": false,
+        "uiSites": [
+          "web/src/views/SetupView.vue:126"
+        ],
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2001",
+        "serverHandlerCount": 1
+      },
+      {
+        "event": "get-profiles",
+        "sideEffect": false,
+        "uiSites": [
+          "web/src/views/SetupView.vue:84"
+        ],
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:1996",
+        "serverHandlerCount": 1
+      },
+      {
+        "event": "get-settings",
+        "sideEffect": false,
+        "uiSites": [
+          "web/src/views/SetupView.vue:21"
+        ],
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2499",
+        "serverHandlerCount": 1
+      },
+      {
+        "event": "identity-avatar-relink",
+        "sideEffect": true,
+        "uiSites": [
+          "web/src/stores/agents.ts:567"
+        ],
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2272",
+        "serverHandlerCount": 1
+      },
+      {
+        "event": "identity-issue-code",
+        "sideEffect": true,
+        "uiSites": [
+          "web/src/stores/agents.ts:529"
+        ],
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2151",
+        "serverHandlerCount": 1
+      },
+      {
+        "event": "identity-recovery-issue",
+        "sideEffect": true,
+        "uiSites": [
+          "web/src/stores/agents.ts:551"
+        ],
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2218",
+        "serverHandlerCount": 1
+      },
+      {
+        "event": "identity-recovery-revoke",
+        "sideEffect": true,
+        "uiSites": [
+          "web/src/stores/agents.ts:557"
+        ],
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2248",
+        "serverHandlerCount": 1
+      },
+      {
+        "event": "identity-status",
+        "sideEffect": false,
+        "uiSites": [
+          "web/src/stores/agents.ts:535"
+        ],
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2074",
+        "serverHandlerCount": 1
+      },
+      {
+        "event": "identity-unbind",
+        "sideEffect": true,
+        "uiSites": [
+          "web/src/stores/agents.ts:545"
+        ],
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2186",
+        "serverHandlerCount": 1
+      },
+      {
+        "event": "listen-to-agents",
+        "sideEffect": false,
+        "uiSites": [
+          "web/src/stores/agents.ts:120",
+          "web/src/stores/agents.ts:149",
+          "web/src/stores/agents.ts:276"
+        ],
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2926",
+        "serverHandlerCount": 1
+      },
+      {
+        "event": "request-terrain",
+        "sideEffect": false,
+        "uiSites": [
+          "web/src/stores/agents.ts:581",
+          "web/src/stores/agents.ts:599"
+        ],
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:3286",
+        "serverHandlerCount": 1
+      },
+      {
+        "event": "send-message",
+        "sideEffect": true,
+        "uiSites": [
+          "web/src/stores/agents.ts:390"
+        ],
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2877",
+        "serverHandlerCount": 1
+      },
+      {
+        "event": "server-log",
+        "sideEffect": false,
+        "uiSites": [
+          "web/src/views/SetupView.vue:196"
+        ],
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2362",
+        "serverHandlerCount": 1
+      },
+      {
+        "event": "server-status",
+        "sideEffect": false,
+        "uiSites": [
+          "web/src/views/SetupView.vue:194"
+        ],
+        "serverHandler": "mindcraft/src/mindcraft/mindserver.js:2338",
+        "serverHandlerCount": 1
+      }
+    ],
+    "sideEffectingEvents": [
+      "board:set-state",
+      "create-agent",
+      "identity-avatar-relink",
+      "identity-issue-code",
+      "identity-recovery-issue",
+      "identity-recovery-revoke",
+      "identity-unbind",
+      "send-message"
+    ],
+    "unmatchedUiEvents": [],
+    "dynamicUiEmits": [
+      {
+        "site": "web/src/api/socket.ts:209",
+        "expression": "event"
+      },
+      {
+        "site": "web/src/api/socket.ts:92",
+        "expression": "ev"
+      },
+      {
+        "site": "web/src/stores/diag.ts:137",
+        "expression": "event"
+      }
+    ],
+    "counts": {
+      "uiEvents": 17,
+      "serverEvents": 67,
+      "uiFiles": 34
+    },
+    "otherRegistrars": [
+      "mindcraft/src/agent/library/rcon_client.js",
+      "mindcraft/src/agent/mindserver_proxy.js",
+      "mindcraft/src/mindcraft/mcserver.js",
+      "mindcraft/src/mindcraft/proc_control.js"
+    ],
+    "missingSources": []
+  }
+}

@@ -16,7 +16,10 @@
 #       $env:MC_PANEL_NO_SPAWN='1'; .\启动面板.bat
 
 param(
-    [switch]$DryRun
+    [switch]$DryRun,
+    # ★ R7 第 1 项：显式逃生门。默认**不放行** —— 门禁结论为 block 时脚本 exit 1；
+    #   只有显式带上本参数，才会打印红字风险声明后继续（见下方「RCON 暴露」门禁段）。
+    [switch]$AllowUnprotectedRcon
 )
 
 # 演练判定：参数优先，其次环境变量（任一成立即演练）
@@ -26,7 +29,10 @@ $ErrorActionPreference = 'Continue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 $root  = Split-Path -Parent $PSScriptRoot
-$node  = 'D:\Node\node.exe'
+# ★ R7 第 5 项：这行原来是 $node = 'D:\Node\node.exe' —— 把一台开发机的路径硬编码进仓库，
+#   换机必挂，而且从不校验版本。现在 Node 由 scripts/lib/node_toolchain.ps1 解析
+#   （MC_NODE_EXE → PATH → .tools\node*\node.exe），并在环境检查段真的执行 node --version
+#   要求 major >= 22。下方 $node 是**解析结果**，不再是常量。
 $panel = 'http://localhost:8080/console'
 $logDir = Join-Path $root 'logs'
 if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
@@ -70,6 +76,17 @@ if (-not (Test-Path -LiteralPath $guardLib)) {
 $procLib = Join-Path $PSScriptRoot 'lib/server_proc.ps1'
 if (-not (Test-Path -LiteralPath $procLib)) { Write-Bad "[错误] 缺少进程判据库：$procLib"; exit 1 }
 . $procLib
+
+# ★ R7 第 5 项：Node 的候选顺序与版本判定也是判据库（scripts/lib/node_toolchain.ps1）。
+#   Get-NodeCandidates 是纯路径逻辑（不执行 node），所以 ops-regression 能离线断言顺序；
+#   Resolve-NodeExe 才真的跑 node --version。
+$nodeLib = Join-Path $PSScriptRoot 'lib/node_toolchain.ps1'
+if (-not (Test-Path -LiteralPath $nodeLib)) {
+    Write-Bad "[错误] 缺少 Node 判据库：$nodeLib"
+    Write-Bad '        修法：从仓库重新检出 scripts/lib/node_toolchain.ps1。'
+    exit 1
+}
+. $nodeLib
 
 function Test-Port([int]$port) {
     $c = New-Object Net.Sockets.TcpClient
@@ -177,7 +194,23 @@ if (-not $java)               {
     Write-Bad '        照它的输出做完再重跑本脚本（说明见 README「从零供给（provision.ps1）」）。'
     exit 1
 }
-if (-not (Test-Path $node))   { Write-Bad "[错误] 找不到 Node: $node"; exit 1 }
+# ★ R7 第 5 项：Node 解析 + 版本门禁（原来是 Test-Path 'D:\Node\node.exe'，换机即挂）。
+#   候选顺序见 scripts/lib/node_toolchain.ps1：
+#     MC_NODE_EXE → PATH 上的 node → <仓库>\.tools\node*\node.exe → <仓库>\.tools\node.exe
+#   这里会真的执行一次 `node --version`（只读探针、瞬间退出）。演练模式下也照跑：
+#   演练的意义正是"在没有副作用的前提下验证工具链"，而"路径存在"证明不了版本够。
+$nodeState = Resolve-NodeExe -Root $root -Override $env:MC_NODE_EXE -MinMajor 22
+if (-not $nodeState.Ok) {
+    Write-Bad '[错误] 找不到可用的 Node（mindcraft/ 要求 major >= 22）'
+    Write-Bad ('        原因：' + $nodeState.Reason)
+    Write-Bad ('        MC_NODE_EXE 当前值：' + $(if ($env:MC_NODE_EXE) { $env:MC_NODE_EXE } else { '未设置' }))
+    Write-Bad '        修法：装 Node.js 22+ 并加入 PATH；或解压到 <仓库>\.tools\node-<版本>\ ；'
+    Write-Bad '              或设环境变量 MC_NODE_EXE 指向 node.exe 后重开本窗口。'
+    exit 1
+}
+$node = $nodeState.Path
+# 启动前打一行"用的哪个 node／什么版本／从哪来"—— 换机排障第一现场就是它（第 5 项要求）。
+Write-Ok ('node：' + $nodeState.Path + '   版本=' + $nodeState.Version + '   来源=' + $nodeState.Source)
 if (-not (Test-Path (Join-Path $root 'server\server.jar'))) {
     Write-Bad '[错误] 找不到 server\server.jar'
     Write-Bad '        修法（一次性供给）：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\provision.ps1'
@@ -185,22 +218,102 @@ if (-not (Test-Path (Join-Path $root 'server\server.jar'))) {
     exit 1
 }
 
-# ---------- 前置自检：RCON 暴露缓解是否还在（R6 #48）----------
-# 「收紧RCON.bat」是一条**不入库、换机即失效**的防火墙规则，之前没有任何脚本检查它：
-# 新机器上 25575 明文端口裸奔而没人知道。这里做只读自检（不拦不 WARN，不拦不 exit）：
-# 它是"部署硬要求"，缺了明确告知并指向那一条双击动作。
+# ---------- 前置门禁：RCON 暴露（第 1 项：fail closed）----------
+# 事实（读代码 + 读配置得到，不是推测）：Paper 1.21.8 没有独立的 rcon 绑定参数，RCON 只能
+#   跟 server-ip 走；本机 server-ip 为空 ⇒ RCON 监听 0.0.0.0:25575 ⇒ 同网段任何机器都能连。
+#   唯一"不连带收窄 25565"的缓解是防火墙规则 deny-rcon-25575-in，而它**不入库、换机即失效**。
+#
+# R6 #48 只做到"提示"：退出码 1/2 都只是 Write-Warn2 然后照常启动 —— 明知 25575 裸奔也起。
+# 现在改成**门禁**：判据在 scripts/lib/rcon_exposure.ps1（纯函数，可离线喂假事实测），
+# 这里只做 I/O：读 server.properties → 跑只读自检 → 交给判据 → 结论 block 就 exit 1。
+$rconLib = Join-Path $PSScriptRoot 'lib/rcon_exposure.ps1'
+if (-not (Test-Path -LiteralPath $rconLib)) {
+    Write-Bad "[错误] 缺少 RCON 判据库：$rconLib"
+    Write-Bad '        修法：从仓库重新检出 scripts/lib/rcon_exposure.ps1。'
+    exit 1
+}
+. $rconLib
+
+$rconProps = Join-Path $root 'server\server.properties'
+$rconBinding = Read-RconBinding -PropertiesPath $rconProps
+
+# 读不到文件时不许假装"RCON 没开"：Known=$false + Reason 会作为事实交给判据，
+# 判据只有在"防火墙也确认有效"时才肯放行（否则同样 block）。
+if (-not $rconBinding.Known -and $rconBinding.Reason) {
+    Write-Warn2 '[注意] 无法确认 RCON 绑定（不当作"已关闭"处理）：'
+    Write-Warn2 ('        ' + $rconBinding.Reason)
+}
+
 $rconDenyScript = Join-Path $PSScriptRoot 'deny-rcon-25575-in.ps1'
-if (Test-Path -LiteralPath $rconDenyScript) {
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $rconDenyScript -Verify | Out-Null
-    $rconState = $LASTEXITCODE
-    if ($rconState -eq 0) {
-        Write-Ok 'RCON 入站已收紧（防火墙规则 deny-rcon-25575-in 在位且形态正确）'
-    } elseif ($rconState -eq 1) {
-        Write-Warn2 '[警告] 没有防火墙规则 deny-rcon-25575-in：RCON 25575 对外暴露（server-ip 为空 ⇒ 监听 0.0.0.0）。'
-        Write-Warn2 '        修法：双击仓库根的「收紧RCON.bat」（需要一次 UAC），它会验证规则真的生效。'
+$rconVerifyExit = -1          # -1 = 没跑/跑不起来 ⇒ 判据按"无法判定"处理（= block）
+if ($rconBinding.Enabled -and $rconBinding.BindAll) {
+    if (Test-Path -LiteralPath $rconDenyScript) {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $rconDenyScript -Verify | Out-Null
+        $rconVerifyExit = $LASTEXITCODE
     } else {
-        Write-Warn2 '[警告] 防火墙规则 deny-rcon-25575-in 存在但形态不对（不是 TCP 25575 入站 block / 未启用）。'
-        Write-Warn2 '        修法：双击「收紧RCON.bat」重装一次（它是幂等的：先删后加）。'
+        # 自检脚本缺失 = "无法判定"，不是"已保护" ⇒ 交给判据 block，绝不静默跳过。
+        Write-Warn2 '[注意] 找不到 RCON 自检脚本，按"无法判定"处理（绝不当作已保护）：'
+        Write-Warn2 ('        ' + $rconDenyScript)
+        $rconVerifyExit = -1
+    }
+}
+
+$rconFacts = [ordered]@{
+    BindingKnown   = $rconBinding.Known
+    PropertiesPath = $rconProps
+    ActiveProfiles = @()
+}
+$rconGate = Resolve-RconExposureGate -Enabled $rconBinding.Enabled -BindAll $rconBinding.BindAll -VerifyExitCode $rconVerifyExit -Facts $rconFacts
+
+if ($rconGate.Action -eq 'ok') {
+    # 放行的三种情形分开说清楚（判据库的 Reasons 是 ASCII，这里给中文归纳）。
+    if (-not $rconBinding.Known) {
+        Write-Ok 'RCON 门禁：读不到 server.properties，但防火墙规则已验证在当前网络下生效 —— 25575 被覆盖'
+    } elseif (-not $rconBinding.Enabled) {
+        Write-Ok 'RCON 门禁：enable-rcon 不是 true —— 25575 不监听，无需防火墙规则'
+    } elseif (-not $rconBinding.BindAll) {
+        Write-Ok ('RCON 门禁：server-ip 已收窄到具体网卡（端口 ' + $rconBinding.Port + '），不是 0.0.0.0，无需防火墙规则')
+    } else {
+        Write-Ok ('RCON 门禁：enable-rcon=true 且 server-ip 为空，但防火墙规则 deny-rcon-25575-in 已在当前网络下验证生效（端口 ' + $rconBinding.Port + '）')
+    }
+} else {
+    Write-Host ''
+    Write-Bad '[门禁] RCON 暴露未收敛 —— 拒绝启动（不把"没验证"当"已保护"）。'
+    Write-Bad ('        自检退出码：' + $rconVerifyExit + '（0 有效 / 1 规则缺失 / 2 形态错 / 3 当前网络下不生效 / 4 无法判定）')
+    foreach ($r in @($rconGate.Reasons)) { Write-Bad ('        · ' + $r) }
+    Write-Host ''
+    Write-Warn2 '        判据库给出的可行修法：'
+    foreach ($h in @($rconGate.Hints)) { Write-Warn2 ('        - ' + $h) }
+
+    # 把自检脚本的原始输出直接打到控制台（不经管道捕获，中文才不会乱码）：
+    # 里面带着实际的 Profile / Enabled 值 —— 那正是排障要看的第一现场。
+    if (Test-Path -LiteralPath $rconDenyScript) {
+        Write-Warn2 '        下面是自检脚本的原始输出（含实际 Profile/Enabled 值）：'
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $rconDenyScript -Verify
+    }
+
+    if ($AllowUnprotectedRcon) {
+        Write-Host ''
+        Write-Host '  ============================================================' -ForegroundColor Red
+        Write-Host '  [风险] -AllowUnprotectedRcon 已生效：正在明确接受 RCON 暴露。' -ForegroundColor Red
+        Write-Host '         RCON 25575 仍可能从**其它入站路径**访问（同网段机器、手机热点、' -ForegroundColor Red
+        Write-Host '         路由器端口映射、VPN、以及任何绕开这条规则的网络配置）。' -ForegroundColor Red
+        Write-Host '         这条防火墙规则只拦走 Windows 防火墙栈的流量；它既不加密，也不改变' -ForegroundColor Red
+        Write-Host '         Paper 仍然 Listen 在 0.0.0.0:25575 的事实。仅在你**明确接受**该风险时使用。' -ForegroundColor Red
+        Write-Host '         正路：双击「收紧RCON.bat」重装规则后，不带本参数重跑。' -ForegroundColor Red
+        Write-Host '  ============================================================' -ForegroundColor Red
+        Write-Host ''
+    } else {
+        Write-Host ''
+        Write-Bad '        修法（任选其一，推荐第 1 条）：'
+        Write-Bad '          1) 双击仓库根的「收紧RCON.bat」重装一次防火墙规则（需要一次 UAC，幂等），然后重跑本脚本；'
+        Write-Bad '          2) 把 server\server.properties 的 enable-rcon 改成 false（代价：停止面板.bat 失去 RCON 优雅关服）；'
+        Write-Bad '          3) 明确接受风险时加参数 -AllowUnprotectedRcon（会打印红字风险声明后继续）。'
+        if ($dryRun) {
+            Write-Host ''
+            Write-Bad '        [DRYRUN] 这是门禁的真实结论（与是否 spawn 无关），因此演练同样以 exit 1 结束。'
+        }
+        exit 1
     }
 }
 
@@ -346,9 +459,16 @@ if ($panelState -eq 'ours') {
         Write-Warn2 '[预检] mindcraft\node_modules 不存在 —— mindserver 起不来（否则会空等 90 秒后失败）。'
         $mcLock = Join-Path $mcDir 'package-lock.json'
         if (Test-Path $mcLock) {
-            $npmCli = Join-Path (Split-Path -Parent $node) 'node_modules\npm\bin\npm-cli.js'
-            if (-not (Test-Path $npmCli)) {
+            # ★ R7 第 5 项：npm CLI 不再由 node 的父目录硬拼出来（那建立在"node 一定是
+            #   D:\Node\node.exe"之上）。Get-NpmCliPath 先找 node 兄弟目录的
+            #   node_modules\npm\bin\npm-cli.js，再找 PATH 里的 npm 并顺着 .cmd 壳找到它旁边
+            #   的 npm-cli.js —— 面板是用 `& <node> <npm-cli.js> ci` 调的，.cmd 壳 node 执行不了。
+            $npmCli = Get-NpmCliPath -NodeExe $node
+            if (-not $npmCli) {
                 Write-Bad "[错误] 找不到 npm CLI：$npmCli"
+                Write-Bad ('        node：' + $node)
+                Write-Bad ('        MC_NODE_EXE：' + $(if ($env:MC_NODE_EXE) { $env:MC_NODE_EXE } else { '未设置' }))
+                Write-Bad '        修法：装 Node 22+ 时勾选 npm（自带）；或把 MC_NODE_EXE 指向带 npm 的 node.exe。'
                 Write-Bad '        请到 mindcraft 目录手动执行：npm ci（不要加 --ignore-scripts，会静默丢掉 patches/）'
                 Read-Host '按回车退出'
                 exit 1

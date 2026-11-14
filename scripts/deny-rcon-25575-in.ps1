@@ -24,8 +24,22 @@
 # ★ R6 #48（2026-11-11）：新增 -Verify —— 只读自检，不需要管理员、不改任何东西。
 #   为什么必须有它：这条防火墙规则**不入库、换机即失效**，在此之前没有任何脚本能验证它
 #   （报告原话："该防护无法被任何脚本验证"）。start-panel 的前置检查现在会调用它，
-#   于是"新机器上 25575 裸奔"从"没人知道"变成"每次启动都提示"。
-#   退出码：0 = 规则在位且形态正确；1 = 规则不存在；2 = 规则存在但形态不对（未启用/方向错/端口错）。
+#   于是"新机器上 25575 裸奔"从"没人知道"变成"每次启动都拒绝"。
+#
+# ★ R7 第 1 项（2026-11-14）：-Verify 从「形态自检」升级为「**有效性**自检」。
+#   原来的判据只问"规则长得对不对"（Enabled/方向/Action/TCP/25575），有两个致命盲点：
+#     ① 不看 Profile —— 只覆盖「域」的规则，在自家 Wi-Fi（专用）或咖啡厅（公用）上
+#        一条包都不拦，而 -Verify 照样回 0「已收紧」。
+#     ② 不看 Get-NetFirewallProfile 的 Enabled —— 防火墙整体被关掉时，规则还在、
+#        形态还正确、回读还是 0，但一个包都不拦。
+#   现在：形态（含 Profile 覆盖）+ 当前真实网络类别逐类的「防火墙 Enabled 且规则适用」。
+#   退出码语义（四种非 0 都要能照做）：
+#     0 = 规则在位、形态正确，且在当前网络类别下真的生效
+#     1 = 规则不存在            ⇒ 25575 完全暴露
+#     2 = 规则形态不对（含 Profile 不覆盖）⇒ 等于没装
+#     3 = 规则形态对，但当前网络类别下不生效（该类防火墙被关 / 规则不适用该类）
+#     4 = 无法判定（没有活动网络、或 NetSecurity 只读 cmdlet 不可用/抛错）
+#   4 不许被读成通过：无法判定 = 没有证据证明被保护。
 [CmdletBinding()]
 param(
     [switch]$Verify
@@ -33,42 +47,223 @@ param(
 
 $ruleName = 'deny-rcon-25575-in'
 
-# 只读地判定规则当前形态：ok / missing / malformed
-function Get-RconRuleState {
+# ── 判据 A：规则的 Profile 是否覆盖某个网络类别 ─────────────────────────────
+# Windows 防火墙规则的 Profile 是 Domain/Private/Public 的集合，也可能是 Any。
+# 本机今天可能在家（专用）、明天在咖啡厅（公用），所以只认 Any 或"三类全覆盖"。
+function Test-RconProfileApplies {
+    param([string]$Profile, [string]$NetworkName)
+    if ([string]::IsNullOrWhiteSpace($Profile)) { return $false }
+    $set = @($Profile -split ',' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ -ne '' })
+    if ($set -contains 'any') { return $true }
+    $n = $NetworkName.Trim().ToLowerInvariant()
+    if ($set -contains $n) { return $true }
+    # 网络类别叫 DomainAuthenticated，而规则里的枚举名是 Domain —— 两者都要认。
+    if ($n -eq 'domain' -and ($set -contains 'domainauthenticated')) { return $true }
+    if ($n -eq 'domainauthenticated' -and ($set -contains 'domain')) { return $true }
+    return $false
+}
+
+function Test-RconProfileCoversAll {
+    param([string]$Profile)
+    foreach ($need in @('Domain', 'Private', 'Public')) {
+        if (-not (Test-RconProfileApplies -Profile $Profile -NetworkName $need)) { return $false }
+    }
+    return $true
+}
+
+# ── 判据 B：规则形态（只读；每一项都给出人能看懂的原因）─────────────────────
+function Get-RconRuleForm {
     param([string]$Name)
+    $form = [ordered]@{
+        Present   = $false
+        Ok        = $false
+        Enabled   = ''
+        Direction = ''
+        Action    = ''
+        Protocol  = ''
+        LocalPort = ''
+        Profile   = ''
+        Problems  = @()
+    }
     $rule = Get-NetFirewallRule -DisplayName $Name -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $rule) { return 'missing' }
-    $portOk = $false; $protoOk = $false
+    if (-not $rule) { return [pscustomobject]$form }
+    $form.Present = $true
+
+    $problems = New-Object System.Collections.ArrayList
     try {
         $pf = $rule | Get-NetFirewallPortFilter
-        $protoOk = ("{0}" -f $pf.Protocol) -eq 'TCP'
-        $portOk = (@("$($pf.LocalPort)" -split ',') -contains '25575')
-    } catch { return 'malformed' }
-    $dirOk = ("{0}" -f $rule.Direction) -eq 'Inbound'
-    $actOk = ("{0}" -f $rule.Action) -eq 'Block'
-    $enaOk = ("{0}" -f $rule.Enabled) -eq 'True'
-    if ($dirOk -and $actOk -and $enaOk -and $protoOk -and $portOk) { return 'ok' }
+        $form.Protocol = ("{0}" -f $pf.Protocol)
+        $form.LocalPort = ("{0}" -f $pf.LocalPort)
+    }
+    catch {
+        [void]$problems.Add('读不到端口筛选器（Get-NetFirewallPortFilter 失败）')
+    }
+    $form.Enabled = ("{0}" -f $rule.Enabled)
+    $form.Direction = ("{0}" -f $rule.Direction)
+    $form.Action = ("{0}" -f $rule.Action)
+    $form.Profile = ("{0}" -f $rule.Profile)
+
+    if ($form.Enabled -ne 'True') { [void]$problems.Add("Enabled=$($form.Enabled)（应为 True）") }
+    if ($form.Direction -ne 'Inbound') { [void]$problems.Add("Direction=$($form.Direction)（应为 Inbound）") }
+    if ($form.Action -ne 'Block') { [void]$problems.Add("Action=$($form.Action)（应为 Block）") }
+    if ($form.Protocol -ne 'TCP') { [void]$problems.Add("Protocol=$($form.Protocol)（应为 TCP）") }
+    $ports = @("$($form.LocalPort)" -split ',' | ForEach-Object { $_.Trim() })
+    if (-not ($ports -contains '25575')) { [void]$problems.Add("LocalPort=$($form.LocalPort)（应含 25575）") }
+    if (-not (Test-RconProfileCoversAll -Profile $form.Profile)) {
+        [void]$problems.Add("Profile=$($form.Profile)（必须为 Any，或同时覆盖 Domain/Private/Public；否则换到 Wi-Fi 就不生效）")
+    }
+
+    $form.Problems = @($problems)
+    $form.Ok = ($problems.Count -eq 0)
+    return [pscustomobject]$form
+}
+
+# 兼容旧调用点（install 分支的回读）：ok / missing / malformed 三态
+function Get-RconRuleState {
+    param([string]$Name)
+    $form = Get-RconRuleForm -Name $Name
+    if (-not $form.Present) { return 'missing' }
+    if ($form.Ok) { return 'ok' }
     return 'malformed'
 }
 
-if ($Verify) {
-    $state = Get-RconRuleState -Name $ruleName
-    if ($state -eq 'ok') {
-        Write-Host "  [ok] 防火墙规则 $ruleName 在位：TCP 25575 入站 block、已启用" -ForegroundColor Green
-        exit 0
+# ── 判据 C：当前真实网络类别（枚举不出结果 ≠ 安全）─────────────────────────
+function Get-ActiveNetworkProfiles {
+    # 返回 { Ok; Names=@(); Reason }
+    if (-not (Get-Command Get-NetConnectionProfile -ErrorAction SilentlyContinue)) {
+        return [pscustomobject]@{
+            Ok = $false; Names = @()
+            Reason = 'Get-NetConnectionProfile 不可用（这台机器没有 NetSecurity 只读 cmdlet），无法判定当前网络类别'
+        }
     }
-    if ($state -eq 'missing') {
+    $conns = @()
+    try { $conns = @(Get-NetConnectionProfile -ErrorAction Stop) }
+    catch {
+        return [pscustomobject]@{
+            Ok = $false; Names = @()
+            Reason = ('Get-NetConnectionProfile 抛错：' + $_.Exception.Message + ' —— 无法判定当前网络类别')
+        }
+    }
+    if ($conns.Count -eq 0) {
+        return [pscustomobject]@{
+            Ok = $false; Names = @()
+            Reason = 'Get-NetConnectionProfile 没有返回任何活动网络（断网 / 全部网卡禁用），无法判定当前网络类别'
+        }
+    }
+    $names = New-Object System.Collections.ArrayList
+    foreach ($c in $conns) {
+        $cat = ("{0}" -f $c.NetworkCategory)
+        switch ($cat) {
+            'DomainAuthenticated' { [void]$names.Add('Domain') }
+            'Private'             { [void]$names.Add('Private') }
+            'Public'              { [void]$names.Add('Public') }
+            default               { [void]$names.Add($cat) }
+        }
+    }
+    return [pscustomobject]@{ Ok = $true; Names = @($names | Select-Object -Unique); Reason = '' }
+}
+
+# ── 判据 D：某类防火墙是否启用（unknown 表示"问不出来"，不是"开着"）────────
+function Get-FirewallProfileEnabled {
+    param([string]$Name)
+    if (-not (Get-Command Get-NetFirewallProfile -ErrorAction SilentlyContinue)) { return 'unknown' }
+    try {
+        $p = Get-NetFirewallProfile -Profile $Name -ErrorAction Stop | Select-Object -First 1
+    }
+    catch { return 'unknown' }
+    if (-not $p) { return 'unknown' }
+    return ("{0}" -f $p.Enabled)
+}
+
+# ── 汇总：规则在当前网络下是否真的生效（0 / 3 / 4）─────────────────────────
+function Get-RconEffectiveness {
+    param($Form)
+
+    $active = Get-ActiveNetworkProfiles
+    if (-not $active.Ok) {
+        return [pscustomobject]@{ Code = 4; Reason = $active.Reason; Lines = @() }
+    }
+
+    $lines = New-Object System.Collections.ArrayList
+    $bad = New-Object System.Collections.ArrayList
+    $unknown = New-Object System.Collections.ArrayList
+
+    foreach ($n in $active.Names) {
+        $en = Get-FirewallProfileEnabled -Name $n
+        $applies = Test-RconProfileApplies -Profile $Form.Profile -NetworkName $n
+        [void]$lines.Add(("当前网络类别 {0}：该类防火墙 Enabled={1}，规则 Profile={2} 适用于该类={3}" -f $n, $en, $Form.Profile, $applies))
+        if ($en -eq 'unknown') {
+            [void]$unknown.Add("问不出 $n 类防火墙的 Enabled（Get-NetFirewallProfile 不可用或抛错）")
+        }
+        elseif ($en -ne 'True') {
+            [void]$bad.Add("$n 类网络下防火墙 Enabled=$en（=被关掉了，规则不拦任何包）")
+        }
+        elseif (-not $applies) {
+            [void]$bad.Add("规则 Profile=$($Form.Profile) 不适用于当前 $n 类网络")
+        }
+    }
+
+    if ($bad.Count -gt 0) {
+        return [pscustomobject]@{ Code = 3; Reason = ($bad -join '；'); Lines = @($lines) }
+    }
+    if ($unknown.Count -gt 0) {
+        return [pscustomobject]@{ Code = 4; Reason = ($unknown -join '；'); Lines = @($lines) }
+    }
+    return [pscustomobject]@{ Code = 0; Reason = ''; Lines = @($lines) }
+}
+
+if ($Verify) {
+    $form = Get-RconRuleForm -Name $ruleName
+
+    # ① 规则不存在：25575 完全暴露
+    if (-not $form.Present) {
         Write-Host "  [missing] 没有防火墙规则 $ruleName —— RCON 25575 仍对外暴露" -ForegroundColor Yellow
+        Write-Host '      不生效的原因：入站 block 规则根本不存在，同网段任何一台机器都能连 25575。' -ForegroundColor Yellow
+        Write-Host '      修法：双击仓库根的「收紧RCON.bat」（需要一次 UAC）。它是幂等的：先删后加再回读。' -ForegroundColor Yellow
         exit 1
     }
-    Write-Host "  [malformed] 防火墙规则 $ruleName 存在但形态不对（应: 入站/Block/TCP/25575/已启用）" -ForegroundColor Yellow
-    try {
-        $r = Get-NetFirewallRule -DisplayName $ruleName | Select-Object -First 1
-        $pf = $r | Get-NetFirewallPortFilter
-        Write-Host ("      实际: Enabled={0} Direction={1} Action={2} Protocol={3} LocalPort={4}" -f `
-            $r.Enabled, $r.Direction, $r.Action, $pf.Protocol, $pf.LocalPort) -ForegroundColor DarkGray
-    } catch { }
-    exit 2
+
+    # ② 形态不对（含 Profile 不覆盖）：等于没装
+    if (-not $form.Ok) {
+        Write-Host "  [malformed] 防火墙规则 $ruleName 存在但形态不对 —— 它在当前网络下不生效" -ForegroundColor Yellow
+        Write-Host ('      不生效的原因：' + ($form.Problems -join '；')) -ForegroundColor Yellow
+        Write-Host ("      实际: Enabled={0} Direction={1} Action={2} Protocol={3} LocalPort={4} Profile={5}" -f `
+            $form.Enabled, $form.Direction, $form.Action, $form.Protocol, $form.LocalPort, $form.Profile) -ForegroundColor DarkGray
+        Write-Host '      修法：双击「收紧RCON.bat」重装一次（先删后加，会回读校验），然后重跑本自检。' -ForegroundColor Yellow
+        exit 2
+    }
+
+    # ③ 形态对了，还要看当前网络类别下防火墙是否真的开着
+    $eff = Get-RconEffectiveness -Form $form
+    foreach ($l in @($eff.Lines)) { Write-Host ('      ' + $l) -ForegroundColor DarkGray }
+
+    if ($eff.Code -eq 4) {
+        Write-Host "  [undecidable] 无法判定 $ruleName 在当前网络下是否生效 —— 这不等于通过" -ForegroundColor Yellow
+        Write-Host ('      无法判定的原因：' + $eff.Reason) -ForegroundColor Yellow
+        Write-Host ("      规则本身: Enabled={0} Direction={1} Action={2} Protocol={3} LocalPort={4} Profile={5}" -f `
+            $form.Enabled, $form.Direction, $form.Action, $form.Protocol, $form.LocalPort, $form.Profile) -ForegroundColor DarkGray
+        Write-Host '      修法：① 确认这台机器有活动网络（插网线/连 Wi-Fi）后重跑本自检；' -ForegroundColor Yellow
+        Write-Host '            ② 若是在无网络的机器上准备部署，请在有网络时补做一次；' -ForegroundColor Yellow
+        Write-Host '            ③ 或者把 server.properties 的 enable-rcon 改成 false（机器人会失去 RCON 优雅关服）。' -ForegroundColor Yellow
+        exit 4
+    }
+
+    if ($eff.Code -eq 3) {
+        Write-Host "  [not-effective] 规则形态正确，但在当前网络下不生效 —— 25575 仍可从别的机器访问" -ForegroundColor Yellow
+        Write-Host ('      不生效的具体原因：' + $eff.Reason) -ForegroundColor Yellow
+        Write-Host ("      规则本身: Enabled={0} Direction={1} Action={2} Protocol={3} LocalPort={4} Profile={5}" -f `
+            $form.Enabled, $form.Direction, $form.Action, $form.Protocol, $form.LocalPort, $form.Profile) -ForegroundColor DarkGray
+        Write-Host '      修法：① 打开被关掉的那一类防火墙（需要管理员）：' -ForegroundColor Yellow
+        Write-Host '               Set-NetFirewallProfile -Profile <上面列出的类别> -Enabled True' -ForegroundColor Yellow
+        Write-Host '            ② 然后重跑本自检：powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\deny-rcon-25575-in.ps1 -Verify' -ForegroundColor Yellow
+        Write-Host '            ③ 或把 server.properties 的 enable-rcon 改成 false。' -ForegroundColor Yellow
+        exit 3
+    }
+
+    Write-Host "  [ok] 防火墙规则 $ruleName 在位，且在当前网络类别下生效：TCP 25575 入站 block、已启用" -ForegroundColor Green
+    Write-Host ("      实际: Enabled={0} Direction={1} Action={2} Protocol={3} LocalPort={4} Profile={5}" -f `
+        $form.Enabled, $form.Direction, $form.Action, $form.Protocol, $form.LocalPort, $form.Profile) -ForegroundColor DarkGray
+    exit 0
 }
 
 $ErrorActionPreference = 'Stop'
@@ -117,6 +312,26 @@ if ($state -ne 'ok') {
 Write-Host ''
 Write-Host '  ✅ 已添加入站拒绝规则：TCP 25575（RCON），profile=any' -ForegroundColor Green
 Write-Host ''
+# ★ R7 第 1 项（2026-11-14）：装完 ≠ 生效。
+#   上面那段形态回读只证明"规则长得对"，不证明它此刻拦得住包 —— 例如这一类防火墙
+#   被整体关掉时，规则在位、形态正确、回读也是 0，但一个包都不拦。
+#   所以这里用**与 -Verify 完全相同的判据**（Get-RconEffectiveness）再核对一次。
+#   注意：本脚本的退出码保持原语义（0 = 规则已安装且回读通过），但 start-panel 的
+#   门禁用的是同一判据 —— 不生效时它会**拒绝启动**，不会把"装过"当"安全"。
+$effAfter = Get-RconEffectiveness -Form (Get-RconRuleForm -Name $ruleName)
+if ($effAfter.Code -eq 0) {
+    Write-Host '  ✅ 当前网络类别下确实生效（逐类核对如下）' -ForegroundColor Green
+    foreach ($l in @($effAfter.Lines)) { Write-Host ('      ' + $l) -ForegroundColor DarkGray }
+} else {
+    Write-Host ("  [警告] 规则已添加，但**当前网络下不生效**（判定码 {0}）" -f $effAfter.Code) -ForegroundColor Red
+    Write-Host ('         具体原因：' + $effAfter.Reason) -ForegroundColor Yellow
+    foreach ($l in @($effAfter.Lines)) { Write-Host ('      ' + $l) -ForegroundColor DarkGray }
+    Write-Host '         修法：打开被关掉的那一类防火墙（需要管理员），例如：' -ForegroundColor Yellow
+    Write-Host '               Set-NetFirewallProfile -Profile <上面列出的类别> -Enabled True' -ForegroundColor Yellow
+    Write-Host '         然后重跑自检：scripts\deny-rcon-25575-in.ps1 -Verify' -ForegroundColor Yellow
+    Write-Host '         说明：这种情况下 start-panel 的门禁会拒绝启动（判据是同一份）。' -ForegroundColor DarkGray
+}
+
 Write-Host '  ── 怎么验证（缺一不可）───────────────────────────────' -ForegroundColor Cyan
 Write-Host '  A. 本机 loopback 仍通（证明 bot 没被误伤）：'
 Write-Host '       node -e "const net=require(\"net\");const s=net.connect(25575,\"127.0.0.1\",()=>{console.log(\"loopback OK\");s.end()});s.on(\"error\",e=>console.log(\"loopback FAIL\",e.message))"'

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
-import { socket, request, emitControl } from '../api/socket'
+// ★ R7 第 2 项：create-agent 改走 requestWithTimeout（统一 ack 层，见 api/socket.ts / api/ack-core.mjs），
+//   不再在这里裸 socket.emit —— 断线时事件进 socket.io sendBuffer，重连后会被真发出去（迟到的 spawn）。
+import { request, requestWithTimeout, emitControl } from '../api/socket'
 import { humanize, humanizeControl } from '../api/humanize'
 import { store, selectAgent } from '../stores/agents'
 
@@ -104,44 +106,60 @@ async function createAgent() {
   }
   creating.value = true
   createMsg.value = ''
-  // ★★★ WEB-009（2026-11-06 深度检查）：**create-agent 必须有 ack 超时**。
+  // ★★★ WEB-009（2026-11-06）+ R7 第 2 项（ack 收口）：create-agent 是**有副作用**的事件
+  //   （服务端 mindserver 会 spawn 一个子进程）。
   //
-  //   缺陷原貌：这里 `socket.emit('create-agent', settings, cb)` 然后 `new Promise(resolve)`，
+  //   缺陷原貌（WEB-009）：裸 socket.emit + `new Promise(resolve)`，
   //   resolve **只**在回调里被调用。断线 / 回调丢失 / 后端迟迟不回时：
   //     · 这个 Promise 永远 pending ⇒ `finally` 不执行 ⇒ `creating` 永远是 true
   //       （报告实测：creating=true 且 timeoutTimers=0）⇒ 按钮永久"创建中"，错误也不显示；
   //     · 用户以为卡死，刷新后重试 → 可能**重复创建**同名 agent。
+  //   残余缺陷（R7）：即使加了本地超时，**裸 socket.emit 仍绕过 request() 的 OFFLINE 拒发** ——
+  //   断线时 socket.io 把事件塞进 sendBuffer，重连后 emitBuffered 真发出去 ⇒ **迟到的 spawn**。
   //
-  //   修法（照报告"走统一 ack 超时 helper、超时显示结果未知并查询状态"）：
-  //     · 给 ack 一个明确的超时；超时后如实告诉用户"结果未知"，并**主动查一次** agent 列表；
-  //     · 补上 catch，任何异常都在界面上可见（原来 request 的 rejection 没人接）；
-  //     · 无论如何都会走到 finally 把 creating 复位。
-  let ackTimer: ReturnType<typeof setTimeout> | null = null
+  //   修法：走统一 ack 层 `requestWithTimeout`（内部 ack-core）：
+  //     · 断线 ⇒ 立即 `OFFLINE` 且**一次都不 emit**（事件进不了缓冲区）⇒ 可安全重试；
+  //     · 已发出但 20 秒无回执 ⇒ `UNKNOWN_RESULT`（结果未知），主动查一次 agent 列表再决定；
+  //     · 定时器归 ack-core（成功/失败/超时都 clearTimeout），这里不再自己记账；
+  //     · 无论如何都走到 finally 把 creating 复位。
   try {
     const pf = await request<{ ok: boolean; json?: any; reason?: string }>('get-profile', picked.value.file)
     if (!pf?.ok || !pf.json) { createMsg.value = '读 profile 失败：' + humanize(pf?.reason); return }
     const settings = { ...form.value, profile: pf.json, ...(confirmInsecure.value ? { confirm: true } : {}) }
     const name = pf.json.name
-    const ack = await new Promise<{ timedOut: boolean; res?: any }>((resolve) => {
-      ackTimer = setTimeout(() => resolve({ timedOut: true }), CREATE_ACK_TIMEOUT_MS)
-      socket.emit('create-agent', settings, (res: any) => resolve({ timedOut: false, res }))
-    })
-    if (ack.timedOut) {
-      createMsg.value = `创建请求 ${CREATE_ACK_TIMEOUT_MS / 1000} 秒没有回应 —— **结果未知**，`
-        + '正在重新读取 agent 列表确认（不要立刻重复创建）…'
-      await new Promise((r) => setTimeout(r, 800))
-      const seen = store.agents.some((a) => a.name === name)
-      createMsg.value = seen
-        ? `已确认 ${name} 创建成功（ack 丢了，但 agent 在列表里）`
-        : `仍未看到 ${name}：可能创建失败，也可能后端还在处理。请稍等再刷新列表，别急着重复点。`
-    } else {
-      createMsg.value = ack.res?.success ? `已创建 ${name}` : `失败：${ack.res?.error ? humanize(ack.res.error) : '未知错误'}`
+    try {
+      const ack = await requestWithTimeout<{ success?: boolean; error?: string }>(
+        'create-agent',
+        [settings],
+        CREATE_ACK_TIMEOUT_MS,
+      )
+      createMsg.value = ack?.success ? `已创建 ${name}` : `失败：${ack?.error ? humanize(ack.error) : '未知错误'}`
+    } catch (e: any) {
+      if (e?.code === 'OFFLINE') {
+        // 事件**根本没发出去** ⇒ 不可能已经 spawn，可以放心重试（这是与"结果未知"的关键区别）
+        createMsg.value = `未发送（当时断线），可以安全重试：${name} 还没有被创建。`
+          + '等连上 mindserver 后再点一次「创建」即可。'
+      } else if (e?.code === 'UNKNOWN_RESULT') {
+        createMsg.value = `创建请求 ${CREATE_ACK_TIMEOUT_MS / 1000} 秒没有回应 —— **结果未知**，`
+          + '正在重新读取 agent 列表确认（不要立刻重复创建）…'
+        // 服务端 create-agent 无论 ack 是否丢，都会紧跟一次 agents-status 推送；这里给它一点时间。
+        await new Promise((r) => setTimeout(r, 800))
+        // 断线时 store.agents 只是"上次看到的"（agentsStale），不能当成当前事实。
+        const stale = store.agentsStale
+        const seen = !stale && store.agents.some((a) => a.name === name)
+        createMsg.value = seen
+          ? `已确认 ${name} 创建成功（ack 丢了，但 agent 在列表里）`
+          : stale
+            ? `当前已断线，agent 列表是断开前的旧数据 —— 连上后再确认 ${name} 是否存在，别急着重复创建。`
+            : `仍未看到 ${name}：可能创建失败，也可能后端还在处理。请稍等再刷新列表，别急着重复点。`
+      } else {
+        createMsg.value = '创建过程出错：' + (e?.message || String(e))
+      }
     }
   } catch (e: any) {
-    // 原来这里没有 catch：request 的 rejection 直接变成 unhandled，界面什么都不显示
+    // 读 profile 就失败了（断线/服务端异常）：整段可见，不吞掉
     createMsg.value = '创建过程出错：' + (e?.message || String(e))
   } finally {
-    if (ackTimer) clearTimeout(ackTimer)   // ★ 不留悬挂定时器
     creating.value = false
   }
 }

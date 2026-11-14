@@ -1,4 +1,9 @@
 import { io, type Socket } from 'socket.io-client'
+// ★ R7 第 2 项：ack 语义收口到 `./ack-core.mjs`（纯 JS、零依赖，Node 单测直接 import，见
+//   web/scripts/ack-offline-unit.mjs）。这里只是薄封装，导出的名字/错误类型/超时口径都不许变。
+//   ack-core.mjs 没有 .d.ts（本仓红线：不新增依赖；tsconfig 也没开 allowJs），所以这一行要忽略类型：
+// @ts-ignore -- 纯 JS 模块，无类型声明；返回/错误形状在本文件的 RequestError 处统一约束
+import { createAckRequest as createAckRequestCore } from './ack-core.mjs'
 
 // 整页只允许一条连接：mindserver 按 socket 计数，重复 listen-to-agents 会重复起计时器。
 // dev 走 vite proxy，prod 与页面同源，两种模式都不需要写死端口。
@@ -63,30 +68,47 @@ export class RequestError extends Error {
   }
 }
 
+/** ack-core 的拒绝 → 界面认识的 `RequestError`（保持原来的 `instanceof RequestError` 语义）。 */
+function toRequestError(e: any, event: string): RequestError {
+  if (e instanceof RequestError) return e
+  const code: RequestErrorCode = e?.code === 'OFFLINE' ? 'OFFLINE' : 'UNKNOWN_RESULT'
+  const message = typeof e?.message === 'string' && e.message ? e.message : `请求失败（${code}）：${event}`
+  return new RequestError(code, event, message)
+}
+
 /**
- * 带超时的 ack 调用。
+ * 所有 ack 请求的唯一通道（R7 第 2 项）：**断线判据 / 超时 / 定时器清理 / 只落一次** 全在
+ * `ack-core` 里，这里只负责"把真实 socket 与文案接上去"，不做第二套实现。
+ */
+function runAck<T>(
+  event: string,
+  args: any[],
+  timeoutMs: number,
+  messages: { offline: string; unknown: string },
+): Promise<T> {
+  const pending = createAckRequestCore({
+    // 函数形式：每次调用都读**当前**连接状态（不能把瞬时值缓存成常量）
+    isConnected: () => socket.connected === true,
+    emit: (ev: string, ...rest: any[]) => (socket as any).emit(ev, ...rest),
+    event,
+    args,
+    timeoutMs,
+    messages,
+  }) as Promise<T>
+  return pending.catch((e: any) => { throw toRequestError(e, event) })
+}
+
+/**
+ * 带超时的 ack 调用（默认 15s）。
  *
  * ★ WEB-001：断线时不许把事件塞进 sendBuffer（重连会把旧命令真发出去）。
  * 所以：没连接立即以 `OFFLINE` 拒绝且**不 emit**；已发出但超时则以 `UNKNOWN_RESULT` 拒绝。
+ * 实现已收口到 `ack-core.mjs`（R7 第 2 项），行为与文案保持不变。
  */
 export function request<T = any>(event: string, ...args: any[]): Promise<T> {
-  const timeoutMs = 15000
-  if (!socket.connected) {
-    return Promise.reject(new RequestError('OFFLINE', event, '未连接到 mindserver，请求未发送：' + event))
-  }
-  return new Promise((resolve, reject) => {
-    let done = false
-    const timer = setTimeout(() => {
-      if (done) return
-      done = true
-      reject(new RequestError('UNKNOWN_RESULT', event, '请求已发出但没有回执，结果未知：' + event))
-    }, timeoutMs)
-    ;(socket as any).emit(event, ...args, (res: T) => {
-      if (done) return
-      done = true
-      clearTimeout(timer)
-      resolve(res)
-    })
+  return runAck<T>(event, args, 15000, {
+    offline: '未连接到 mindserver，请求未发送：' + event,
+    unknown: '请求已发出但没有回执，结果未知：' + event,
   })
 }
 
@@ -96,23 +118,28 @@ export function request<T = any>(event: string, ...args: any[]): Promise<T> {
  * 断线仍然立即 `OFFLINE` 且**不 emit**（WEB-001 同口径）；发出后没回执 ⇒ `UNKNOWN_RESULT`。
  */
 export function requestRead<T = any>(event: string, payload: any = {}, timeoutMs = 6000): Promise<T> {
-  if (!socket.connected) {
-    return Promise.reject(new RequestError('OFFLINE', event, '未连接到 mindserver，请求未发送：' + event))
-  }
   const wait = Math.max(1000, Number(timeoutMs) || 6000)
-  return new Promise((resolve, reject) => {
-    let done = false
-    const timer = setTimeout(() => {
-      if (done) return
-      done = true
-      reject(new RequestError('UNKNOWN_RESULT', event, '只读请求没有回执，结果未知：' + event))
-    }, wait)
-    ;(socket as any).emit(event, payload, (res: T) => {
-      if (done) return
-      done = true
-      clearTimeout(timer)
-      resolve(res)
-    })
+  return runAck<T>(event, [payload], wait, {
+    offline: '未连接到 mindserver，请求未发送：' + event,
+    unknown: '只读请求没有回执，结果未知：' + event,
+  })
+}
+
+/**
+ * 超时可调的 ack 调用 —— 给"慢但必须有回执"的**有副作用**事件用（如 `create-agent`：后端要起子进程）。
+ *
+ * ★ R7 第 2 项：`create-agent` 原来在 SetupView 里裸 `socket.emit`，断线时事件会进 sendBuffer，
+ * 重连后被真发出去 ⇒ **迟到的 spawn**。现在它和别的事件走同一条通道：断线立即 `OFFLINE` 且不 emit。
+ *
+ * @param event     事件名
+ * @param args      事件参数**数组**（原样展开传给 `socket.emit`，回调由本层追加）
+ * @param timeoutMs 等回执的毫秒数
+ */
+export function requestWithTimeout<T = any>(event: string, args: any[] = [], timeoutMs = 15000): Promise<T> {
+  const wait = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) >= 0 ? Number(timeoutMs) : 15000
+  return runAck<T>(event, Array.isArray(args) ? args : [args], wait, {
+    offline: '未连接到 mindserver，请求未发送：' + event,
+    unknown: '请求已发出但没有回执，结果未知：' + event,
   })
 }
 

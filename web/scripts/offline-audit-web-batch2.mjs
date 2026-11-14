@@ -95,11 +95,19 @@ const check = (name, cond, detail = '') => {
 {
   const setup = read('src/views/SetupView.vue')
   check('WEB-009 定义了 ack 超时常量', /CREATE_ACK_TIMEOUT_MS\s*=\s*\d+/.test(setup))
-  check('WEB-009 ack 有超时分支（timedOut）', /timedOut/.test(setup))
+  // ★ R7 第 2 项：create-agent 改走统一 ack 层（api/socket.ts → api/ack-core.mjs），
+  //   超时不再由本视图自己 setTimeout 记账。断言钉「意图 + 防回退」：
+  //   · 超时值仍由 CREATE_ACK_TIMEOUT_MS 提供，且经 requestWithTimeout 生效；
+  //   · 不许退回裸 socket.emit('create-agent')（断线会把事件塞进 sendBuffer，重连后迟到 spawn）。
+  check('WEB-009 ack 有超时（超时经统一 ack 层生效，不是本地裸定时器）',
+    /CREATE_ACK_TIMEOUT_MS/.test(setup)
+    && /requestWithTimeout(<[\s\S]{0,220}?>)?\(\s*'create-agent'/.test(setup)
+    && !/socket\.emit\(\s*'create-agent'/.test(setup)
+    && !/clearTimeout\(ackTimer\)/.test(setup))
   check('WEB-009 超时后去核对 agent 列表而不是只说"失败"', /store\.agents\.some/.test(setup))
   check('WEB-009 有 catch（原来 rejection 无人接）', /catch\s*\(e:\s*any\)/.test(setup))
-  check('WEB-009 finally 里清掉定时器且复位 creating',
-    /clearTimeout\(ackTimer\)/.test(setup) && /creating\.value\s*=\s*false/.test(setup))
+  check('WEB-009 finally 里复位 creating（定时器归 ack 层，视图不再自己记账）',
+    /creating\.value\s*=\s*false/.test(setup) && !/ackTimer/.test(setup))
 }
 
 // ══════════════════════════════════════════════════════════════════

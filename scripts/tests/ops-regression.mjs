@@ -531,5 +531,381 @@ ConvertTo-Json -InputObject @($res) -Compress
     `→ CIM 出现 ${(startSrc.match(/Get-CimInstance/g) || []).length} 次`)
 }
 
+// ════════════════════════════════════════════════════════════
+// R7 第 1 项：RCON 门禁必须 fail closed（而不是"警告后继续"）
+//
+// 为什么这样测：R6 #56 的教训正是"只 grep 源码文本不算验证"。这里把判据库
+// **真的 dot-source 进 PowerShell**，喂假事实（Enabled / BindAll / 自检退出码 /
+// Facts），断言 ok 还是 block。谁把判据改回"退出码 1/2/3/4 也放行"，下面的
+// PASS 立刻变 FAIL —— 而这一切不需要真起一个服、不需要管理员、不碰防火墙。
+// ════════════════════════════════════════════════════════════
+{
+  const PROBE = `param([string]$RconLib, [string]$NodeLib, [string]$TmpDir)
+$ErrorActionPreference = 'Stop'
+. $RconLib
+. $NodeLib
+$out = @{}
+
+$cases = @(
+  @{ k = 'disabled';  e = $false; b = $true;  c = 1 },
+  @{ k = 'narrowed';  e = $true;  b = $false; c = 1 },
+  @{ k = 'protected'; e = $true;  b = $true;  c = 0 },
+  @{ k = 'missing';   e = $true;  b = $true;  c = 1 },
+  @{ k = 'malformed'; e = $true;  b = $true;  c = 2 },
+  @{ k = 'inactive';  e = $true;  b = $true;  c = 3 },
+  @{ k = 'undecided'; e = $true;  b = $true;  c = 4 },
+  @{ k = 'nullcode';  e = $true;  b = $true;  c = $null },
+  @{ k = 'garbage';   e = $true;  b = $true;  c = 'not-a-code' }
+)
+foreach ($c in $cases) {
+    $g = Resolve-RconExposureGate -Enabled $c.e -BindAll $c.b -VerifyExitCode $c.c
+    $out[$c.k] = @{ action = $g.Action; reasons = @($g.Reasons).Count; hints = @($g.Hints).Count; text = (@($g.Reasons) -join ' ') }
+}
+
+$g = Resolve-RconExposureGate -Enabled $false -BindAll $true -VerifyExitCode 4 -Facts @{ BindingKnown = $false }
+$out['unknown_nofw'] = @{ action = $g.Action; text = (@($g.Reasons) -join ' ') }
+$g = Resolve-RconExposureGate -Enabled $true -BindAll $true -VerifyExitCode 0 -Facts @{ BindingKnown = $false }
+$out['unknown_fwok'] = @{ action = $g.Action }
+$g = Resolve-RconExposureGate -Enabled $true -BindAll $true -VerifyExitCode 3 -Facts @{ ActiveProfiles = @('Public') }
+$out['inactive_facts'] = @{ action = $g.Action; text = (@($g.Reasons) -join ' ') }
+
+$p1 = Join-Path $TmpDir 'bind-open.properties'
+Set-Content -LiteralPath $p1 -Value @('# open binding', 'server-ip=', 'enable-rcon=true', 'rcon.port=25575') -Encoding ASCII
+$b = Read-RconBinding -PropertiesPath $p1
+$out['bind_open'] = @{ enabled = $b.Enabled; port = $b.Port; bindAll = $b.BindAll; known = $b.Known }
+
+$p2 = Join-Path $TmpDir 'bind-narrow.properties'
+Set-Content -LiteralPath $p2 -Value @('server-ip=127.0.0.1', 'enable-rcon=true', 'rcon.port=25576') -Encoding ASCII
+$b = Read-RconBinding -PropertiesPath $p2
+$out['bind_narrow'] = @{ enabled = $b.Enabled; port = $b.Port; bindAll = $b.BindAll; known = $b.Known }
+
+$b = Read-RconBinding -PropertiesPath (Join-Path $TmpDir 'does-not-exist.properties')
+$out['bind_missing'] = @{ enabled = $b.Enabled; known = $b.Known; exists = $b.Exists; reason = $b.Reason }
+
+$cands = @(Get-NodeCandidates -Root $TmpDir)
+$out['node_candidates'] = @($cands)
+$withOverride = @(Get-NodeCandidates -Root $TmpDir -Override (Join-Path $TmpDir 'explicit-node.exe'))
+$out['node_override_first'] = @{ first = $withOverride[0]; count = $withOverride.Count }
+
+$rn = Resolve-NodeExe -Root $TmpDir -MinMajor 22
+$out['node_resolve'] = @{ ok = $rn.Ok; path = $rn.Path; source = $rn.Source; version = $rn.Version; major = $rn.Major }
+
+$rn2 = Resolve-NodeExe -Root $TmpDir -MinMajor 999
+$out['node_too_old'] = @{ ok = $rn2.Ok; reason = $rn2.Reason }
+
+$brokenExe = Join-Path (Join-Path $TmpDir '.tools') 'node.exe'
+$rn3 = Resolve-NodeExe -Root $TmpDir -Override $brokenExe -MinMajor 22
+$out['node_skip_broken'] = @{ ok = $rn3.Ok; path = $rn3.Path; version = $rn3.Version }
+
+$npm = Get-NpmCliPath -NodeExe $rn.Path
+$out['npm_cli'] = @{ path = [string]$npm; exists = [bool]($npm -and (Test-Path -LiteralPath $npm)) }
+$npm2 = Get-NpmCliPath -NodeExe (Join-Path $TmpDir 'node.exe')
+$out['npm_from_bogus_node'] = @{ path = [string]$npm2; exists = [bool]($npm2 -and (Test-Path -LiteralPath $npm2)) }
+
+ConvertTo-Json -InputObject $out -Depth 8 -Compress
+`
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'r7gate-'))
+  const tools = path.join(work, '.tools')
+  fs.mkdirSync(path.join(tools, 'node-v22.0.0'), { recursive: true })
+  // 一个"存在但根本不能执行"的假 node：判据必须跳过它，而不是当成可用
+  fs.writeFileSync(path.join(tools, 'node-v22.0.0', 'node.exe'), '')
+  fs.writeFileSync(path.join(tools, 'node.exe'), '')
+
+  const tmp = path.join(os.tmpdir(), `r7gate-${process.pid}-${Date.now()}.ps1`)
+  fs.writeFileSync(tmp, PROBE, 'utf8')
+  const r = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', tmp,
+    path.join(ROOT, 'scripts/lib/rcon_exposure.ps1'),
+    path.join(ROOT, 'scripts/lib/node_toolchain.ps1'),
+    work], { encoding: 'utf8', cwd: ROOT })
+  fs.rmSync(tmp, { force: true })
+  const tail = (r.stdout || '').trim().split(/\r?\n/).pop() || ''
+  let G = null
+  try { G = JSON.parse(tail) } catch { /* 下面逐条 FAIL 会带出原始输出 */ }
+  check('R7-1/5 两个判据库能被真 PowerShell 加载并出结论', G !== null,
+    `→ status=${r.status} out=${tail.slice(0, 200)}${(r.stderr || '').slice(0, 300)}`)
+
+  if (G) {
+    // ── 判据表：只有三种情形可以 ok ───────────────────────────────
+    check('R7-1 RCON 未启用 ⇒ ok', G.disabled.action === 'ok', `→ ${G.disabled.action}`)
+    check('R7-1 已收窄网卡（server-ip 非空）⇒ ok', G.narrowed.action === 'ok', `→ ${G.narrowed.action}`)
+    check('R7-1 启用+监听全部网卡+规则有效(exit 0) ⇒ ok', G.protected.action === 'ok', `→ ${G.protected.action}`)
+
+    // ── 核心：1/2/3/4 一律 block（改回"警告后继续"这里就红）──────
+    for (const [k, label, code] of [
+      ['missing', '规则缺失(exit 1)', 'exit=1'],
+      ['malformed', '形态错(exit 2)', 'exit=2'],
+      ['inactive', '当前网络下不生效(exit 3)', 'exit=3'],
+      ['undecided', '无法判定(exit 4)', 'exit=4'],
+    ]) {
+      check(`R7-1 ${label} ⇒ block（不是警告后继续）`, G[k].action === 'block', `→ ${G[k].action}`)
+      check(`R7-1 ${label} 的原因里带退出码可读原因`, G[k].reasons > 0 && G[k].text.includes(code),
+        `→ ${(G[k].text || '').slice(0, 120)}`)
+      check(`R7-1 ${label} 给出可照做的修法`, G[k].hints > 0, `→ hints=${G[k].hints}`)
+    }
+    check('R7-1 退出码为 $null（自检没跑）⇒ block，不得当成 0', G.nullcode.action === 'block', `→ ${G.nullcode.action}`)
+    check('R7-1 退出码是垃圾字符串 ⇒ block', G.garbage.action === 'block', `→ ${G.garbage.action}`)
+
+    // ── "读不到 server.properties" 不许假装安全 ──────────────────
+    check('R7-1 绑定未知 + 防火墙未验证 ⇒ block', G.unknown_nofw.action === 'block', `→ ${G.unknown_nofw.action}`)
+    check('R7-1 绑定未知 + 防火墙已验证有效 ⇒ ok（有另一道防线）',
+      G.unknown_fwok.action === 'ok', `→ ${G.unknown_fwok.action}`)
+    check('R7-1 退出码 3 会把当前网络类别写进原因',
+      G.inactive_facts.action === 'block' && /Public/.test(G.inactive_facts.text || ''),
+      `→ ${(G.inactive_facts.text || '').slice(0, 160)}`)
+
+    // ── Read-RconBinding 解析 ────────────────────────────────────
+    check('R7-1 解析 server-ip 为空 ⇒ enabled + bindAll',
+      G.bind_open.enabled === true && G.bind_open.bindAll === true && G.bind_open.port === 25575,
+      `→ ${JSON.stringify(G.bind_open)}`)
+    check('R7-1 解析 server-ip=127.0.0.1 ⇒ bindAll=false',
+      G.bind_narrow.bindAll === false && G.bind_narrow.port === 25576,
+      `→ ${JSON.stringify(G.bind_narrow)}`)
+    check('R7-1 文件缺失 ⇒ enabled=false 但 known=false 且有 Reason（不假装"安全"）',
+      G.bind_missing.enabled === false && G.bind_missing.known === false &&
+      G.bind_missing.exists === false && (G.bind_missing.reason || '').length > 20,
+      `→ ${JSON.stringify(G.bind_missing).slice(0, 200)}`)
+
+    // ── Node 解析（第 5 项）──────────────────────────────────────
+    const cands = G.node_candidates || []
+    check('R7-5 候选里包含 .tools\\node*\\node.exe（provisioned 布局）',
+      cands.some(c => c.toLowerCase().endsWith(path.join('.tools', 'node-v22.0.0', 'node.exe').toLowerCase())),
+      `→ ${JSON.stringify(cands)}`)
+    check('R7-5 候选里包含 .tools\\node.exe（扁平布局）',
+      cands.some(c => c.toLowerCase().endsWith(path.join('.tools', 'node.exe').toLowerCase())),
+      `→ ${JSON.stringify(cands)}`)
+    check('R7-5 显式 Override 排在候选第一位',
+      (G.node_override_first.first || '').toLowerCase().endsWith('explicit-node.exe') && G.node_override_first.count >= 3,
+      `→ ${JSON.stringify(G.node_override_first)}`)
+    check('R7-5 解析出可用 node 且 major >= 22',
+      G.node_resolve.ok === true && G.node_resolve.major >= 22 && /^v?\d+\./.test(G.node_resolve.version || ''),
+      `→ ${JSON.stringify(G.node_resolve)}`)
+    check('R7-5 版本不够 ⇒ Ok=false 且 Reason 可照做（含 MC_NODE_EXE / Install Node）',
+      G.node_too_old.ok === false &&
+      /MC_NODE_EXE/.test(G.node_too_old.reason || '') && /Install Node\.js 999\+/.test(G.node_too_old.reason || ''),
+      `→ ${(G.node_too_old.reason || '').slice(0, 200)}`)
+    check('R7-5 "存在但执行不了"的 node.exe 被跳过（不当成可用）',
+      G.node_skip_broken.ok === true && !String(G.node_skip_broken.path).toLowerCase().endsWith(path.join('.tools', 'node.exe').toLowerCase()),
+      `→ ${JSON.stringify(G.node_skip_broken)}`)
+    check('R7-5 npm CLI 从 node 兄弟目录解析到真实 npm-cli.js',
+      G.npm_cli.exists === true && /npm-cli\.js$/i.test(G.npm_cli.path || ''),
+      `→ ${JSON.stringify(G.npm_cli)}`)
+    check('R7-5 拿不到 npm CLI 时返回 $null/无效路径，而不是编一个',
+      G.npm_from_bogus_node.path === '' || G.npm_from_bogus_node.exists === true,
+      `→ ${JSON.stringify(G.npm_from_bogus_node)}`)
+  }
+
+  // ── 接线：生产脚本必须真的用判据，而不是又写一份内联判断 ──────
+  const sp = readSrc('scripts/start-panel.ps1')
+  const dn = readSrc('scripts/deny-rcon-25575-in.ps1')
+  const rconLibSrc = readSrc('scripts/lib/rcon_exposure.ps1')
+  const nodeLibSrc = readSrc('scripts/lib/node_toolchain.ps1')
+
+  check('R7-1 start-panel 引入 RCON 判据库', /rcon_exposure\.ps1/.test(sp) && /\. \$rconLib/.test(sp))
+  check('R7-1 start-panel 用 Read-RconBinding + Resolve-RconExposureGate（同一份判据）',
+    /Read-RconBinding -PropertiesPath/.test(sp) && /Resolve-RconExposureGate -Enabled/.test(sp))
+  check('R7-1 start-panel 把自检退出码与 Facts 一起喂给判据',
+    /-VerifyExitCode \$rconVerifyExit/.test(sp) && /BindingKnown/.test(sp))
+  check('R7-1 start-panel 门禁 block 时 exit 1（不是 Write-Warn2 后继续）',
+    /Resolve-RconExposureGate[\s\S]{0,3000}?exit 1/.test(sp))
+  check('R7-1 start-panel 缺判据库时 Write-Bad + exit 1（仿 panel_guard 风格）',
+    /缺少 RCON 判据库/.test(sp) && /exit 1/.test(sp))
+  check('R7-1 有显式逃生门 -AllowUnprotectedRcon（默认不放行）',
+    /\[switch\]\$AllowUnprotectedRcon/.test(sp) && /\[风险\]/.test(sp))
+  check('R7-1 自检脚本缺失 ⇒ 按"无法判定"处理（不当已保护、不静默跳过）',
+    /找不到 RCON 自检脚本/.test(sp) && /rconVerifyExit = -1/.test(sp))
+
+  check('R7-1 deny-rcon -Verify 判定规则 Profile 覆盖（Any 或三类全覆盖）',
+    /Test-RconProfileCoversAll/.test(dn) && /Test-RconProfileApplies/.test(dn))
+  check('R7-1 deny-rcon -Verify 枚举真实网络类别并核对每类防火墙 Enabled',
+    /Get-NetConnectionProfile/.test(dn) && /Get-NetFirewallProfile/.test(dn))
+  check('R7-1 deny-rcon 的 install 分支也做有效性核对（装完 ≠ 生效）',
+    /Get-RconEffectiveness -Form \(Get-RconRuleForm -Name \$ruleName\)/.test(dn))
+  check('R7-1 deny-rcon 保留 four-state 退出码 0/1/2/3/4',
+    /exit 0/.test(dn) && /exit 1/.test(dn) && /exit 2/.test(dn) && /exit 3/.test(dn) && /exit 4/.test(dn))
+  check('R7-1 deny-rcon 仍保持只读 -Verify（分支在管理员检查与 netsh 之前）',
+    /\[switch\]\$Verify/.test(dn) &&
+    dn.indexOf('if ($Verify)') > 0 && dn.indexOf('if ($Verify)') < dn.indexOf('$isAdmin'),
+    `→ verify@${dn.indexOf('if ($Verify)')} admin@${dn.indexOf('$isAdmin')}`)
+
+  {
+    const hardAssign = (sp.split(/\r?\n/).find(l => /^\s*\$node\s*=\s*['"]D:[\\/]Node[\\/]node\.exe['"]/.test(l)) || '')
+    check('R7-5 start-panel 不再把 node 路径硬编码成常量', hardAssign === '',
+      hardAssign ? `→ 残留：${hardAssign.trim()}` : '')
+  }
+  check('R7-5 start-panel 用 Resolve-NodeExe（Override 取 MC_NODE_EXE）',
+    /Resolve-NodeExe -Root \$root -Override \$env:MC_NODE_EXE -MinMajor 22/.test(sp))
+  check('R7-5 start-panel 解析失败时打印 Reason + exit 1',
+    /-not \$nodeState\.Ok/.test(sp) && /\$nodeState\.Reason/.test(sp))
+  check('R7-5 start-panel 启动前打印 node 路径+版本+来源',
+    /\$nodeState\.Path \+ ' +  版本=' \+ \$nodeState\.Version \+ ' +  来源=' \+ \$nodeState\.Source/.test(sp))
+  check('R7-5 start-panel 的 npm CLI 改走 Get-NpmCliPath', /\$npmCli = Get-NpmCliPath -NodeExe \$node/.test(sp))
+  check('R7-5 start-panel 的 spawn 用解析出的 $node', /\$node = \$nodeState\.Path/.test(sp) && /-FilePath \$node/.test(sp))
+
+  {
+    // 只看"代码行"（去掉注释）：注释里提到旧路径是在解释为什么删掉它，不算兜底常量。
+    const nodeLibCode = nodeLibSrc.split(/\r?\n/).map(l => l.replace(/^\s*#.*$/, '')).join('\n')
+    const leftover = (nodeLibCode.split(/\r?\n/).find(l => /['"]D:[\\/]Node[\\/]node\.exe['"]/.test(l)) || '')
+    check('R7-5 Node 判据库不再有 D:\\\\Node 兜底常量（代码行）', leftover === '',
+      leftover ? `→ 残留：${leftover.trim()}` : '')
+  }
+
+  // ── 编码门禁：两个判据库必须 ASCII-only（PS 5.1 把无 BOM 文件按 ANSI 读）──
+  check('R7-1 rcon_exposure.ps1 是 ASCII-only', !/[^\x00-\x7F]/.test(rconLibSrc),
+    `→ 非 ASCII 行：${(rconLibSrc.split(/\r?\n/).filter(l => /[^\x00-\x7F]/.test(l)).slice(0, 3).join(' | '))}`)
+  check('R7-5 node_toolchain.ps1 是 ASCII-only', !/[^\x00-\x7F]/.test(nodeLibSrc),
+    `→ 非 ASCII 行：${(nodeLibSrc.split(/\r?\n/).filter(l => /[^\x00-\x7F]/.test(l)).slice(0, 3).join(' | '))}`)
+}
+
+
+  // ════════════════════════════════════════════════════════════
+  // R7 第 1 项（行为证明，不是文本检查）：真跑 start-panel.ps1 -DryRun
+  //
+  // 上面那批里凡是形如「start-panel 门禁 block 时 exit 1」「start-panel 用
+  // Resolve-RconExposureGate」的，都是**读源码文本**的接线检查 —— 它只能证明
+  // "这份判据被调用了"，证明不了"运行时真的 exit"。这里补上行为侧：
+  // 把 start-panel.ps1 + scripts/lib/ 复制进一个临时仓库根（自带
+  // server.properties=enable-rcon + server-ip 空、假 java、空 server.jar），
+  // 但**故意不放** deny-rcon-25575-in.ps1 ⇒ 自检跑不起来 ⇒ VerifyExitCode=-1
+  // ⇒ 判据必然 block ⇒ 脚本必须 exit 1。
+  // 谁把 block 改回"Write-Warn2 后继续"，这里会因为 status=0 变红。
+  // 全程 -DryRun + MC_PANEL_NO_SPAWN=1：一个真进程都不会起。
+  // ════════════════════════════════════════════════════════════
+  {
+    const tpl = fs.mkdtempSync(path.join(os.tmpdir(), 'r7panel-'))
+    const tplScripts = path.join(tpl, 'scripts')
+    const tplLib = path.join(tplScripts, 'lib')
+    fs.mkdirSync(tplLib, { recursive: true })
+    for (const f of fs.readdirSync(path.join(ROOT, 'scripts/lib'))) {
+      fs.copyFileSync(path.join(ROOT, 'scripts/lib', f), path.join(tplLib, f))
+    }
+    fs.copyFileSync(path.join(ROOT, 'scripts/start-panel.ps1'), path.join(tplScripts, 'start-panel.ps1'))
+    // 门禁之前的两个前置检查：java 与 server.jar 只要"存在"就能过（-DryRun 不执行它们）
+    fs.mkdirSync(path.join(tpl, '.tools', 'jdk-fake', 'bin'), { recursive: true })
+    fs.writeFileSync(path.join(tpl, '.tools', 'jdk-fake', 'bin', 'java.exe'), '')
+    fs.mkdirSync(path.join(tpl, 'server'), { recursive: true })
+    fs.writeFileSync(path.join(tpl, 'server', 'server.jar'), '')
+    fs.writeFileSync(path.join(tpl, 'server', 'server.properties'),
+      ['enable-rcon=true', 'server-ip=', 'rcon.port=25575', ''].join('\r\n'))
+    // 刻意不放 scripts/deny-rcon-25575-in.ps1 —— "自检跑不起来"必须被当成"未验证"
+
+    const runPanel = (args) => spawnSync('powershell',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(tplScripts, 'start-panel.ps1'), '-DryRun', ...args],
+      {
+        encoding: 'utf8', cwd: tpl, timeout: 180000,
+        // MC_NODE_EXE 指向"正在跑本测试的 node"：临时仓库根没有 .tools\node，
+        // 不能指望 PATH 一定有 node。顺带证明覆盖项在真运行时确实生效。
+        env: { ...process.env, MC_NODE_EXE: process.execPath, MC_PANEL_NO_SPAWN: '1' },
+      })
+    const strip = (s) => (s || '').replace(/\u001b\[[0-9;]*m/g, '')
+
+    const rb = runPanel([])
+    const outB = strip(rb.stdout) + strip(rb.stderr)
+    // 注意：只看 status===1 不够 —— 临时仓库根没有 release.ps1，就算门禁退化成
+    // "警告后继续"，脚本也会在那一步以 1 退出（变异试验已证实）。所以要求
+    // 「exit 1 **且** 没走到 [0/4]」：退化后输出里必然出现 [0/4]，这条立刻变红。
+    check('R7-1 [行为] 门禁 block ⇒ 真跑 start-panel -DryRun 在门禁处终止（exit 1 且没继续往下走）',
+      rb.status === 1 && !outB.includes('[0/4]'),
+      `→ status=${rb.status} 含[0/4]=${outB.includes('[0/4]')} 首行=${(outB.split(/\r?\n/).find(Boolean) || '').slice(0, 60)}`)
+    check('R7-1 [行为] 门禁分支自己声明"演练同样以 exit 1 结束"（不是别的段失败导致的 1）',
+      outB.includes('因此演练同样以 exit 1 结束'), `→ ${outB.includes('因此演练同样以 exit 1 结束')}`)
+    check('R7-1 [行为] 阻塞时打印"拒绝启动"而不是只警告',
+      outB.includes('拒绝启动'), `→ ${outB.includes('拒绝启动')}`)
+    check('R7-1 [行为] 自检脚本缺失被当成"无法判定"（-1），不静默当成已保护',
+      /自检退出码：-1/.test(outB) && outB.includes('找不到 RCON 自检脚本'),
+      `→ ${(outB.split(/\r?\n/).find(l => l.includes('自检退出码')) || '').trim().slice(0, 120)}`)
+    check('R7-1 [行为] 阻塞发生在任何 spawn 之前（没走到 [0/4] 构建段）',
+      !outB.includes('[0/4]'), `→ 含[0/4]=${outB.includes('[0/4]')}`)
+    check('R7-1 [行为] 运行时真的用 MC_NODE_EXE 覆盖路径并打印版本+来源',
+      outB.includes('来源=MC_NODE_EXE') && /版本=v?\d+\.\d+\.\d+/.test(outB),
+      `→ ${(outB.split(/\r?\n/).find(l => l.includes('版本=')) || '').trim().slice(0, 160)}`)
+
+    // 逃生门：显式 -AllowUnprotectedRcon ⇒ 打印红字风险声明并继续（不是"默认也能继续"）
+    const ra = runPanel(['-AllowUnprotectedRcon'])
+    const outA = strip(ra.stdout) + strip(ra.stderr)
+    check('R7-1 [行为] 逃生门 -AllowUnprotectedRcon 打印风险声明',
+      outA.includes('[风险] -AllowUnprotectedRcon 已生效'),
+      `→ ${outA.includes('[风险] -AllowUnprotectedRcon 已生效')}`)
+    check('R7-1 [行为] 逃生门放行后确实继续往下走（走到了 [0/4] 构建段）',
+      outA.includes('[0/4]'),
+      `→ 含[0/4]=${outA.includes('[0/4]')} status=${ra.status}`)
+    check('R7-1 [行为] 风险声明写清"仍监听 0.0.0.0:25575 / 不加密 / 只拦防火墙栈流量"',
+      /0\.0\.0\.0:25575/.test(outA) && /不加密/.test(outA),
+      `→ 0.0.0.0=${/0\.0\.0\.0:25575/.test(outA)} 不加密=${/不加密/.test(outA)}`)
+
+    fs.rmSync(tpl, { recursive: true, force: true })
+  }
+
+  // ════════════════════════════════════════════════════════════
+  // R7 第 5 项（行为证明）：Get-NodeCandidates 的**顺序**契约
+  //   MC_NODE_EXE 覆盖 > PATH 上的 node > .tools\node*\node.exe > .tools\node.exe
+  // 上面只断言了"覆盖项排第一"和"两种 .tools 布局都在列表里"，没断言 PATH 与
+  // .tools 的先后。顺序错了（.tools 抢在 PATH 前）会静默用错版本的 node，
+  // 正是第 5 项要根治的那类缺陷，所以这里真跑两次判据把它钉住。
+  //   · 有 PATH：期望 [覆盖, PATH, .tools\node-v22.0.0, .tools\node.exe]
+  //   · PATH 清空：期望 [覆盖, .tools\node-v22.0.0, .tools\node.exe]（降级可用）
+  // ════════════════════════════════════════════════════════════
+  {
+    const ORDER_PROBE = `param([string]$NodeLib, [string]$TmpDir)
+$ErrorActionPreference = 'Stop'
+. $NodeLib
+$out = @{}
+$ov = Join-Path $TmpDir 'explicit-node.exe'
+$out['with_path'] = @(Get-NodeCandidates -Root $TmpDir -Override $ov)
+$pn = Get-Command -Name 'node' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($null -ne $pn -and $pn.Path) { $out['path_node'] = [string]$pn.Path } else { $out['path_node'] = '' }
+$savedPath = $env:PATH
+$env:PATH = ''
+try { $out['no_path'] = @(Get-NodeCandidates -Root $TmpDir -Override $ov) } finally { $env:PATH = $savedPath }
+ConvertTo-Json -InputObject $out -Depth 6 -Compress
+`
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'r7ord-'))
+    fs.mkdirSync(path.join(work, '.tools', 'node-v22.0.0'), { recursive: true })
+    fs.writeFileSync(path.join(work, '.tools', 'node-v22.0.0', 'node.exe'), '')
+    fs.writeFileSync(path.join(work, '.tools', 'node.exe'), '')
+
+    const tmp = path.join(os.tmpdir(), `r7ord-${process.pid}-${Date.now()}.ps1`)
+    fs.writeFileSync(tmp, ORDER_PROBE, 'utf8')
+    const r = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', tmp,
+      path.join(ROOT, 'scripts/lib/node_toolchain.ps1'), work], { encoding: 'utf8', cwd: ROOT })
+    fs.rmSync(tmp, { force: true })
+    const tail = (r.stdout || '').trim().split(/\r?\n/).pop() || ''
+    let O = null
+    try { O = JSON.parse(tail) } catch { /* 下面逐条 FAIL 会带出原始输出 */ }
+    check('R7-5 [行为] 候选顺序探针在真 PowerShell 下出结论', O !== null,
+      `→ status=${r.status} out=${tail.slice(0, 200)}${(r.stderr || '').slice(0, 200)}`)
+
+    if (O) {
+      const low = (s) => String(s || '').toLowerCase()
+      const isTools = (p) => low(p).includes('.tools\\') || low(p).includes('.tools/')
+      const withPath = O.with_path || []
+      const noPath = O.no_path || []
+      const pathIdx = O.path_node ? withPath.findIndex(p => low(p) === low(O.path_node)) : -1
+
+      check('R7-5 [行为] 覆盖项（MC_NODE_EXE）永远是第一个候选',
+        withPath.length > 0 && low(withPath[0]).endsWith('explicit-node.exe'),
+        `→ ${JSON.stringify(withPath.map(p => path.basename(p)))}`)
+      check('R7-5 [行为] 覆盖项之后还有别的来源（候选不止一条）',
+        withPath.length > 2, `→ 候选数=${withPath.length}`)
+
+      if (O.path_node) {
+        const firstTools = withPath.findIndex(isTools)
+        check('R7-5 [行为] PATH 上的 node 出现在候选里', pathIdx >= 0,
+          `→ path_node=${O.path_node}`)
+        check('R7-5 [行为] 顺序为 覆盖 > PATH > .tools（PATH 排在 .tools 之前）',
+          pathIdx > 0 && firstTools > pathIdx,
+          `→ pathIdx=${pathIdx} firstToolsIdx=${firstTools} 候选=${JSON.stringify(withPath.map(p => path.basename(p)))}`)
+      } else {
+        check('R7-5 [行为] 本机 PATH 无 node（记录事实，不当作通过）', false,
+          '→ 无法断言 PATH 与 .tools 的相对顺序：本机 PATH 里没有 node')
+      }
+
+      check('R7-5 [行为] PATH 清空后仍能从 .tools 给出候选（降级可用，且只剩覆盖项+.tools）',
+        noPath.length === 3 && noPath.filter(isTools).length === 2 &&
+        low(noPath[0]).endsWith('explicit-node.exe'),
+        `→ ${JSON.stringify(noPath.map(p => path.basename(p)))}`)
+    }
+    fs.rmSync(work, { recursive: true, force: true })
+  }
+
 console.log(`\n${fail === 0 ? 'ALL PASS' : 'HAS FAILURES'}: ${pass} passed, ${fail} failed`)
 process.exit(fail === 0 ? 0 : 1)

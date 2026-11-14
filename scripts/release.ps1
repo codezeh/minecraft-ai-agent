@@ -42,6 +42,11 @@
     只做 build + 同步 + 清单校验（步骤 1~4），不构建镜像、不起容器。
     用于自测/CI，以及"只想刷新产物"的场景。
 
+.PARAMETER SkipComposeSmoke
+    跳过 compose 运行时烟测（scripts/compose-smoke.ps1）。
+    默认执行：真起容器验证「/console 可用 + restart 后 world_id/板计数不变」。
+    本机没有 docker 时烟测自身会返回 2（未验证），本脚本据此打印 WARN 后继续 —— 未验证≠通过。
+
 .PARAMETER VerifyOnly
     只做清单与产物校验（不重新 build web、不动产物），用于快速确认"产物与源码是否一致"。
 
@@ -76,6 +81,7 @@ param(
     [string]$ProbeExe = 'curl',
     [string]$SourceRoot = '',
     [switch]$SkipDocker,
+    [switch]$SkipComposeSmoke,
     [switch]$VerifyOnly,
     [switch]$KeepImage
 )
@@ -87,12 +93,16 @@ $ProgressPreference = 'SilentlyContinue'
 # 基础设施：步骤标题 / 失败退出 / 子命令执行
 # ──────────────────────────────────────────────────────────────
 $script:StepNo = 0
+# 第七轮 #4 之后共 10 步（新增「发布组合校验」与「compose 运行时烟测」）。
+# 步骤号由 Write-Step 自增；`-No` 用于「该步在本次模式下必然出现、但要固定在某个编号」的场景
+# （例如 -VerifyOnly 仍占第 2 步的位置、清理永远是第 10 步）。
+$script:TotalSteps = 10
 function Write-Step {
-    param([string]$Message)
-    $script:StepNo++
+    param([string]$Message, [int]$No = 0)
+    if ($No -gt 0) { $script:StepNo = $No } else { $script:StepNo++ }
     Write-Host ''
     Write-Host ("=" * 78) -ForegroundColor DarkGray
-    Write-Host ("[{0}/8] {1}" -f $script:StepNo, $Message) -ForegroundColor Cyan
+    Write-Host ("[{0}/{1}] {2}" -f $script:StepNo, $script:TotalSteps, $Message) -ForegroundColor Cyan
     Write-Host ("=" * 78) -ForegroundColor DarkGray
 }
 
@@ -248,10 +258,25 @@ Write-Host ("  镜像标签    : " + $ImageTag)
 Write-Host ("  宿主机端口  : " + $HostPort + "  →  容器 8080")
 Write-Host ("  docker      : " + $DockerExe)
 Write-Host ("  模式        : " + ($(if ($VerifyOnly) { 'VerifyOnly（只校验）' } elseif ($SkipDocker) { 'SkipDocker（不建镜像）' } else { '全链路' })))
+if ($VerifyOnly) {
+    Write-Host '  发布组合    : 不校验（-VerifyOnly 只校验产物/清单）'
+}
+else {
+    Write-Host '  发布组合    : 校验（node scripts/compat-lock.mjs --verify）'
+}
+if ($SkipComposeSmoke) {
+    Write-Host '  compose烟测 : 跳过（-SkipComposeSmoke ⇒ 运行时「未验证≠通过」）'
+}
+elseif ($SkipDocker -or $VerifyOnly) {
+    Write-Host '  compose烟测 : 不执行（本模式不碰 docker/compose）'
+}
+else {
+    Write-Host '  compose烟测 : 启用（真起容器；返回 2 = 未验证，会打印 WARN 后继续）'
+}
 if ($SourceRoot) { Write-Host ("  源码树      : " + $BuildWebDir) }
 
 # ──────────────────────────────────────────────────────────────
-# [1/8] 环境前置
+# [1/10] 环境前置
 # ──────────────────────────────────────────────────────────────
 Write-Step '环境前置：node / npm / 目录布局'
 
@@ -270,6 +295,42 @@ if (-not (Test-Path -LiteralPath $composeGate)) { Stop-Release "找不到 compos
 Invoke-Tool -Command @('node') -Arguments @($composeGate) -WorkDir $RepoRoot | Out-Null
 Write-Ok 'docker-compose.yml 可解析，environment 单一且预期变量完整（P1-3）'
 
+# ──────────────────────────────────────────────────────────────
+# [2/10] 发布组合校验：父仓提交 + 子仓提交必须与 compat.lock.json 一致
+#    第七轮 #4：mindcraft/ 不是 submodule（父仓 .gitignore 排除），"父仓某次提交"根本不记录
+#    子仓是哪个提交。不固定组合 ⇒ 发布的是一个"谁也没测过"的搭配，错位只在运行期以
+#    「点了没反应 / 板看起来被清空」暴露。这一步把组合变成一个**可判定的断言**。
+# ──────────────────────────────────────────────────────────────
+Write-Step -No 2 -Message '发布组合校验：两仓 HEAD 必须与 compat.lock.json 一致（第七轮 #4）'
+
+if ($VerifyOnly) {
+    Write-Warn2 '-VerifyOnly：跳过组合校验（本模式只校验产物/清单）；要校验组合：node scripts/compat-lock.mjs --verify'
+}
+elseif ($SkipDocker) {
+    # ★ R7 收尾：-SkipDocker 的语义是「刷新产物 / 自测」，不是「发布组合」。
+    #   组合锁要求工作树干净且产物已重建；而「重建产物」那一刻两者都不成立。
+    #   在这里硬跑门禁只会让「重新生成产物」这条唯一合法路径永远失败，
+    #   于是所有人都得加 -Skip 绕过，门禁随之失效。所以本模式显式跳过，并**说清未校验**。
+    Write-Warn2 '-SkipDocker：跳过组合校验（本模式是「刷新产物/自测」，不是发布组合）。未校验 ≠ 通过。'
+    Write-Warn2 '            发布前必须单独跑：node scripts/compat-lock.mjs --verify'
+}
+else {
+    $lockTool = Join-Path $PSScriptRoot 'compat-lock.mjs'
+    if (-not (Test-Path -LiteralPath $lockTool)) {
+        Stop-Release ("找不到发布组合锁工具：{0}" -f $lockTool) 'compat-lock.mjs 应与 release.ps1 同目录（scripts/）。'
+    }
+    $lockCode = Invoke-Tool -Command @('node') -Arguments @($lockTool, '--verify') -WorkDir $RepoRoot -AllowFailure
+    if ($lockCode -ne 0) {
+        Stop-Release ("发布组合校验未通过（node scripts/compat-lock.mjs --verify 退出码 {0}）" -f $lockCode) `
+            ('发布必须对应**一次提交**，而锁固定的正是"要发的那一对提交"。修复顺序：① 提交两仓改动；' +
+             '② node scripts/compat-lock.mjs --stamp（锁记录当次 HEAD）；③ 提交 compat.lock.json；' +
+             '④ 从锁指向的检出发布（scripts/clone-all.ps1 会自动按锁检出；手工则 git checkout <锁里的 commit>）。' +
+             '注意：在带锁提交的 tip 上直接 --verify 会红 —— 锁记录的是"要发的提交"，不是 tip，这是刻意的。' +
+             '生命周期见 docs/audit-r7/release-compat.md。若不是有意改组合：git -C . status 与 git -C mindcraft status 看谁动了代码。')
+    }
+    Write-Ok '发布组合校验通过：两仓 HEAD 与锁一致，协议快照可复核'
+}
+
 if (-not $SkipDocker -and -not $VerifyOnly) {
     $dockerCmd = Split-CommandPrefix $DockerExe
     if (-not (Test-HaveCommand $dockerCmd)) {
@@ -279,7 +340,7 @@ if (-not $SkipDocker -and -not $VerifyOnly) {
 }
 
 # ──────────────────────────────────────────────────────────────
-# [2/8] 构建前端
+# [3/10] 构建前端
 # ──────────────────────────────────────────────────────────────
 Write-Step '构建前端：web/ → web/dist'
 
@@ -321,7 +382,7 @@ else {
 }
 
 # ──────────────────────────────────────────────────────────────
-# [3/8] 同步产物到 mindcraft/web-dist
+# [4/10] 同步产物到 mindcraft/web-dist
 # ──────────────────────────────────────────────────────────────
 Write-Step '同步产物：web/dist → mindcraft/web-dist（只拷产物；清单由本脚本写）'
 
@@ -337,7 +398,7 @@ else {
 }
 
 # ──────────────────────────────────────────────────────────────
-# [4/8] 产物前置校验 + 清单元数据（源码 hash / 产物 hash / 生成时间）
+# [5/10] 产物前置校验 + 清单元数据（源码 hash / 产物 hash / 生成时间）
 # ──────────────────────────────────────────────────────────────
 Write-Step '产物校验：清单自洽 + index.html 引用 + 源码 hash 绑定'
 
@@ -526,13 +587,48 @@ if ($VerifyOnly) {
 }
 
 # ──────────────────────────────────────────────────────────────
-# [5/8] docker build（构建期硬校验在 Dockerfile 里，缺产物会直接失败）
+# [7/10] docker build（构建期硬校验在 Dockerfile 里，缺产物会直接失败）
 # ──────────────────────────────────────────────────────────────
 if ($SkipDocker) {
-    Write-Step '跳过 docker build / 运行期断言（-SkipDocker）'
+    # ★ -SkipDocker 的语义是"完全不碰 docker/compose"：compose 烟测也在这条线里被跳过（不是静默，是明说）。
+    Write-Step -No 6 -Message '跳过 compose 烟测 + docker build + 运行期断言（-SkipDocker）'
     Write-Host ''
-    Write-Host '产物已刷新并校验通过。要验证镜像与运行时 200，请去掉 -SkipDocker 重跑。' -ForegroundColor Green
+    Write-Host '产物已刷新并校验通过。本模式不碰 docker/compose，「容器内 /console」与「重启后数据仍在」均未验证。' -ForegroundColor Green
+    Write-Host '要验证镜像与运行时 200：去掉 -SkipDocker 重跑。' -ForegroundColor Green
     exit 0
+}
+
+# ──────────────────────────────────────────────────────────────
+# [6/10] compose 运行时烟测：真起容器，验证「/console 可用 + restart 后状态仍在」
+#    为什么放在 docker build 之前：它用的是 compose（生产实际形态），失败得更早、修起来更便宜。
+#    退出码口径（与 compose-smoke.ps1 的契约一致）：
+#      0 = 通过；2 = **未验证**（本机没 docker / 缺前置）⇒ 打 WARN 后继续；其它 = 失败 ⇒ 拦住发布。
+# ──────────────────────────────────────────────────────────────
+if ($SkipComposeSmoke) {
+    Write-Step -No 6 -Message 'compose 运行时烟测：跳过（-SkipComposeSmoke）'
+    Write-Warn2 '-SkipComposeSmoke：本次**没有**验证「容器内 /console 可用 + 重启后状态仍在」。未验证 ≠ 通过。'
+}
+else {
+    Write-Step -No 6 -Message 'compose 运行时烟测：真起容器 + 重启后 world_id/板计数不变（scripts/compose-smoke.ps1）'
+    $smoke = Join-Path $PSScriptRoot 'compose-smoke.ps1'
+    if (-not (Test-Path -LiteralPath $smoke)) {
+        Stop-Release ("找不到 compose 烟测脚本：{0}" -f $smoke) 'compose-smoke.ps1 应与 release.ps1 同目录（scripts/）。'
+    }
+    $psExe = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'powershell' }
+    $smokeArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $smoke, '-DockerExe', $DockerExe, '-ProbeExe', $ProbeExe)
+    $smokeCode = Invoke-Tool -Command @($psExe) -Arguments $smokeArgs -WorkDir $RepoRoot -AllowFailure
+    if ($smokeCode -eq 2) {
+        Write-Warn2 'compose 烟测返回 2 = **未验证**（本机没有 docker / 缺前置）：不算通过，也不拦发布。'
+        Write-Warn2 '  运行时的证据只到下面 [9/10] 的 docker run 断言；「重启后数据仍在」本次没有证据。'
+    }
+    elseif ($smokeCode -ne 0) {
+        Stop-Release ("compose 运行时烟测失败（退出码 {0}）" -f $smokeCode) `
+            ('看它打印的 FAIL 与修法：最常见是挂载写错（数据落容器层 ⇒ 重启换 world_id）、MINDSERVER_TOKEN 没传进去、' +
+             '或宿主 127.0.0.1:8080 被正在跑的面板占着。修好后可单独重跑：scripts/compose-smoke.ps1')
+    }
+    else {
+        Write-Ok 'compose 运行时烟测通过：/console 200，且 restart 前后 world_id 与任务板计数一致'
+    }
 }
 
 Write-Step ("构建镜像：docker build -t {0}" -f $ImageTag)
@@ -563,7 +659,7 @@ if ($probeInImage -ne 0) {
 Write-Ok '镜像内 /app/web-dist 结构完整'
 
 # ──────────────────────────────────────────────────────────────
-# [6/8] 起容器
+# [8/10] 起容器
 # ──────────────────────────────────────────────────────────────
 Write-Step '启动容器并等待控制台就绪'
 
@@ -600,7 +696,7 @@ try {
     Write-Ok ("容器已启动：{0}（宿主 127.0.0.1:{1}）" -f $containerName, $HostPort)
 
     # ──────────────────────────────────────────────────────────
-    # [7/8] 运行期断言：/console 与首个 asset 必须 200
+    # [9/10] 运行期断言：/console 与首个 asset 必须 200
     # ──────────────────────────────────────────────────────────
     Write-Step '/console 与首个静态资源必须 200'
 
@@ -663,9 +759,9 @@ try {
 }
 finally {
     # ──────────────────────────────────────────────────────────
-    # [8/8] 清理
+    # [10/10] 清理
     # ──────────────────────────────────────────────────────────
-    Write-Step '清理：删容器（可选删镜像）'
+    Write-Step -No 10 -Message '清理：删容器（可选删镜像）'
     if ($started) {
         Invoke-Tool -Command $dockerCmd -Arguments @('rm', '-f', $containerName) -AllowFailure | Out-Null
         Write-Ok ("容器已删除：{0}" -f $containerName)

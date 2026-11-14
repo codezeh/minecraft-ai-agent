@@ -16,7 +16,10 @@
       3. **显式检查**父仓克隆里有没有 `mindcraft/`（正常情况下没有 —— 这就是 R5-004 的用户体感），
          有则说明父仓把它当 gitlink 收了，给出提示
       4. clone mindcraft 到 `<Dest>/mindcraft`
-      5. 校验两个仓都存在且是 git 仓库、HEAD 短哈希与 ref 一致
+      5. **按发布组合锁检出两个提交**（第七轮 #4）：不给 `-Ref` 时读 `compat.lock.json`，
+         父仓/子仓各自 checkout 到锁里记的 commit；找不到锁只告警（降级为各仓默认分支）；
+         `-Latest` 显式放弃固定（输出会明说「未固定组合」）
+      6. 校验两个仓都存在且是 git 仓库、HEAD 短哈希与 ref 一致
       6. 打印后续命令（`scripts/release.ps1 -VerifyOnly` 等）
 
     `-LocalSource` 模式：从**本机现有仓库路径** clone（`git clone <本地路径>`），
@@ -32,8 +35,16 @@
     目标目录（父仓将被 clone 到这里，子仓落到 `<Dest>/mindcraft`）。必填。
 
 .PARAMETER Ref
-    可选。两个仓都检出这个 ref（分支/标签/提交）。不传则用各自默认分支。
+    可选。两个仓都检出这个 ref（分支/标签/提交），**优先于发布组合锁**。
+    不传则按 `compat.lock.json` 里的两个提交检出（见 -Latest）。给了 -Ref 时行为与以前完全一致。
     若某个仓里不存在该 ref，脚本报错退出，不做半吊子检出。
+
+.PARAMETER Latest
+    **显式放弃**发布组合锁：两个仓各用默认分支（即旧行为）。
+    为什么默认不再是它：`mindcraft/` 不是 submodule（父仓 .gitignore 排除），
+    「父仓某个提交」根本不记录子仓是哪个提交 —— 两仓各取默认分支得到的是一个
+    **谁也没测过的组合**，错位只在运行期以「点了没反应 / 板看起来被清空」暴露。
+    用了本开关，输出会明说「未固定组合」；要发布请先 `node scripts/compat-lock.mjs --stamp`。
 
 .PARAMETER LocalSource
     从本机路径 clone（等价于 `git clone <路径>`）。此时 ParentUrl/MindcraftUrl
@@ -49,8 +60,12 @@
         -MindcraftUrl git@github.com:me/minecraft-ai-agent.git -Dest D:\repo
 
 .EXAMPLE
-    # 固定到某个提交
+    # 固定到某个提交（显式 -Ref，优先于锁）
     pwsh scripts/clone-all.ps1 -LocalSource -Dest tmp/x -Ref 33b4327
+
+.EXAMPLE
+    # 放弃发布组合锁，两仓各取默认分支（输出会明说「未固定组合」）
+    pwsh scripts/clone-all.ps1 -LocalSource -Dest tmp/x -Latest
 
 .NOTES
     退出码：0 = 两个仓都就位且校验通过；1 = 任一步失败（消息里写明失败点与修复动作）。
@@ -62,6 +77,7 @@ param(
     [string]$MindcraftUrl = '',
     [Parameter(Mandatory = $true)][string]$Dest = '',
     [string]$Ref = '',
+    [switch]$Latest,
     [switch]$LocalSource
 )
 
@@ -195,7 +211,15 @@ if ($LocalSource) {
 
 $DestFull = Resolve-FullPath -Path $Dest
 Write-Info2 ('目标目录：' + $DestFull)
-if ($Ref) { Write-Info2 ('目标 ref：' + $Ref) } else { Write-Info2 '目标 ref：（各仓默认分支）' }
+if ($Ref) {
+    Write-Info2 ('目标 ref：' + $Ref + '（显式 -Ref，优先于发布组合锁）')
+}
+elseif ($Latest) {
+    Write-Info2 '目标 ref：各仓默认分支（-Latest ⇒ **未固定组合**，输出末尾会再提醒）'
+}
+else {
+    Write-Info2 '目标 ref：按 compat.lock.json 里的两个提交（找不到锁时降级为各仓默认分支并告警）'
+}
 
 # ──────────────────────────────────────────────────────────────
 # 1. 建立目标目录（绝不覆盖已有内容）
@@ -290,7 +314,10 @@ else {
 }
 
 # ──────────────────────────────────────────────────────────────
-# 5. 可选：切到指定 ref（两个仓都切，任何一个失败即整体失败）
+# 5. ref 选择：-Ref（显式）> 发布组合锁（默认）> -Latest（显式放弃）> 各仓默认分支（无锁，仅告警）
+#    两个仓都切，任何一个失败即整体失败 —— 绝不留下"半新半旧"的组合
+$lock = $null
+$lockFile = ''
 # ──────────────────────────────────────────────────────────────
 if ($Ref) {
     Write-Step ('检出指定 ref：' + $Ref)
@@ -323,6 +350,88 @@ if ($Ref) {
             Stop-Bootstrap ('[' + $pair.Name + '] 检出 ' + $target + ' 失败：' + $co.Output) '检查是否有本地修改冲突。'
         }
         Write-Ok ('[' + $pair.Name + '] 已检出 ' + $target)
+    }
+}
+else {
+    # ── 没给 -Ref：默认按「发布组合锁」检出（第七轮 #4）──
+    #
+    #   mindcraft/ 不是 submodule（父仓 .gitignore 排除），所以"父仓某个提交"**不记录**子仓是哪个
+    #   提交。两仓各取默认分支 = 一个谁也没测过的组合，错位只在运行期以"点了没反应 / 板被清空"
+    #   的形式暴露。compat.lock.json 把"哪两个提交配起来才算发布"变成**可判定的断言**。
+    #
+    #   优先级：-Ref（显式）> 锁（默认）> -Latest（显式放弃）> 各仓默认分支（锁不存在，仅告警）
+    if (-not $Latest) {
+        $candidates = @()
+        $inClone = Join-Path $DestFull 'compat.lock.json'
+        if (Test-Path -LiteralPath $inClone) { $candidates += $inClone }
+        if ($SelfRepoRoot) {
+            $inScriptRepo = Join-Path $SelfRepoRoot 'compat.lock.json'
+            if ((Test-Path -LiteralPath $inScriptRepo) -and ($inScriptRepo -ne $inClone)) { $candidates += $inScriptRepo }
+        }
+        foreach ($cand in $candidates) {
+            try {
+                $obj = Get-Content -LiteralPath $cand -Raw -Encoding UTF8 | ConvertFrom-Json
+                $pc = [string]$obj.parent.commit
+                $mc = [string]$obj.mindcraft.commit
+                if (($pc -match '^[0-9a-f]{40}$') -and ($mc -match '^[0-9a-f]{40}$')) {
+                    $lock = [pscustomobject]@{ Parent = $pc; Mindcraft = $mc }
+                    $lockFile = $cand
+                    break
+                }
+                Write-Warn2 ('锁文件格式不对（parent/mindcraft 的 commit 不是 40 位哈希）：' + $cand)
+            }
+            catch {
+                Write-Warn2 ('锁文件读不了或不是合法 JSON：' + $cand + ' —— ' + $_.Exception.Message)
+            }
+        }
+    }
+
+    if ($Latest) {
+        Write-Step '忽略发布组合锁（-Latest）：两仓各用默认分支'
+        Write-Warn2 '★ 本次**未固定组合**：父仓与子仓各自取默认分支，这个搭配没有经过任何验证。'
+        Write-Warn2 '  固定它：node scripts/compat-lock.mjs --stamp（锁记录当次 HEAD），提交 compat.lock.json，再从锁指向的检出发布。'
+        Write-Warn2 '  发布/交付时请不要用 -Latest。'
+    }
+    elseif ($lock) {
+        Write-Step ('按发布组合锁检出两个提交：' + (Split-Path -Leaf $lockFile))
+        Write-Info2 ('锁来源：' + $lockFile)
+        Write-Info2 ('父仓   : ' + $lock.Parent.Substring(0, 7) + '  (' + $lock.Parent + ')')
+        Write-Info2 ('子仓   : ' + $lock.Mindcraft.Substring(0, 7) + '  (' + $lock.Mindcraft + ')')
+        foreach ($pair in @(
+            @{ Name = '父仓'; Path = $DestFull; Commit = $lock.Parent },
+            @{ Name = '子仓'; Path = $MindcraftDir; Commit = $lock.Mindcraft }
+        )) {
+            $has = Invoke-Git -Arguments @('rev-parse', '--verify', '--quiet', ($pair.Commit + '^{commit}')) -WorkDir $pair.Path
+            if ($has.ExitCode -ne 0) {
+                # 锁指向的提交不在这个 clone 里（常见原因：该提交没推到被 clone 的那个仓库）。先 fetch 一次。
+                $f = Invoke-Git -Arguments @('fetch', '--quiet', 'origin', $pair.Commit) -WorkDir $pair.Path
+                if ($f.ExitCode -eq 0) {
+                    $has = Invoke-Git -Arguments @('rev-parse', '--verify', '--quiet', ($pair.Commit + '^{commit}')) -WorkDir $pair.Path
+                }
+            }
+            if ($has.ExitCode -ne 0) {
+                Stop-Bootstrap `
+                    ('[' + $pair.Name + '] 锁里的提交不存在：' + $pair.Commit) `
+                    ('锁指向的提交必须先推送到被 clone 的仓库。先试：git -C "' + $pair.Path + '" fetch origin ' + $pair.Commit + '；' +
+                     '确实要发这个组合就把该提交推上去；只想要最新代码请显式用 -Latest（输出会明说"未固定组合"）。')
+            }
+            $co = Invoke-Git -Arguments @('checkout', '--quiet', '--detach', $pair.Commit) -WorkDir $pair.Path
+            if ($co.ExitCode -ne 0) {
+                Stop-Bootstrap ('[' + $pair.Name + '] 按锁检出 ' + $pair.Commit.Substring(0, 7) + ' 失败：' + $co.Output) '新 clone 里不该有本地修改冲突；若手工改过该目录，清空 -Dest 重跑本脚本。'
+            }
+            $now = Invoke-Git -Arguments @('rev-parse', 'HEAD') -WorkDir $pair.Path
+            if (($now.ExitCode -ne 0) -or ($now.Output -ne $pair.Commit)) {
+                Stop-Bootstrap ('[' + $pair.Name + '] 检出后 HEAD 不是锁里的提交（期望 ' + $pair.Commit.Substring(0, 7) + '，实际 ' + $now.Output + '）') '不要在这种状态下继续：清空 -Dest 重新 clone，或人工 git -C <repo> checkout <commit>。'
+            }
+            Write-Ok ('[' + $pair.Name + '] 已按锁检出 ' + $pair.Commit.Substring(0, 7) + '（detached HEAD）')
+        }
+        Write-Info2 '组合已固定。发布前校验：node scripts/compat-lock.mjs --verify'
+    }
+    else {
+        Write-Step '未找到发布组合锁：两仓各用默认分支（仅告警，不硬失败）'
+        Write-Warn2 '没找到 compat.lock.json（既不在刚 clone 出来的父仓里，也不在本脚本所在仓库里）。'
+        Write-Warn2 '★ 因此本次**未固定组合**：父仓与子仓各取默认分支，没有证据证明这个搭配被验证过。'
+        Write-Warn2 '  固定它：在仓库根跑 node scripts/compat-lock.mjs --stamp（锁记录当次 HEAD），把 compat.lock.json 一并提交，然后重新 clone。'
     }
 }
 
@@ -362,6 +471,19 @@ $hasWebDist = (Test-Path -LiteralPath $webDist) -and (Test-Path -LiteralPath (Jo
 $hasManifest = Test-Path -LiteralPath $manifest
 
 Write-Ok ('父仓：' + $parentId.Short + '  子仓：' + $mId.Short)
+if ($Ref) {
+    Write-Info2 ('本次固定方式：-Ref ' + $Ref)
+}
+elseif ($Latest) {
+    Write-Warn2 '本次固定方式：**无（-Latest：未固定组合）** —— 两仓各取默认分支，发布前必须 --stamp。'
+}
+elseif ($lock) {
+    Write-Info2 ('本次固定方式：compat.lock.json（父仓 ' + $lock.Parent.Substring(0, 7) + ' + 子仓 ' + $lock.Mindcraft.Substring(0, 7) + '）')
+    Write-Info2 '校验：node scripts/compat-lock.mjs --verify'
+}
+else {
+    Write-Warn2 '本次固定方式：**无（未找到 compat.lock.json）** —— 两仓各取默认分支。'
+}
 if ($hasWebDist) {
     Write-Ok '子仓自带 web-dist/（含 index.html）—— 镜像所需的固化产物随仓库到位'
 }
