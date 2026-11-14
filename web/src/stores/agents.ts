@@ -2,6 +2,16 @@ import { reactive, computed } from 'vue'
 import { socket, request, connect, emitControl, isOnline, pauseReconnect } from '../api/socket'
 import { humanizeControl } from '../api/humanize'
 import type { AgentInfo, FullState, TerrainResult } from '../api/types'
+import {
+  STALE_AFTER_MS, ingestStatePacket, stateAgeMsOf, stateStaleOf, freshnessUnknown,
+} from './state-freshness'
+
+/**
+ * ★ P2-10：`STALE_AFTER_MS` 的真身在 `./state-freshness`（判定逻辑与常量必须挨着，
+ * 否则改了阈值而判定没跟着改就是最难查的那种不一致）。这里 re-export 是因为
+ * App.vue / StatusCard.vue 一直从本模块取，没必要为了搬家去动它们的 import。
+ */
+export { STALE_AFTER_MS }
 
 export interface ChatLine {
   seq: number
@@ -32,6 +42,16 @@ export const store = reactive({
   agentsStale: false,
   agents: [] as AgentInfo[],
   states: {} as Record<string, FullState>,
+  /**
+   * ★ P2-10：每只 bot 最后一次**成功采样**的时刻（来自后端 `sampledAt`）。
+   * 为什么需要它：服务端采样超时时会沿用上一帧并照样每秒推一遍，
+   * 只看"包什么时候到"会把 100 秒前的旧状态显示成"刚刚更新"。
+   */
+  statesSampledAt: {} as Record<string, number>,
+  /** ★ P2-10：后端标记"这一包是缓存回放"（`sampleStale`）。 */
+  statesSampleStale: {} as Record<string, boolean>,
+  /** ★ P2-10：服务端是否上报 sampling 时间；null=还没判断出来，false=旧后端（无法判定）。 */
+  freshnessSupported: null as boolean | null,
   /** #63：最后一帧状态的到达时刻（0 = 从未收到）。 */
   statesAt: 0,
   /** #63：每秒刷新一次，供"数据已过期 Ns"使用。 */
@@ -71,17 +91,32 @@ export function dismissError() {
   store.lastErrorAt = 0
 }
 
-/** #63：距最后一帧状态多久（毫秒；从没收到过 = Infinity）。 */
+/**
+ * #63 + P2-10：距最后一帧**真实采样**多久（毫秒；从没收到过 = Infinity）。
+ *
+ * 原来这里只看 `store.now - store.statesAt`（收包时刻）：服务端卡住后每秒回放同一份缓存，
+ * 包照样到、年龄照样是 0 ⇒ 卡死的 bot 永远显示"刚刚更新"。
+ * 现在改由 `stateAgeMsOf` 判定：有 `sampledAt` 用它，没有（旧后端）退回收包时刻，
+ * 并通过 `freshnessSupported === false` 在界面明说"新鲜度不可判定"（不假装新鲜）。
+ */
 export const stateAgeMs = computed(() =>
-  store.statesAt ? Math.max(0, store.now - store.statesAt) : Infinity,
+  stateAgeMsOf(
+    store,
+    currentAgent.value?.name ?? '',
+    store.now,
+  ),
 )
 
 /** 超过这个年龄的状态一律视为过期，界面不再显示为"健康/在线"。 */
-export const STALE_AFTER_MS = 5000
 
 export const dataStale = computed(() =>
-  !store.connected || store.agentsStale || stateAgeMs.value > STALE_AFTER_MS,
+  !store.connected
+  || store.agentsStale
+  || stateStaleOf(store, currentAgent.value?.name ?? '', store.now),
 )
+
+/** ★ P2-10：连的是旧后端（不上报采样时间）——界面要说明"无法判定是否卡住"。 */
+export const dataFreshnessUnknown = computed(() => freshnessUnknown(store))
 
 // #64：把最近的消息落到 sessionStorage —— 刷新页面不再清空，断线也有上下文。
 const PERSIST_KEY = 'mindcraft-panel:history-v1'
@@ -283,6 +318,12 @@ export function initStore() {
     store.agentsStale = true
     store.states = {}
     store.statesAt = 0
+    // ★ P2-10：采样时间也要一起失效 —— 断线后如果留着旧的 sampledAt，
+    //   重连第一帧到达前界面会短暂用"上次采样时间"算年龄，可能显示成已过期；
+    //   更糟的是与新一轮连接的状态混在一起。清空后 = 从未收到，语义准确。
+    store.statesSampledAt = {}
+    store.statesSampleStale = {}
+    store.freshnessSupported = null
     store.subscribed = false
     store.chatGap = true
     store.pendingActions = {}
@@ -340,7 +381,10 @@ export function initStore() {
   socket.on('state-update', (states: Record<string, FullState>) => {
     // 1 Hz 全量推送；这里按 agent 覆盖，字段级 diff 交给 Vue 的响应式。
     store.states = sanitizeStates(states)
-    store.statesAt = Date.now()
+    // ★ P2-10：**不要**只写 `statesAt = Date.now()` 就算"新鲜"。
+    //   把每只 bot 的 sampledAt/sampleStale 收下来，年龄按真实采样时间算；
+    //   老后端没有这两个字段时会退回收包时刻，并把 freshnessSupported 置 false。
+    ingestStatePacket(store, store.states, Date.now())
     store.now = Date.now()
     // #62：能收到状态帧 ⇒ 订阅确实生效了，清掉"可能未订阅"的告警。
     if (!store.subscribed) {

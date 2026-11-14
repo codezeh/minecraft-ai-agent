@@ -38,6 +38,12 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+# ★ R8 #7（2026-11-14）：任务板库"哪些键算板库"的判据只有一份（scripts/lib/board_paths.ps1），
+#   与 backup-world.ps1 / restore-drill.ps1 同一份。本脚本原来硬编码旧路径 bots/_board/board.sqlite，
+#   把新备份（bots/_worlds/<id>/_board/board.sqlite）误判成坏包（真实备份 136/1 的唯一失败）。
+$boardLib = Join-Path $PSScriptRoot 'lib/board_paths.ps1'
+if (-not (Test-Path -LiteralPath $boardLib)) { throw "缺少板库路径判据库：$boardLib" }
+. $boardLib
 if (-not [System.IO.Path]::IsPathRooted($BackupDir)) { $BackupDir = Join-Path $root $BackupDir }
 
 $script:pass = 0
@@ -390,11 +396,28 @@ try {
             # 实测 integrity_check 仍为 ok，但 shared 表 1→0（静默回退，任何"库能打开"的检查都发现不了）。
             $dbMap = $e.databases
             if ($e.kind -eq 'bots') {
-                $boardKey = 'bots/_board/board.sqlite'
-                $hasBoard = $false
-                if ($dbMap) { $hasBoard = ($null -ne $dbMap.PSObject.Properties[$boardKey]) }
-                if ($hasBoard) { Ok "$($e.name) 含任务板快照 $boardKey" }
-                else { Bad "$($e.name) 含任务板快照 $boardKey" '任务板库不在包里 = 恢复后任务单/预约/共享地标全丢' }
+                # ★ R8 #7（2026-11-14）：这里原来硬编码旧路径 `bots/_board/board.sqlite`，
+                #   而新备份记的是 `bots/_worlds/<id>/_board/board.sqlite` ⇒ 真实备份
+                #   136 通过 / 1 失败，**唯一失败就是这条**（新备份被误判成坏包）。
+                #   现在以 **manifest 为准**（备份是真相，与 restore-drill 同一口径）：
+                #     · 任何 `*/board.sqlite` 都算任务板快照；
+                #     · 多个存档并存时，manifest 记的"当前世界那一份"（boardCurrent）必须在包里；
+                #     · 旧备份没有 boardCurrent 字段 ⇒ 跳过那条附加检查（行为与以前兼容）。
+                # 键的判定也只有一份（scripts/lib/board_paths.ps1）：manifest 是真相。
+                $boardKeys = @(Get-ManifestBoardKeys -Databases $dbMap)
+                if ($boardKeys.Count -eq 0) {
+                    Bad "$($e.name) 含任务板快照" '任务板库不在包里 = 恢复后任务单/预约/共享地标全丢（manifest.databases 里没有任何 */board.sqlite）'
+                } else {
+                    Ok "$($e.name) 含任务板快照" ("$($boardKeys.Count) 个：" + ($boardKeys -join ', '))
+                    $currentBoard = [string]$e.boardCurrent
+                    if ($currentBoard) {
+                        if ($boardKeys -contains $currentBoard) {
+                            Ok "$($e.name) 含'当前世界'的任务板快照" $currentBoard
+                        } else {
+                            Bad "$($e.name) 含'当前世界'的任务板快照" ("manifest 的 boardCurrent=$currentBoard 不在 databases 里（实际：$($boardKeys -join ', ')）")
+                        }
+                    }
+                }
             }
             if ($dbMap) {
                 foreach ($dbProp in $dbMap.PSObject.Properties) {

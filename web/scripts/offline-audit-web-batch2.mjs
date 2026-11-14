@@ -131,7 +131,12 @@ const check = (name, cond, detail = '') => {
   check('WEB-006 切换 agent 时清空并重拉', /resetForAgent/.test(diag) && /watch\(/.test(diag))
   check('WEB-006 迟到响应按归属丢弃（get-events / task-state / memory 三处）',
     (diag.match(/currentAgent\.value\?\.name\s*!==\s*owner/g) || []).length >= 3)
-  check('WEB-006 识别 seq 回退（进程重启）并重置', /restarted/.test(diag) && /Number\(e\?\.seq\)\s*<\s*since/.test(diag))
+  // ★ R8 P2-11：原来这里断言的是 `incoming.some(e => e.seq < since)` —— 那是**死分支**
+  //   （服务端只返回 seq > since 的事件，条件永不成立），等于把一个永不触发的判断当成回归锁。
+  //   现在改成锁"真实可用的信号"：用服务端 stats.seq 判断游标是否已超出该进程已产生的最大 seq。
+  check('WEB-006 识别进程重启（游标超出服务端 stats.seq）并补拉',
+    /cursorBeyondServer/.test(diag) && /stats\?\.seq/.test(diag) && /since > serverSeq/.test(diag)
+    && !/Number\(e\?\.seq\)\s*<\s*since/.test(diag))
 }
 
 // ══════════════════════════════════════════════════════════════════

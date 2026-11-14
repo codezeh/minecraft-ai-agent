@@ -1,9 +1,18 @@
 ﻿# Minecraft AI 陪玩面板 —— 停止 / 优雅关服
+# ★ R8 #12：-DryRun 只做"只读自检"：解析 Node（同一份判据）、检查 stop-all.mjs 是否存在、
+#   打印判据来源后退出 0 —— 不连服务端、不读键盘、不做自动备份。
+#   加它的原因：本脚本原来以 Read-Host 结束，非交互环境下无法"真跑一次"来验证工具链。
+param([switch]$DryRun)
 $ErrorActionPreference = 'Continue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 $root = Split-Path -Parent $PSScriptRoot
-$node = 'D:\Node\node.exe'
+# ★ R8 #12（2026-11-14）：这里原来把**一个开发机的绝对 node 路径**写死在仓库里（换机必挂）。
+#   启动端（scripts/start-panel.ps1）上一轮已经改成用 scripts/lib/node_toolchain.ps1 解析
+#   （MC_NODE_EXE → PATH → .tools，且真的跑 node --version 校验 major>=22）。
+#   停止端如果各写一份，就会出现"启动用 A、停止用 B"的两套判据 —— 换机时一半能跑一半不能。
+#   所以这里**复用同一个库**，本脚本不再出现任何硬编码路径。
+$node = $null
 $script = Join-Path $root 'web\scripts\stop-all.mjs'
 
 # ★ P2-7：进程判据只有一份（scripts/lib/server_proc.ps1），别在本脚本里另写匹配规则。
@@ -11,13 +20,47 @@ $procLib = Join-Path $PSScriptRoot 'lib/server_proc.ps1'
 if (-not (Test-Path -LiteralPath $procLib)) { Write-Host "[错误] 缺少进程判据库：$procLib" -ForegroundColor Red; Read-Host; exit 1 }
 . $procLib
 
+# ★ R8 #12：Node 判据只有一份（scripts/lib/node_toolchain.ps1），与 start-panel.ps1 完全同一份。
+$nodeLib = Join-Path $PSScriptRoot 'lib/node_toolchain.ps1'
+if (-not (Test-Path -LiteralPath $nodeLib)) { Write-Host "[错误] 缺少 Node 判据库：$nodeLib" -ForegroundColor Red; exit 1 }
+. $nodeLib
+
 Write-Host '============================================================' -ForegroundColor DarkCyan
 Write-Host '    停止面板 / 优雅关服' -ForegroundColor White
 Write-Host '============================================================' -ForegroundColor DarkCyan
 Write-Host ''
 
-if (-not (Test-Path $node))   { Write-Host "[错误] 找不到 Node: $node" -ForegroundColor Red; Read-Host; exit 1 }
+# ★ R8 #12：解析顺序与版本门禁全在 lib 里（与 start-panel.ps1 同一份判据）：
+#   MC_NODE_EXE → PATH 上的 node → <仓库>\.tools\node*\node.exe → <仓库>\.tools\node.exe，
+#   并且真的执行一次 `node --version`（major >= 22）。
+$nodeState = Resolve-NodeExe -Root $root -Override $env:MC_NODE_EXE -MinMajor 22
+if (-not $nodeState.Ok) {
+    Write-Host '[错误] 找不到可用的 Node（mindcraft/ 要求 major >= 22）' -ForegroundColor Red
+    Write-Host ('        原因：' + $nodeState.Reason) -ForegroundColor Red
+    Write-Host ('        MC_NODE_EXE 当前值：' + $(if ($env:MC_NODE_EXE) { $env:MC_NODE_EXE } else { '未设置' })) -ForegroundColor Red
+    Write-Host '        修法：装 Node.js 22+ 并加入 PATH；或解压到 <仓库>\.tools\node-<版本>\ ；' -ForegroundColor Yellow
+    Write-Host '              或设环境变量 MC_NODE_EXE 指向 node.exe 后重开本窗口。' -ForegroundColor Yellow
+    Write-Host '        （停止端与启动端用的是同一份判据：scripts\lib\node_toolchain.ps1）' -ForegroundColor DarkGray
+    if (-not $DryRun) { Read-Host '按回车关闭' | Out-Null }
+    exit 1
+}
+$node = $nodeState.Path
+Write-Host ('node：' + $nodeState.Path + '   版本=' + $nodeState.Version + '   来源=' + $nodeState.Source) -ForegroundColor DarkGray
+
 if (-not (Test-Path $script)) { Write-Host "[错误] 找不到 $script" -ForegroundColor Red; Read-Host; exit 1 }
+
+# ★ R8 #12：只读自检分支（不连服务端、不做自动备份、不读键盘）
+#   用途：换机排障与回归测试 —— "停止端到底会用哪个 node、判据从哪来"必须能一条命令问出来。
+if ($DryRun) {
+    Write-Host ''
+    Write-Host '[只读自检] -DryRun：不连服务端、不做自动备份、不改任何文件' -ForegroundColor Cyan
+    Write-Host ('  node        = ' + $nodeState.Path)
+    Write-Host ('  node 版本   = ' + $nodeState.Version + '（来源=' + $nodeState.Source + '）')
+    Write-Host ('  stop-all.mjs= ' + $script)
+    Write-Host ('  判据库      = ' + $nodeLib + '（与 scripts\start-panel.ps1 同一份）')
+    Write-Host ('  MC_NODE_EXE = ' + $(if ($env:MC_NODE_EXE) { $env:MC_NODE_EXE } else { '未设置' }))
+    exit 0
+}
 
 # F-WEB-205：stop-all.mjs 要读 mindcraft/.mindserver-token，而该文件写在 mindserver 的 **cwd** 下
 # ⇒ 必须切到 mindcraft 再跑。以前没有 pushd，脚本永远拿不到 token（只能靠人从日志里手抄）。

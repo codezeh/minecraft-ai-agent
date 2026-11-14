@@ -20,8 +20,19 @@ import {
   type IdentityBindingRow, type IdentityMode, type IdentityPersonRow, type IdentityRecoveryRow,
 } from '../stores/agents'
 import { humanize } from '../api/humanize'
+import { createReceiptGuard, applyIfFresh } from '../stores/identity-receipt'
 
 const busy = ref(false)
+/**
+ * ★ P2-9：身份状态与绑定码各自一份"在途请求"状态。
+ *
+ * 为什么拆开：`busy` 是"这些人表/恢复码按钮共用的锁"，而身份回执与绑定码回执
+ * 是两条**并行**在飞的请求；共用一个 loading 会让 A 的回执去清 B 的按钮状态。
+ * 这两条正是"迟到的回执会覆盖当前 bot"的现场，所以各自一个 loading。
+ */
+const identityLoading = ref(false)
+const codeLoading = ref(false)
+
 const err = ref('')
 const code = ref('')
 const expiresAt = ref(0)
@@ -56,6 +67,17 @@ const remainSec = computed(() => {
 const hasCode = computed(() => code.value !== '' && remainSec.value > 0)
 
 const agentName = computed(() => currentAgent.value?.name || '')
+
+/**
+ * ★ P2-9：两个**独立**的回执守卫（身份状态 / 绑定码）。
+ *
+ * 为什么是独立的两份：它们各自是一串同类请求，混用一个序号会让
+ * "刷新身份"把"生成绑定码"的在途回执误杀（反之亦然）。
+ * 为什么 currentBot 传函数而不是当前名字：判定发生在 `await` 之后，
+ * 名字必须**当场读取** —— 缓存下来的名字正是"回执写错 bot"的来源。
+ */
+const identityGuard = createReceiptGuard(() => agentName.value)
+const codeGuard = createReceiptGuard(() => agentName.value)
 
 /** 恢复码剩余秒数（一次性码，过期就要重新生成）。 */
 const recRemain = computed(() => {
@@ -130,54 +152,72 @@ function fmtTime(ts: number): string {
 }
 
 async function refresh() {
-  if (!agentName.value) return
+  const bot = agentName.value
+  if (!bot) return
+  // ★ P2-9：发请求时记下"这次是为谁、第几号"；回执写回前要同时校验这两样。
+  const ticket = identityGuard.issue(bot)
+  identityLoading.value = true
   try {
-    const r = await identityStatus(agentName.value)
-    if (r?.ok) {
-      bindings.value = r.bindings || []
-      pending.value = r.pendingCodes || []
-      mode.value = r.mode || null
-      // 字段缺失一律当"正常"（旧服务端不发这两个字段，不能被当成损坏/异常）
-      corrupt.value = r.corrupt === true
-      backupPath.value = r.corrupt === true ? (r.backup ?? null) : null
-      codesCorrupt.value = r.codesCorrupt === true
-      codesBackupPath.value = r.codesCorrupt === true ? (r.codesBackup ?? null) : null
-      modeError.value = r.modeError ?? null
-      // 人表（旧服务端没有这些字段 ⇒ 一律当"空/正常"，不能误报损坏）
-      people.value = r.people || []
-      recoveries.value = r.recoveries || []
-      thisBotPerson.value = r.thisBotPerson || null
-      peopleCorrupt.value = r.peopleCorrupt === true
-      peopleBackup.value = r.peopleCorrupt === true ? (r.peopleBackup ?? null) : null
-      err.value = ''
-    } else {
-      err.value = humanize(r?.reason)
-    }
+    const r = await identityStatus(bot)
+    // 迟到的回执（已经切到别的 bot，或又发出了更新的一次）一律丢弃：
+    // 不写列表、不写模式、不写错误 —— 否则 B 先回 A 后回时，界面会显示 owner-A。
+    applyIfFresh(identityGuard, ticket, r, (resp) => {
+      if (resp?.ok) {
+        bindings.value = resp.bindings || []
+        pending.value = resp.pendingCodes || []
+        mode.value = resp.mode || null
+        // 字段缺失一律当"正常"（旧服务端不发这两个字段，不能被当成损坏/异常）
+        corrupt.value = resp.corrupt === true
+        backupPath.value = resp.corrupt === true ? (resp.backup ?? null) : null
+        codesCorrupt.value = resp.codesCorrupt === true
+        codesBackupPath.value = resp.codesCorrupt === true ? (resp.codesBackup ?? null) : null
+        modeError.value = resp.modeError ?? null
+        // 人表（旧服务端没有这些字段 ⇒ 一律当"空/正常"，不能误报损坏）
+        people.value = resp.people || []
+        recoveries.value = resp.recoveries || []
+        thisBotPerson.value = resp.thisBotPerson || null
+        peopleCorrupt.value = resp.peopleCorrupt === true
+        peopleBackup.value = resp.peopleCorrupt === true ? (resp.peopleBackup ?? null) : null
+        err.value = ''
+      } else {
+        err.value = humanize(resp?.reason)
+      }
+    })
   } catch (e: any) {
-    err.value = String(e?.message || e)
+    // 异常同样要过守卫：A 的失败提示不许出现在 B 的错误条上
+    applyIfFresh(identityGuard, ticket, String(e?.message || e), (msg) => { err.value = msg })
+  } finally {
+    // 只有"仍然是这次请求"才允许关掉 loading；被作废的请求不能去清别人的按钮状态
+    if (identityGuard.isFresh(ticket)) identityLoading.value = false
   }
 }
 
 async function generate() {
-  if (!agentName.value || busy.value) return
-  busy.value = true
+  const bot = agentName.value
+  if (!bot || codeLoading.value) return
+  // ★ P2-9：绑定码走同一条口径 —— 记 bot 名 + 序号，回执写回前同时校验。
+  const ticket = codeGuard.issue(bot)
+  codeLoading.value = true
   err.value = ''
   try {
-    const r = await issueIdentityCode(agentName.value)
-    if (r?.ok && r.code) {
-      code.value = r.code
-      expiresAt.value = r.expiresAt || (Date.now() + (r.ttlMs || 300000))
-      now.value = Date.now()
-      await refresh()
-    } else {
-      code.value = ''
-      expiresAt.value = 0
-      err.value = humanize(r?.reason)
-    }
+    const r = await issueIdentityCode(bot)
+    applyIfFresh(codeGuard, ticket, r, (resp) => {
+      if (resp?.ok && resp.code) {
+        code.value = resp.code
+        expiresAt.value = resp.expiresAt || (Date.now() + (resp.ttlMs || 300000))
+        now.value = Date.now()
+      } else {
+        code.value = ''
+        expiresAt.value = 0
+        err.value = humanize(resp?.reason)
+      }
+    })
+    // 码已经落屏才去刷新身份；被作废的请求连刷新都不必发（那只会给下一个人添乱）
+    if (codeGuard.isFresh(ticket)) await refresh()
   } catch (e: any) {
-    err.value = String(e?.message || e)
+    applyIfFresh(codeGuard, ticket, String(e?.message || e), (msg) => { err.value = msg })
   } finally {
-    busy.value = false
+    if (codeGuard.isFresh(ticket)) codeLoading.value = false
   }
 }
 
@@ -215,6 +255,13 @@ function copyCode() {
 // 「解绑」还会把 A 的行发给 B（服务端 removed:0，界面却像成功了）。
 watch(agentName, (name, prev) => {
   if (name === prev) return
+  // ★ P2-9：先把两个守卫作废，再清显示状态。
+  //   作废是"在途请求一律不许写回"的唯一保证：切换瞬间可能各有一次 A 的
+  //   身份请求与绑定码请求还在飞，它们回来时既不是当前 bot、序号也不再是最新。
+  identityGuard.invalidate()
+  codeGuard.invalidate()
+  identityLoading.value = false
+  codeLoading.value = false
   bindings.value = []
   pending.value = []
   mode.value = null
@@ -247,8 +294,9 @@ onUnmounted(() => { if (tick) clearInterval(tick) })
   <div class="identity">
     <div class="head">
       <span class="label">玩家身份</span>
-      <button class="tiny" :disabled="!agentName || busy" :title="'生成一个一次性绑定码，让玩家在游戏里 !claim'" @click="generate">
-        {{ busy ? '生成中…' : '生成绑定码' }}
+      <span v-if="identityLoading" class="small faint">加载身份…</span>
+      <button class="tiny" :disabled="!agentName || codeLoading" :title="'生成一个一次性绑定码，让玩家在游戏里 !claim'" @click="generate">
+        {{ codeLoading ? '生成中…' : '生成绑定码' }}
       </button>
     </div>
 

@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { currentAgent, currentState, agentAction, store, isActionPending, stateAgeMs, STALE_AFTER_MS } from '../stores/agents'
+import {
+  currentAgent, currentState, agentAction, store, isActionPending, stateAgeMs, STALE_AFTER_MS,
+  dataFreshnessUnknown,
+} from '../stores/agents'
 
 const s = currentState
 const a = currentAgent
@@ -80,6 +83,12 @@ function fmt(v: any) { return v === undefined || v === null || v === '' ? '-' : 
     <!-- #63：状态停更必须可见（否则卡死的 bot 会长期显示"健康、坐标正常"） -->
     <div v-if="expired" class="stale">
       ⚠ 状态已过期 {{ ageSec }} 秒（服务端超时会沿用上一帧）—— 下面的坐标/血量可能不是现在
+    </div>
+
+    <!-- ★ R8 P2-10：旧后端不上报采样时间 ⇒ 我们**无法**判定这帧是不是缓存回放。
+         宁可明说"判定不了"，也不要默认它是新鲜的（那正是"卡死 100 秒仍显示刚刚"的来源）。 -->
+    <div v-if="dataFreshnessUnknown && !expired" class="faint small">
+      服务端未上报状态采样时间：无法判定这帧是实时还是失联前的旧快照（旧版 mindserver）
     </div>
 
     <div v-if="store.actionError[a?.name || '']" class="fail" :title="store.actionError[a?.name || '']">

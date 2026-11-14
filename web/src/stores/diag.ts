@@ -59,7 +59,12 @@ let inited = false
  *
  * 修法：每个 agent 各自记游标；切换 agent 时清空视图并按该 agent 的游标重拉；
  *   请求发出时记下"这次是为谁拉的"，回来时归属不符就丢弃；
- *   若响应里出现比游标更小的 seq ⇒ 是**新进程**，从 0 重来。
+ *
+ * ★ R8 P2-11（在上面这条修法之上补两处）：
+ *   · 清空视图时**同步重置游标** —— 否则 A→B→A 回来时视图空、游标还是 A 的旧值，
+ *     用 since=旧游标 去问只会拿到空结果，A 的历史再也回不来；
+ *   · 重启识别改用服务端**真实可用**的信号 `stats.seq`（trace_bus 的 lastSeq）。
+ *     原来的判断是"收到的 seq 比游标小"，而服务端只返回 seq > since 的事件 ⇒ 永不成立（死分支）。
  */
 const cursors = new Map<string, number>()
 /** 当前 `diag.events` 属于哪个 agent（空串 = 还没装载任何 agent）。 */
@@ -71,6 +76,13 @@ function resetForAgent(name: string) {
   diag.events = []
   diag.taskState = null
   diag.memory = null
+  // ★ R8 P2-11：清视图**必须**同时清游标。
+  //   原来只清 events、保留 cursors，于是 A→B→A 时视图中空、游标还是 A 的 2
+  //   ⇒ 再拉 A 用 since=2 去问，A 的 1~2 条永远拿不回来（"切回来历史就没了"）。
+  //   代价是每次切回都要重拉该 bot 的整个环形缓冲（≤400 条，一次 ack），这是划得来的。
+  // R8-P2-11-CURSOR-BEGIN
+  if (name) cursors.set(name, 0)
+  // R8-P2-11-CURSOR-END
 }
 
 function addEvent(agentName: string, e: AgentEvent) {
@@ -153,21 +165,41 @@ export async function pullEvents() {
     return
   }
   const owner = a.name
-  const since = cursors.get(owner) ?? 0
-  const res = await ack<{ ok: boolean; events: AgentEvent[]; reason?: string }>('get-events', owner, since)
+  // ★ R8 P2-11：视图里装的是**别人**的事件时，那份游标与当前视图毫无关系 —— 直接全量拉。
+  //   （切换时视图刚被清空、游标已归零，正常情况下这里就是 0。）
+  const since = eventsOwner === owner ? (cursors.get(owner) ?? 0) : 0
+  let res = await ack<{ ok: boolean; events: AgentEvent[]; reason?: string; stats?: { seq?: number } }>(
+    'get-events', owner, since)
   // ★ WEB-006：迟到的响应不能写进"已经换成别人"的视图里
   if (currentAgent.value?.name !== owner) return
   if (!res?.ok) { diag.lastError = res?.reason || '拉取事件失败'; return }
-  const incoming = res.events || []
-  // ★ 进程重启识别：同名 bot 的 seq 从 1 重新数 ⇒ 出现比游标更小的 seq 就是"新进程"，
-  //   此时旧游标无效（否则永远拉不到新进程的事件）。从 0 重来。
-  const restarted = incoming.some((e) => Number(e?.seq) < since)
-  if (restarted) {
-    console.warn(`[diag] ${owner} 的事件 seq 回退（${since} → 更小）：判定为进程重启，重置游标`)
-    resetForAgent(owner)
+
+  // ★ R8 P2-11：进程重启识别。
+  //   缺陷原貌：这里用 `incoming.some(e => e.seq < since)` 判断"seq 回退"，
+  //   但服务端只返回 `seq > since` 的事件 ⇒ 这个条件**永远为假**，是个死分支；
+  //   同名进程重启后 seq 从 1 重数，而游标还停在旧进程的大值 ⇒ 新进程的事件一条都拉不到。
+  //   现在改用服务端**真实存在**的信号：`stats.seq`（trace_bus 的 lastSeq）。
+  //   "游标 > 服务端已产生的最大 seq" 只可能意味着换了一个进程（或服务端被清过游标），
+  //   此时旧游标作废，立刻以 since=0 重拉一次（补拉是**真的会发**，不是死分支）。
+  const serverSeq = Number(res?.stats?.seq)
+  let cursorBeyondServer = false
+  // R8-P2-11-RESTART-BEGIN
+  cursorBeyondServer = Number.isFinite(serverSeq) && since > serverSeq
+  // R8-P2-11-RESTART-END
+  if (cursorBeyondServer) {
+    console.warn(`[diag] ${owner} 的游标 ${since} 超出服务端已产生的最大 seq ${serverSeq}：判定为进程重启，重置游标并补拉`)
+    cursors.set(owner, 0)
+    const retry = await ack<{ ok: boolean; events: AgentEvent[]; reason?: string; stats?: { seq?: number } }>(
+      'get-events', owner, 0)
+    if (currentAgent.value?.name !== owner) return
+    if (!retry?.ok) { diag.lastError = retry?.reason || '拉取事件失败'; return }
+    // 新进程的事件与旧视图无关，整份替换（否则会混进上一个进程的事件）
+    diag.events = []
+    res = retry
   }
+
   if (eventsOwner !== owner) resetForAgent(owner)
-  for (const e of incoming) {
+  for (const e of res.events || []) {
     if (!diag.events.some(x => x.seq === e.seq)) diag.events.push(e)
     cursors.set(owner, Math.max(cursors.get(owner) ?? 0, Number(e?.seq) || 0))
   }

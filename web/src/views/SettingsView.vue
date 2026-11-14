@@ -7,6 +7,7 @@ import {
   type ConfigGroup, type ConfigResponse, type NetworkConfig, type IdentityConfig,
   type BackupConfig, type RuntimeConfig,
 } from '../stores/config'
+import { syncNetworkForm, diffGroup } from '../stores/config-patch'
 
 /**
  * 设置中心（R5 t28）。
@@ -74,7 +75,12 @@ function syncFromServer(): void {
   const d = config.data
   if (!d) return
   saved.value = d
-  Object.assign(form.network, d.network)
+  // ★ P2-8：network **不能**用 Object.assign —— 那只做浅拷贝，`form.network.players`
+  //   会与比较基准 `d.network.players` 指向同一个数组。之后「新增玩家」的 push
+  //   会同时改掉基准 ⇒ diffOf 认为"没变化" ⇒ PUT patch={} ⇒ 界面加了人、服务端没加、
+  //   刷新就消失。syncNetworkForm 里对 players 做的是**复制**，表单与基准从此互相独立。
+  syncNetworkForm(form.network, d.network)
+  // 下面三组的字段全是原始值（boolean/number/string），没有共享可变对象，浅赋值是安全的。
   Object.assign(form.identity, d.identity)
   Object.assign(form.backup, d.backup)
   Object.assign(form.runtime, d.runtime)
@@ -113,13 +119,9 @@ async function save(group: ConfigGroup): Promise<void> {
 function diffOf(group: ConfigGroup): Record<string, unknown> {
   const base = saved.value
   if (!base) return {}
-  const cur = form[group] as unknown as Record<string, unknown>
-  const old = base[group] as unknown as Record<string, unknown>
-  const out: Record<string, unknown> = {}
-  for (const k of Object.keys(cur)) {
-    if (JSON.stringify(cur[k]) !== JSON.stringify(old[k])) out[k] = cur[k]
-  }
-  return out
+  // P2-8：比较用纯函数（web/src/stores/config-patch.ts），它要求"表单与基准不共享引用"，
+  // 这一前提由 syncFromServer → syncNetworkForm 里的 players 复制来保证。
+  return diffGroup(form[group], base[group])
 }
 
 const hasChanges = (group: ConfigGroup): boolean => Object.keys(diffOf(group)).length > 0
@@ -157,6 +159,8 @@ function addPlayer(): void {
     config.error = `列表里已经有 ${name} 了`
     return
   }
+  // P2-8：这里 push 的是 syncNetworkForm 复制出来的**表单数组**，基准不受影响，
+  // 所以紧接着的 diffOf('network') 一定能看见 players 这一项。
   form.network.players.push(name)
   newPlayer.value = ''
   clearConfigMessages()

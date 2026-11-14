@@ -25,6 +25,11 @@
       覆盖缺口（旧脚本只备 4 项，恢复回来是"半成品服务器"）：
          · `plugins.zip`        —— 插件配置与数据库（**排除 `*.jar`**：53MB 可重新部署）
          · `server-config.zip`  —— server.properties / ops / whitelist / banned / usercache /
+          **包内条目名一律是 `server-config/<rel>`**（rel 相对仓库根）：
+            server-config/server/server.properties、server-config/config/backup.json
+          恢复侧（scripts/restore-drill.ps1）必须**剥掉第一段 `server-config`** 才能落回
+          drill/server/ 与 drill/config/。契约的唯一定义在 scripts/lib/zip_layout.ps1；
+          R8 #3 的真实缺陷就是恢复侧没剥，于是配置落到 drill/server-config/...（详见该文件）。
                                    bukkit.yml / spigot.yml / commands.yml / help.yml / permissions.yml /
                                    server/config/**、仓库 config/**
          · `logs.zip`           —— `server/logs` 最近 N 天（`-LogDays`，默认 7）
@@ -108,6 +113,10 @@ param(
     [switch]$ExcludeSecrets,
     # 显式要求"带明文 RCON 口令"备份（覆盖 config/backup.json 的 excludeSecrets=true）
     [switch]$IncludeSecrets,
+    # ★ R8 #6：只备份"当前世界"那一份任务板（默认备份**全部**世界的板）。
+    #   多存档并存是运行时的正常状态（bots/_worlds/<id>/_board/），不是错误 ——
+    #   以前脚本在这里 throw，导致保留第二个存档后每次备份都失败。
+    [switch]$OnlyCurrentWorld,
     # 自动备份模式（停服后备份 / 每日计划任务）：enabled=false ⇒ 跳过并记日志
     [switch]$FromConfig
 )
@@ -125,6 +134,13 @@ if (-not (Test-Path -LiteralPath $rconLib)) { throw "缺少 RCON 库：$rconLib"
 $procLib = Join-Path $PSScriptRoot 'lib/server_proc.ps1'
 if (-not (Test-Path -LiteralPath $procLib)) { throw "缺少进程判据库：$procLib" }
 . $procLib
+
+# ★ R8 #6/#7：任务板库"怎么找"只有一份判据（scripts/lib/board_paths.ps1）——
+#   照抄运行时（world_store.js）的"当前世界优先"：世界目录的 world-id.json → _worlds/<id>/_board/，
+#   多存档并存时**不是错误**（备份默认全部备份），旧位置 bots/_board 仍作兼容回退。
+$boardLib = Join-Path $PSScriptRoot 'lib/board_paths.ps1'
+if (-not (Test-Path -LiteralPath $boardLib)) { throw "缺少板库路径判据库：$boardLib" }
+. $boardLib
 
 # ── 备份配置（config/backup.json）────────────────────────────────────
 # ★ R6 #7-②（2026-11-10）：以前配置**只有 -FromConfig 才读**，而 README 教的是裸跑
@@ -239,43 +255,21 @@ function Get-WorldEvidence {
     return $ev
 }
 
-# P1（真机验收发现，2026-11-13）：任务板库已按 ADR-0001 D6 阶段 3 迁到
-# `boss/_worlds/<world_id>/_board/board.sqlite`，而本脚本还硬要求旧路径
-# `bots/_board/board.sqlite` ⇒ **每次停服自动备份 100% 失败**（throw "找不到"）。
-# 现在：优先找 `_worlds/*/_board/board.sqlite`（多于一个就报错，绝不猜），回退旧路径。
-#
-# 返回 @{ Ok; Abs; Rel; Reason }。Rel 是相对 `mindcraft/bots` 的 POSIX 风格路径 ——
-# 它同时是 Replace 映射的键，键写错的话快照换不进去（备份看起来成功、内容却不一致）。
-function Resolve-BotsBoardPath([string]$BotsDir) {
-    $worldsRoot = Join-Path $BotsDir '_worlds'
-    if (Test-Path -LiteralPath $worldsRoot) {
-        $hits = @(Get-ChildItem -LiteralPath $worldsRoot -Directory -ErrorAction SilentlyContinue |
-            ForEach-Object { Join-Path $_.FullName '_board/board.sqlite' } |
-            Where-Object { Test-Path -LiteralPath $_ })
-        if ($hits.Count -gt 1) {
-            return @{ Ok = $false; Abs = $null; Rel = $null
-                Reason = ("发现多个存档的任务板库（{0} 个）：{1} —— 不猜该备份哪个，请显式指定" -f $hits.Count, ($hits -join '; ')) }
-        }
-        if ($hits.Count -eq 1) {
-            $abs = $hits[0]
-            $rel = ($abs.Substring($BotsDir.Length).TrimStart('\', '/')) -replace '\\', '/'
-            return @{ Ok = $true; Abs = $abs; Rel = $rel; Reason = $null }
-        }
-    }
-    $legacy = Join-Path $BotsDir '_board/board.sqlite'
-    if (Test-Path -LiteralPath $legacy) {
-        return @{ Ok = $true; Abs = $legacy; Rel = '_board/board.sqlite'; Reason = $null }
-    }
-    return @{ Ok = $false; Abs = $null; Rel = $null
-        Reason = '找不到任务板库：既没有 _worlds/<id>/_board/board.sqlite，也没有 _board/board.sqlite' }
-}
+# P1（真机验收发现，2026-11-13）/ R8 #6（2026-11-14）：任务板库的位置与"哪一份是当前世界"
+# 现在统一由 scripts/lib/board_paths.ps1 判据（照抄 world_store.js 的当前世界优先规则）。
+# 本脚本原来的 Resolve-BotsBoardPath 在"多于一个板库"时直接判错，而多存档并存正是运行时的
+# 正常状态 ⇒ 用户保留第二个存档后每次备份都失败（报错还让用户"显式指定"，脚本并没有那个参数）。
+# 现在：Resolve-BoardSelection 返回全部候选 + 当前世界那一份；默认全部备份。
+# ★ R8 #6：只报"哪个板库被占用"，**不**参与拒绝理由；多档并存时逐个看。
 
 function Get-OpenDbHandles {
     # 只是"谁还开着任务板库"的信息，**不**作为拒绝理由（一致性由 quiescence 证明兜底）
     $out = @()
     $botsRoot2 = Join-Path $root 'mindcraft/bots'
-    $rb = Resolve-BotsBoardPath $botsRoot2
-    if ($rb.Ok -and (Test-PathLocked $rb.Abs)) { $out += ('mindcraft/bots/' + $rb.Rel) }
+    $sel2 = Resolve-BoardSelection -BotsDir $botsRoot2 -Root $root
+    foreach ($b2 in @($sel2.Boards)) {
+        if (Test-PathLocked $b2.Abs) { $out += ('mindcraft/bots/' + $b2.Rel) }
+    }
     return $out
 }
 
@@ -424,6 +418,12 @@ function New-SqliteSnapshot {
 }
 
 # ── zip：流式写入 + 从 zip 反读清单 ─────────────────────────────────
+# ★ 包内路径契约（R8 #3，唯一定义见 scripts/lib/zip_layout.ps1）：
+#   本函数把每个条目写成 "<Leaf>/<rel>" —— **Leaf 前缀是契约的一部分，不能省**。
+#   恢复侧按"第一段恰好等于 Leaf 才剥"还原；server-config 是唯一需要剥的组件
+#   （它的 rel 以 server/ 或 config/ 开头，剥完正好是仓库布局）。
+#   所以：想改条目布局的人必须同时改 lib 与 restore-drill，并跑
+#   scripts/tests/zip-layout-contract.ps1 —— 只改一边就是 R8 #3 那种"两边各说各话"。
 function New-WorldZip {
     param([string]$Leaf, [string]$ZipPath, [object[]]$Files, [hashtable]$Replace = @{})
 
@@ -452,6 +452,8 @@ function New-WorldZip {
                 $reasons[$reason]++
                 continue
             }
+            # ★ 契约：条目名 = "<Leaf>/<rel>"（rel 见各 Target 的构造）。改这一行等于改包格式，
+            #   必须同步 scripts/lib/zip_layout.ps1 与 restore-drill 的落位断言（R8 #3）。
             $entry = $zip.CreateEntry("$Leaf/$($f.Rel)", [System.IO.Compression.CompressionLevel]::Optimal)
             $entryStream = $entry.Open()
             try {
@@ -681,30 +683,71 @@ try {
     # ── robots：单一真相 = mindcraft/bots（mindserver 的 cwd）─────────
     $botsDir = Join-Path $root 'mindcraft/bots'
     if (-not (Test-Path -LiteralPath $botsDir)) { throw "找不到 mindcraft/bots（唯一真相目录）—— 备份会丢掉任务板与全部机器人记忆" }
-    $resolved = Resolve-BotsBoardPath $botsDir
-    if (-not $resolved.Ok) { throw ("任务板库解析失败，备份会丢掉任务板，拒绝继续：" + $resolved.Reason) }
-    $botsBoard = $resolved.Abs
-    $boardRel = 'bots/' + $resolved.Rel          # 例：bots/_worlds/w-xxx/_board/board.sqlite
+
+    # ★ R8 #6（2026-11-14）：多存档的任务板**不是**错误，是运行时的正常状态。
+    #   判据在 scripts/lib/board_paths.ps1（照抄 world_store.js 的"当前世界优先"）：
+    #     世界目录的 world-id.json → bots/_worlds/<id>/_board/board.sqlite；解不出就退到
+    #     "磁盘上唯一一个"，再退到旧位置 bots/_board/board.sqlite。
+    #   默认行为 = **全部世界的板都备份**（每个板各自 VACUUM INTO 取一致快照，
+    #   绝不把两个存档的板混成一份）；要只备当前世界用 -OnlyCurrentWorld。
+    #   历史上这里"多于一个就 throw"⇒ 用户保留第二个存档后每次备份 100% 失败。
+    $sel = Resolve-BoardSelection -BotsDir $botsDir -Root $root
+    if (-not $sel.Ok) { throw ("任务板库解析失败，备份会丢掉任务板，拒绝继续：" + $sel.Reason) }
+    $boardsToBackup = @($sel.Boards)
+    $scopeNote = '全部世界'
+    if ($OnlyCurrentWorld) {
+        if (-not $sel.Current) {
+            throw ("-OnlyCurrentWorld：解不出当前世界（sidecar " + $sel.SidecarReason + "），拒绝猜一个板库备份")
+        }
+        $boardsToBackup = @($sel.Current)
+        $scopeNote = '仅当前世界'
+    }
+    if ($sel.Count -gt 1) {
+        Write-Info ("发现 {0} 个存档的板库（{1}）→ {2}：备份 {3} 个" -f `
+                $sel.Count, (($sel.Boards | ForEach-Object { $_.Rel }) -join ', '), $scopeNote, $boardsToBackup.Count)
+    }
 
     $botsFiles = @(Get-FileList $botsDir)
-    $boardSnap = Join-Path $snapDir 'board.sqlite'
-    $boardMeta = New-SqliteSnapshot -SrcDb $botsBoard -DestDb $boardSnap -Tables @('jobs', 'claims', 'shared')
-    $boardMeta['path'] = $boardRel
-    $boardMeta['sourceDb'] = ('mindcraft/bots/' + $resolved.Rel)
-    $boardMeta['walIncluded'] = $false
-    Write-Info ("任务板快照：user_version={0} jobs={1} claims={2} shared={3}（VACUUM INTO，{4} 字节）" -f `
-            $boardMeta.userVersion, $boardMeta.tables.jobs, $boardMeta.tables.claims, $boardMeta.tables.shared, $boardMeta.bytes)
-
     $botsDbs = [ordered]@{}
-    $botsDbs[$boardRel] = $boardMeta
+    $boardReplace = @{}
+    $boardIdx = 0
+    foreach ($b in $boardsToBackup) {
+        $boardIdx++
+        # 文件名按下标区分（同一批里每个存档一份，互不覆盖）
+        $boardSnap = Join-Path $snapDir ("board-{0}.sqlite" -f $boardIdx)
+        $boardMeta = New-SqliteSnapshot -SrcDb $b.Abs -DestDb $boardSnap -Tables @('jobs', 'claims', 'shared')
+        $boardKey = 'bots/' + $b.Rel          # 例：bots/_worlds/w-xxx/_board/board.sqlite
+        $boardMeta['path'] = $boardKey
+        $boardMeta['sourceDb'] = ('mindcraft/bots/' + $b.Rel)
+        $boardMeta['walIncluded'] = $false
+        if (-not $b.IsLegacy) { $boardMeta['worldId'] = $b.WorldId }
+        $boardMeta['isCurrentWorld'] = [bool]($sel.Current -and $sel.Current.Rel -eq $b.Rel)
+        $botsDbs[$boardKey] = $boardMeta
+        # Replace 的键是"相对 mindcraft/bots 的 Rel"：写错键 ⇒ 快照换不进去（备份看着成功、内容却不一致）
+        $boardReplace[$b.Rel] = $boardSnap
+        Write-Info ("任务板快照{0}：{1} → user_version={2} jobs={3} claims={4} shared={5}（VACUUM INTO）" -f `
+                $(if ($boardsToBackup.Count -gt 1) { " [$boardIdx/$($boardsToBackup.Count)]" } else { '' }), `
+                $boardKey, $boardMeta.userVersion, $boardMeta.tables.jobs, $boardMeta.tables.claims, $boardMeta.tables.shared)
+    }
+
+    # 当前世界对应的那份板库路径（多存档时恢复/校验靠它，不靠猜）
+    $boardCurrentRel = $null
+    if ($sel.Current) {
+        $cand = 'bots/' + $sel.Current.Rel
+        if ($botsDbs.Contains($cand)) { $boardCurrentRel = $cand }
+    }
     $targets.Add([pscustomobject]@{
             Leaf = 'bots'; Kind = 'bots'; Source = 'mindcraft/bots'
             SourceAbs = (Resolve-Path -LiteralPath $botsDir).Path
             Files = $botsFiles
-            Replace = @{ $resolved.Rel = $boardSnap }
+            Replace = $boardReplace
             DbTables = @{}
             Databases = $botsDbs
+            BoardCurrent = $boardCurrentRel
+            BoardCurrentWorldId = $(if ($sel.Current -and -not $sel.Current.IsLegacy) { $sel.Current.WorldId } else { $null })
+            BoardCount = $botsDbs.Count
         })
+
 
     # ── plugins：配置与数据库（排除 jar）────────────────────────────
     $pluginsDir = Join-Path $root 'server/plugins'
@@ -771,6 +814,13 @@ try {
     }
     if ($cfgFiles.Count -gt 0) {
         $targets.Add([pscustomobject]@{
+                # ★ 契约（R8 #3）：server-config 的 rel 是**相对仓库根**的路径
+                #   （上面 Get-FileEntry 传的是 "server/$n" / "server/config/..." / "config/..."），
+                #   于是包内条目是 server-config/server/server.properties、server-config/config/backup.json。
+                #   恢复侧必须剥掉第一段 server-config 才能落回 <drill>/server 与 <drill>/config；
+                #   不剥就落到 <drill>/server-config/...，而演练读的是 <drill>/server/server.properties ——
+                #   读到的会是它自己合成的最小配置。写入侧保持不变（不为了好解压而改名），
+                #   剥前缀的责任在恢复侧，兼容逻辑也只在那一处。
                 Leaf = 'server-config'; Kind = 'config'; Source = 'server/*.json|*.yml|*.properties + server/config + config'
                 SourceAbs = (Resolve-Path -LiteralPath (Join-Path $root 'server')).Path
                 Files = $cfgFiles.ToArray(); Replace = @{}; DbTables = @{}
@@ -853,6 +903,8 @@ try {
             $relBase = ($f.Rel -replace '-wal$', '') -replace '-shm$', ''
             if ($t.Replace.ContainsKey($f.Rel) -or $t.Replace.ContainsKey($relBase)) { continue }
             if (Get-ExclusionReason $f.Rel) { continue }
+            # ★ 写入侧的契约断言：每个应入包的文件，其在包内的名字**必须**是 "<Leaf>/<rel>"。
+            #   R8 #3 之后这条断言是恢复侧剥离幅度的基准 —— 它保证 restore 那边"剥一层"永远够用。
             $entryName = "$($t.Leaf)/$($f.Rel)"
             if (-not $byName.ContainsKey($entryName)) { throw "自检失败：zip 缺少条目 $entryName" }
             if ($byName[$entryName] -ne $f.Size) { throw "自检失败：条目 $entryName 大小不符（源 $($f.Size)，包 $($byName[$entryName])）" }
@@ -874,6 +926,10 @@ try {
             inventoryDigest        = $inv.InventoryDigest
             counts                 = $counts
             databases              = $t.Databases
+            # ★ R8 #6：多存档时"当前世界那一份板库"是哪条路径。恢复/校验直接读它，
+            #   不再靠猜（旧备份没有这个字段 ⇒ 回退到"唯一候选"逻辑，仍然可校验）。
+            boardCurrent           = $(if ($t.PSObject.Properties['BoardCurrent']) { $t.BoardCurrent } else { $null })
+            boardCurrentWorldId    = $(if ($t.PSObject.Properties['BoardCurrentWorldId']) { $t.BoardCurrentWorldId } else { $null })
         }
         $entries.Add($entry)
 
@@ -936,6 +992,12 @@ try {
             absolute  = (Resolve-Path -LiteralPath $botsDir).Path
             why       = 'mindserver 以 -WorkingDirectory <repo>\mindcraft 启动（scripts/start-panel.ps1:245），bot_paths.js 的 botsRootOf() 默认 ./bots 因此解析到 mindcraft/bots'
             legacy    = $legacyInfo
+            # ★ R8 #6：这份备份到底备了哪些存档的板库（多档并存时人/工具都要能对账）
+            boards    = [ordered]@{
+                count   = $botsDbs.Count
+                current = $boardCurrentRel
+                all     = @($botsDbs.Keys)
+            }
         }
         # ★ R6 #46：插件 jar 按约定不进备份（53MB 可重下），但**清单必须留**，
         #   否则恢复者不知道原来装了哪几个插件、什么版本 —— "恢复可重现"就不成立。

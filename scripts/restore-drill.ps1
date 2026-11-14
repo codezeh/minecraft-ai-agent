@@ -6,7 +6,7 @@
     为什么需要这个脚本：
       审计的结论不是"没备份"，而是"**恢复能力尚无验证证据**"。有 zip 不等于能恢复 ——
       可能缺 region、level.dat 坏、板库丢了 WAL 里的行、名字对但内容空。
-      这个脚本把"能恢复"跑成一条可重复的命令：解压 → 起一台隔离服务端 → 12 条断言 → PASS/FAIL + 证据文件。
+      这个脚本把"能恢复"跑成一条可重复的命令：解压 → 起一台隔离服务端 → 15 条断言 → PASS/FAIL + 证据文件。
 
     安全边界（重要）：
       · **绝不写 server/ 与 backups/**：所有产物都在 `<repo>/tmp/drill-<时间戳>/` 里，
@@ -15,7 +15,7 @@
       · 演练用的 server.properties 由本脚本生成（独立世界目录、online-mode=false），不读也不改主服配置；
       · 结束时（含失败/异常路径）一定把 java 进程收掉，不会留下孤儿服占端口。
 
-    12 条断言：
+    15 条断言：
        1  manifest 可读且 schemaVersion>=3（v3 才有来源与计数）
        2  每个压缩包的字节与 SHA256 与 manifest 相等（坏包当场暴露）
        3  每个世界的 region/*.mca 数量与 manifest 相等
@@ -28,6 +28,9 @@
       10  隔离服启动日志出现 `Done (`
       11  启动日志里 ERROR 数为 0（离线网络噪音可显式豁免，见 -StrictErrors）
       12  RCON `stop` 之后日志出现 `All chunks are saved` / `All dimensions are saved`
+     13  server.properties 来自备份（特征键在、演练口令已注入），不是合成基线
+     14  插件目录与配置从备份还原（≥90% 条目）
+     15  server-config.zip 按包内契约剥离 Leaf 前缀落位（内容与包内条目逐字节相同）
 
     失败时明确指出是第几条断言红了，并把证据（报告 + 日志）留在演练目录里。
 
@@ -59,7 +62,7 @@
     powershell -ExecutionPolicy Bypass -File scripts\restore-drill.ps1 -BackupDir backups\world-20261108-034843 -KeepArtefacts
 
 .NOTES
-    退出码：0 = 12 条全 PASS；1 = 有 FAIL（含前置条件不满足）。
+    退出码：0 = 15 条全 PASS；1 = 有 FAIL（含前置条件不满足）。
 #>
 [CmdletBinding()]
 param(
@@ -77,17 +80,37 @@ $root = Split-Path -Parent $PSScriptRoot
 
 # RCON 只有一份实现（scripts/lib/rcon.ps1）：auth 正文=密码、且必须校验应答。
 . (Join-Path $PSScriptRoot 'lib/rcon.ps1')
+# 包内路径契约（"每个条目带一层 Leaf 前缀"、恢复 server-config 时剥掉它）也只有一份实现：
+# scripts/lib/zip_layout.ps1（写入侧 backup-world.ps1 与恢复侧本脚本共用，避免两套判据）。
+# R8 #3：原来这里用 ExtractToDirectory($zip, $drillRoot) 直接解，server-config/ 前缀没剥 ⇒
+#        配置落到 drill/server-config/...，而脚本读 drill/server/server.properties —— 读到的是
+#        下面自己合成的最小配置，备份那份从未被使用（"来源=备份"是假断言）。
+. (Join-Path $PSScriptRoot 'lib/zip_layout.ps1')
+# ★ R8 #13：服务端 jar 的定位也只有一份判据（scripts/lib/server_jar.ps1）：
+#   provision 从零供给产出的是 server/server.jar，正式启动入口（start-panel）也只认它；
+#   本脚本原来只查 paper-1.21.8-60.jar / paper-*.jar ⇒ 从零供给的机器上演练根本找不到 jar。
+$jarLib = Join-Path $PSScriptRoot 'lib/server_jar.ps1'
+if (-not (Test-Path -LiteralPath $jarLib)) { throw "缺少服务端 jar 判据库：$jarLib" }
+. $jarLib
+# ★ R8 #6：任务板"哪一份是当前世界"的判据同样只有一份（scripts/lib/board_paths.ps1）。
+$boardLib = Join-Path $PSScriptRoot 'lib/board_paths.ps1'
+if (-not (Test-Path -LiteralPath $boardLib)) { throw "缺少板库路径判据库：$boardLib" }
+. $boardLib
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $drillRoot = Join-Path $root "tmp/drill-$stamp"
 $serverDir = Join-Path $drillRoot 'server'
 $rconPass = 'drill-' + [guid]::NewGuid().ToString('n').Substring(0, 12)
 
 $script:results = New-Object System.Collections.Generic.List[object]
-# R6 #10：断言条数用于 verdict 判定（原来写死 12；新增 13/14 后必须同步，否则永远 FAIL）
-$script:expectedAssertions = 14
+# R8 #3：新增断言 15（server-config.zip 的包内路径契约），条数必须同步，否则 verdict 恒 FAIL
+$script:expectedAssertions = 15
 $script:ignored = New-Object System.Collections.Generic.List[object]
 $script:javaProc = $null
 $script:javaKilled = $false
+# R8 #3：server-config.zip 的解压报告与"契约事实"快照（断言 15 用）。
+# 必须在这里初始化：断言 15 要在"没有 config 组件"时也能安全判定。
+$script:cfgExtract = $null
+$script:cfgFacts = $null
 
 function Write-Step([string]$m) { Write-Host "==> $m" -ForegroundColor Cyan }
 function Write-Info([string]$m) { Write-Host "    $m" -ForegroundColor DarkGray }
@@ -334,11 +357,17 @@ try {
 
     # ── 骨架（只读复制 server/ 的运行时，绝不写 server/）────────────
     Write-Step '搭隔离服骨架（只读复制 server.jar/libraries/versions/cache）'
-    $jar = Join-Path $root 'server/paper-1.21.8-60.jar'
-    if (-not (Test-Path -LiteralPath $jar)) {
-        $jar = Get-ChildItem (Join-Path $root 'server') -Filter 'paper-*.jar' | Select-Object -First 1 -ExpandProperty FullName
-    }
-    if (-not $jar) { throw '找不到 paper-*.jar（server/ 下）' }
+    # ★ R8 #13（2026-11-14）：原来只认 paper-1.21.8-60.jar / paper-*.jar ——
+    #   而从零供给（scripts/provision.ps1）统一产出的是 server/server.jar，
+    #   正式启动入口（scripts/start-panel.ps1）也只校验 server/server.jar。
+    #   于是"刚供给出来的机器"上恢复演练在前置条件就失败；本机恰好还留着 paper-*.jar
+    #   会把这个问题完全掩盖（所以断言必须能在"只有 server.jar"时也成立）。
+    #   现在用唯一判据 scripts/lib/server_jar.ps1：server.jar 优先 → paper-*.jar 兼容。
+    $jarState = Resolve-ServerJar -ServerDir (Join-Path $root 'server')
+    if (-not $jarState.Ok) { throw ("找不到服务端 jar（server/server.jar 或 paper-*.jar）：" + $jarState.Reason) }
+    $jar = $jarState.Path
+    Write-Info ("服务端 jar：{0}（按 {1} 选中；正式启动入口认的就是 server.jar）" -f `
+            (Split-Path -Leaf $jar), $(if ($jarState.Kind -eq 'server.jar') { 'server.jar 优先' } else { "$($jarState.Kind)-*.jar 兼容回退" }))
     Copy-Item -LiteralPath $jar -Destination (Join-Path $serverDir 'server.jar') -Force
     foreach ($sub in @('libraries', 'versions', 'cache')) {
         $src = Join-Path $root "server/$sub"
@@ -367,6 +396,9 @@ try {
         'motd=restore-drill'
     )
     Set-Content -LiteralPath (Join-Path $serverDir 'server.properties') -Value $props -Encoding ASCII
+    # R8 #3：这份是**演练合成的最小配置**，不是原服务器的配置（下面会被备份内容覆盖）。
+    # 断言 15 要求"落盘的 server.properties 与包内条目逐字节相同"，
+    # 也就是说它必须真被备份覆盖过 —— 判据在 lib 的 Test-ServerConfigPackContract。
 
     # ── 还原：世界 → server/，bots → drill/ ─────────────────────────
     Write-Step '解压备份（世界 → server/，bots → drill/）'
@@ -381,14 +413,51 @@ try {
             'world' { [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $serverDir) }
             'bots' { [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $drillRoot) }
             # ★ R6 #10（2026-11-10）：原来这两类**根本不解压**（走 default 丢弃），
-            #   于是"12 条断言全过"只证明了世界和 bots 能还原，
-            #   证明不了"原服务器能恢复"——插件配置、服务端配置从未被验证过。
-            #   server-config 解到 drillRoot：包内路径是 server/... 与 config/...，
-            #   解到根下正好落到 drill/server 与 drill/config（与仓库布局一致）。
-            'config' { [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $drillRoot) }
+            #   于是"断言全过"只证明了世界和 bots 能还原，证明不了"原服务器能恢复"。
+            #
+            # ★ R8 #3（2026-11-14）：补上解压后又发现**解错了地方**。原来的写法是
+            #   ExtractToDirectory($zipPath, $drillRoot)，注释（也是错的）声称
+            #   "包内路径是 server/... 与 config/..."。实际包内条目一律是 "<Leaf>/<rel>"：
+            #       server-config/server/server.properties
+            #       server-config/config/backup.json
+            #   于是文件落到 drill/server-config/server/... ，而下面读的是
+            #   drill/server/server.properties —— 读到的仍是上面合成的最小配置，
+            #   备份里的配置**从未被使用**；更糟的是 Test-Path 对该路径恒为真，
+            #   "来源=备份"这条断言就被骗成了 PASS。
+            #   现按 scripts/lib/zip_layout.ps1 的包内契约剥掉第一段 Leaf：
+            #       server-config/server/… → <drill>/server/…
+            #       server-config/config/… → <drill>/config/…
+            #   旧包（条目不带 Leaf 前缀、直接 server/… config/…）原样保留 —— 两种都不抛。
+            'config' {
+                $cfgLeaf = [System.IO.Path]::GetFileNameWithoutExtension($e.name)
+                $script:cfgExtract = Expand-ZipComponent -ZipPath $zipPath -DestRoot $drillRoot -Leaf $cfgLeaf
+                Write-Info ("server-config：{0} 个文件；剥 Leaf 前缀 {1}、旧包原样 {2}、覆盖已存在 {3}、跳过 {4}" -f `
+                        $script:cfgExtract.FileCount, $script:cfgExtract.StrippedCount, $script:cfgExtract.LegacyCount, `
+                        $script:cfgExtract.Overwritten, $script:cfgExtract.SkippedCount)
+                foreach ($sk in @($script:cfgExtract.Skipped)) {
+                    Write-Host "    · 跳过条目 $($sk.Entry)：$($sk.Reason)" -ForegroundColor Yellow
+                }
+                # 立刻取快照（下面就会把端口/口令改回演练值，之后就无法再证明内容来源了）
+                $script:cfgFacts = Get-ServerConfigPackFacts -Report $script:cfgExtract -ZipPath $zipPath -DrillRoot $drillRoot
+            }
             'plugins' { [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $serverDir) }
             default { }
         }
+    }
+
+    # ── 演练环境自己的边界：EULA ────────────────────────────────────
+    #   备份里的 eula.txt 是**生产事实**（那台服接受过 EULA），但演练沙箱要不要接受是
+    #   本脚本的决定，不能由备份内容决定 —— 否则恢复出来的 eula=false 会让隔离服
+    #   直接停在 EULA 提示（断言 10 恒红，且原因看起来像"备份坏了"）。
+    #   所以：解压之后再把 eula.txt 归位成 true，并显式说出来（不静默）。
+    $eulaPath = Join-Path $serverDir 'eula.txt'
+    $eulaFromBackup = $false
+    if (Test-Path -LiteralPath $eulaPath) {
+        $eulaFromBackup = [bool]((Get-Content -LiteralPath $eulaPath -Raw) -match 'eula\s*=\s*true')
+    }
+    Set-Content -LiteralPath $eulaPath -Value 'eula=true' -Encoding ASCII
+    if (-not $eulaFromBackup) {
+        Write-Info 'eula.txt：备份里不是 eula=true（或缺失）⇒ 演练按本脚本边界置为 true'
     }
 
     # ── 用备份里的 server.properties 作基底，只覆盖"隔离必需"的键 ──
@@ -411,6 +480,10 @@ try {
         'enable-query'           = 'false'
         'motd'                   = 'restore-drill'
     }
+    # R8 #3：来源必须由**解压报告**决定，不能只靠 Test-Path ——
+    # 合成的最小配置也在同一个路径上，Test-Path 恒为真（这正是原来那条假断言的成因）。
+    $propsLandedFromBackup = $false
+    if ($script:cfgFacts -and $script:cfgFacts.ZipPropsEntry) { $propsLandedFromBackup = $true }
     $propsFromBackup = $false
     if (Test-Path -LiteralPath $propsPath) {
         $outProps = New-Object System.Collections.Generic.List[string]
@@ -424,7 +497,10 @@ try {
         }
         foreach ($k in $drillOverride.Keys) { if (-not $applied.ContainsKey($k)) { $outProps.Add("$k=$($drillOverride[$k])") } }
         Set-Content -LiteralPath $propsPath -Value $outProps -Encoding ASCII
-        $propsFromBackup = $true
+        $propsFromBackup = $propsLandedFromBackup
+        if (-not $propsFromBackup) {
+            Write-Host '    · 备份包里没有 server/server.properties（或未按契约落位）：下面这份仍是演练合成的基线' -ForegroundColor Yellow
+        }
         Write-Info "server.properties：以备份内容为基底，覆盖 $($drillOverride.Count) 个隔离必需键"
     }
 
@@ -497,49 +573,57 @@ try {
 
     # ── 断言 7/8：任务板 ───────────────────────────────────────────
     $botsEntry = @($entries | Where-Object { $_.kind -eq 'bots' }) | Select-Object -First 1
-    # P1（2026-11-13）：任务板库已按 ADR-0001 D6 阶段 3 迁到 `bots/_worlds/<id>/_board/board.sqlite`。
-    # 这里**从备份 manifest 里读真实路径**（备份是真相），只回退旧路径给老备份。
-    # 硬编码旧路径的后果：解压后找不到 → 断言 7/8 恒红（恢复演练形同虚设）。
     $boardRel = $null
     $boardMeta = $null
-    if ($botsEntry -and $botsEntry.databases) {
-        $cands = @($botsEntry.databases.PSObject.Properties | Where-Object { $_.Name -like '*/board.sqlite' })
-        if ($cands.Count -eq 1) { $boardRel = $cands[0].Name; $boardMeta = $cands[0].Value }
-        elseif ($cands.Count -gt 1) {
-            Add-Result 7 '任务板 integrity_check=ok' $false ("manifest 里有 {0} 个 board.sqlite，无法判定" -f $cands.Count)
-            Add-Result 8 '任务板 jobs/claims/shared 行数与 manifest 相等' $false '多份候选'
-            return
+    # ★ R8 #6（2026-11-14）：备份可能带**多个存档**的板库（多存档并存是运行时的正常状态）。
+    #   选哪一份不能"多于一个就判错"，也不能猜第一个 —— 判据统一在
+    #   scripts/lib/board_paths.ps1（Resolve-DrillBoard），与运行时"当前世界优先"同口径：
+    #     ① manifest 的 boardCurrent ② 解压出来的世界 sidecar ③ 唯一候选 ④ 老备份回退旧路径
+    $drillBoard = Resolve-DrillBoard -DrillRoot $drillRoot -BotsEntry $botsEntry
+    if ($drillBoard.Ok) {
+        $boardRel = $drillBoard.Rel
+        $boardMeta = $drillBoard.Meta
+        if (@($drillBoard.Candidates).Count -gt 1) {
+            Write-Info ("任务板：manifest 里有 {0} 个存档的板库（{1}），按当前世界选中 {2}" -f `
+                    @($drillBoard.Candidates).Count, (@($drillBoard.Candidates) -join ', '), $boardRel)
         }
-    }
-    if (-not $boardRel) { $boardRel = 'bots/_board/board.sqlite' }   # 老备份回退
-    $boardFile = Join-Path $drillRoot ($boardRel -replace '/', '\')
-
-    if (-not (Test-Path -LiteralPath $boardFile)) {
-        Add-Result 7 '任务板 integrity_check=ok' $false '解压后找不到 bots/_board/board.sqlite'
-        Add-Result 8 '任务板 jobs/claims/shared 行数与 manifest 相等' $false '板库缺失'
+        if ($drillBoard.UsedFallback) {
+            Write-Info '任务板：manifest 没有 databases 记录（老备份）⇒ 按旧路径 bots/_board/board.sqlite 校验'
+        }
     } else {
-        $q = Invoke-SqliteQuery -DbPath $boardFile -Tables @('jobs', 'claims', 'shared')
-        if (-not $q) {
-            Add-Result 7 '任务板 integrity_check=ok' $false '无法打开（node:sqlite / python 都不可用）'
-            Add-Result 8 '任务板 jobs/claims/shared 行数与 manifest 相等' $false '无法查询'
+        Add-Result 7 '任务板 integrity_check=ok' $false ("无法判定该用哪个板库：" + $drillBoard.Reason)
+        Add-Result 8 '任务板 jobs/claims/shared 行数与 manifest 相等' $false '板库不唯一且解不出当前世界'
+    }
+    if ($boardRel) {
+        $boardFile = Join-Path $drillRoot ($boardRel -replace '/', '\')
+
+        if (-not (Test-Path -LiteralPath $boardFile)) {
+            Add-Result 7 '任务板 integrity_check=ok' $false ("解压后找不到 " + $boardRel)
+            Add-Result 8 '任务板 jobs/claims/shared 行数与 manifest 相等' $false '板库缺失'
         } else {
-            Add-Result 7 '任务板 integrity_check=ok' ($q.integrity -eq 'ok') "integrity=$($q.integrity) user_version=$($q.userVersion)"
-            $rowBad = New-Object System.Collections.Generic.List[string]
-            if ($boardMeta -and $boardMeta.tables) {
-                foreach ($tp in $boardMeta.tables.PSObject.Properties) {
-                    $t = $tp.Name
-                    $want = $tp.Value
-                    $got = $null
-                    if ($q.tables) { $got = $q.tables.$t }
-                    if ($null -eq $want) { continue }
-                    if ($null -eq $got) { $rowBad.Add("$t 表不存在") }
-                    elseif ([int64]$want -ne [int64]$got) { $rowBad.Add("$t 期望 $want 实际 $got") }
-                }
+            $q = Invoke-SqliteQuery -DbPath $boardFile -Tables @('jobs', 'claims', 'shared')
+            if (-not $q) {
+                Add-Result 7 '任务板 integrity_check=ok' $false '无法打开（node:sqlite / python 都不可用）'
+                Add-Result 8 '任务板 jobs/claims/shared 行数与 manifest 相等' $false '无法查询'
             } else {
-                $rowBad.Add('manifest 没记录行数基准')
+                Add-Result 7 '任务板 integrity_check=ok' ($q.integrity -eq 'ok') "integrity=$($q.integrity) user_version=$($q.userVersion)"
+                $rowBad = New-Object System.Collections.Generic.List[string]
+                if ($boardMeta -and $boardMeta.tables) {
+                    foreach ($tp in $boardMeta.tables.PSObject.Properties) {
+                        $t = $tp.Name
+                        $want = $tp.Value
+                        $got = $null
+                        if ($q.tables) { $got = $q.tables.$t }
+                        if ($null -eq $want) { continue }
+                        if ($null -eq $got) { $rowBad.Add("$t 表不存在") }
+                        elseif ([int64]$want -ne [int64]$got) { $rowBad.Add("$t 期望 $want 实际 $got") }
+                    }
+                } else {
+                    $rowBad.Add('manifest 没记录行数基准')
+                }
+                $detail = @($boardMeta.tables.PSObject.Properties | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '
+                Add-Result 8 '任务板 jobs/claims/shared 行数与 manifest 相等' ($rowBad.Count -eq 0) $(if ($rowBad.Count -eq 0) { $detail } else { ($rowBad -join '; ') })
             }
-            $detail = @($boardMeta.tables.PSObject.Properties | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '
-            Add-Result 8 '任务板 jobs/claims/shared 行数与 manifest 相等' ($rowBad.Count -eq 0) $(if ($rowBad.Count -eq 0) { $detail } else { ($rowBad -join '; ') })
         }
     }
 
@@ -661,6 +745,24 @@ try {
     $plugOk = ($wantPlugFiles -gt 0 -and $havePlugFiles -ge [math]::Floor($wantPlugFiles * 0.9))
     $coreProtect = Test-Path -LiteralPath (Join-Path $plugDir 'CoreProtect/database.db')
     Add-Result 14 '插件目录与配置从备份还原（≥90% 条目）' $plugOk ("期望 $wantPlugFiles 个，实际 $havePlugFiles 个；CoreProtect 库=$coreProtect")
+
+    # ── 断言 15：server-config.zip 的包内路径契约（R8 #3）──────────────
+    #   这一条只回答一个问题：包里的条目带 Leaf 前缀，恢复时**剥了没有**、落位对不对？
+    #   判据全是可执行事实（真解压的报告 + 落盘 SHA256），不是读源码文本：
+    #     a) 允许"全剥（新包）"或"全不剥（旧包）"，不许同一个包里两种混杂
+    #     b) 包里声明的 server/server.properties 必须落在 <drill>/server/server.properties
+    #     c) 落盘内容与 zip 内条目**逐字节相同**（备份即真相，不是合成的基线）
+    #     d) 不许出现 <drill>/server-config/（前缀没剥时的错位目录）
+    #   回退到"直接 ExtractToDirectory 到 drillRoot"⇒ (b)(c)(d) 同时变红。
+    $contractOk = $false
+    $contractDetail = 'manifest 里没有 config 组件（未备份 server-config.zip）'
+    if ($script:cfgFacts) {
+        # 判据函数在 lib 里（唯一实现、测试直接覆盖）：见 Test-ServerConfigPackContract
+        $cc = Test-ServerConfigPackContract -Facts $script:cfgFacts
+        $contractOk = $cc.Ok
+        $contractDetail = $cc.Detail
+    }
+    Add-Result 15 'server-config.zip 按包内契约剥离 Leaf 前缀并落位（内容=备份）' $contractOk $contractDetail
 
     $rep = Write-Report
     $exitCode = 0
