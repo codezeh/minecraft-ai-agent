@@ -62,23 +62,19 @@
  *
  * @returns {string} 绝对路径，形如 `E:/.../mindcraft/bots`，或 `MC_BOTS_ROOT` 给的值
  */
-import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 // ★ R8 P2-5：worldId 的唯一真相（见文件头「第三条理由被打破了一次」）。
 import { currentWorldId } from '../../mindcraft/world_store.js';
 
-/** `mindcraft/` 包根 —— 本文件在 `mindcraft/src/agent/library/`，向上三级 */
-const PKG_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
-
-/** 默认 bots 根：绝对路径，锚在包根，**不随 cwd 变化**（见下方 botsRootOf 的说明） */
-const DEFAULT_BOTS_ROOT = resolve(PKG_ROOT, 'bots').replace(/\\/g, '/');
-
-export function botsRootOf() {
-    const override = process.env.MC_BOTS_ROOT;
-    if (typeof override === 'string' && override.trim()) return override.trim();
-    return DEFAULT_BOTS_ROOT;
-}
+// ★ R9：这三个纯路径原语已下沉到 `bot_paths_core.js`（零依赖叶子模块），
+//   目的是拆掉 `bot_paths ↔ world_store` 的循环依赖：`world_store` 需要的本来只是
+//   路径拼接，不该反过来依赖整个 `bot_paths`。这里原样 re-export —— 对外 API 一个字没变。
+export { botsRootOf } from './bot_paths_core.js';
+// ⚠️ `export { x } from '...'` 只做**转发**，不会在本文件建立本地绑定。
+//   本文件内部（mapDirOf / legacyMapDirOf / botDirOf）仍要调用 botsRootOf()，
+//   所以必须**另外 import 一次**。R9 第一版漏了这行，被 lint_hard 的 no-undef 当场抓到
+//   （150/165 单测红）—— 记在这里，因为这是"看起来等价、实际不等价"的经典坑。
+import { botsRootOf } from './bot_paths_core.js';
 
 /** 该 bot 的地形库目录（terrain3d / path_3d / scanSphere 都用它）。
  * `username`（已登录） → `entity.name`（登录瞬间可能还没有 username） → `'agent'`。
@@ -291,9 +287,7 @@ export function botDirOf(agentOrBot) {
  *
  * @returns {string} 形如 `./bots/_board`
  */
-export function boardDirOf() {
-    return `${botsRootOf()}/_board`;
-}
+export { boardDirOf } from './bot_paths_core.js';
 
 /**
  * 存档维度下的板库目录（ADR D6 阶段 3）：一个存档一个板库。
@@ -302,8 +296,6 @@ export function boardDirOf() {
  * @param {string} worldId 存档 id（由 `world_store.js` 生成/校验）
  * @returns {string} 形如 `<bots>/_worlds/w-20261112-1a2b3c4d/_board`
  */
-export function boardDirForWorld(worldId) {
-    return `${botsRootOf()}/_worlds/${worldId}/_board`;
-}
+export { boardDirForWorld } from './bot_paths_core.js';
 
 export { botNameOf };

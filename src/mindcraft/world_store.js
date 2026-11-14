@@ -16,7 +16,11 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { boardDirForWorld, boardDirOf, botsRootOf } from '../agent/library/bot_paths.js';
+// ★ R9：从**零依赖叶子模块**取路径原语，而不是 `bot_paths.js`。
+//   `bot_paths` 需要本文件的 `currentWorldId()`（worldId 唯一真相，R8 的取舍仍然正确），
+//   若这里反过来 import `bot_paths` 就成了环。环当时靠"两边顶层都不读对方导出值"维持，
+//   但那是约定，不是结构 —— 任何一方将来在顶层加一句就会在某种 import 顺序下拿到 undefined。
+import { boardDirForWorld, boardDirOf, botsRootOf } from '../agent/library/bot_paths_core.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 /** `mindcraft/src/mindcraft/` 上溯三级 = 仓库根（与 `offline_identity_risk.js` 同口径） */

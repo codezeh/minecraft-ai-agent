@@ -97,6 +97,9 @@ for (const [name, value] of entries) {
         skipped.push(`${name}（值超过 ${MAX_VALUE_BYTES} 字符）`);
         continue;
     }
+    // 故意匹配控制字符：这正是要**拒绝**的输入（值里的换行/控制符会让后续写进 settings/env 时截断或变成多行）。
+    // 改成别的写法只会让这条检查变弱，不是变干净。
+    // eslint-disable-next-line no-control-regex
     if (/[\u0000-\u001f\u007f]/.test(value)) {
         skipped.push(`${name}（值里有换行/控制字符）`);
         continue;

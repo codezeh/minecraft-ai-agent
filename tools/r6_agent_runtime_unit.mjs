@@ -59,10 +59,10 @@ const check = (name, cond, evidence = '', actual = null) => {
     const prompter = {
         agent: { name: 'x', history: { getHistory: () => [] } },
         profile: { conversing: 'hi' },
-        chat_model: { sendRequest: async () => { sent += 1; return 'x'; } },
+        chat_model: { sendRequest: () => { sent += 1; return Promise.resolve('x'); } },
         most_recent_msg_time: 0,
-        checkCooldown: async () => {},
-        replaceStrings: async (s) => s,
+        checkCooldown: () => Promise.resolve(),
+        replaceStrings: (s) => Promise.resolve(s),
         _callOptions: Prompter.prototype._callOptions,
         _convoResult: Prompter.prototype._convoResult,
         last_convo_truncated: null, last_convo_error_code: null, last_convo_status: null,
