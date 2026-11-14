@@ -1,4 +1,4 @@
-import { writeFileSync, readFileSync, mkdirSync, existsSync, renameSync, promises as fsp } from 'fs';
+import { writeFileSync, readFileSync, mkdirSync, existsSync, renameSync, unlinkSync, promises as fsp } from 'fs';
 import { NPCData } from './npc/data.js';
 import settings from './settings.js';
 // ★ T17：bots 根唯一可取处（默认 `./bots`；测试可用 `MC_BOTS_ROOT` 指到独立目录）
@@ -364,7 +364,27 @@ export class History {
                 // 不加这一项的话，这些坐标只存在内存里，一重启就全丢。
                 memory_bank: this.agent.memory_bank ? this.agent.memory_bank.getJson() : {},
             };
-            writeFileSync(this.memory_fp, JSON.stringify(this.capSize(data), null, 2));
+            // ★★★ 第八轮 P1-2：**原子写入**（同目录临时文件 → rename 替换正式文件）。
+            //   缺陷原貌：`writeFileSync(this.memory_fp, ...)` 直接覆盖正式文件。
+            //   覆盖式写入**不是原子的**：磁盘满 / 写到一半被 SIGKILL / 文件被面板或杀软锁住，
+            //   都会留下**半截文件**，而 memory.json 是这只 bot 的人物记忆（长期经验结论 +
+            //   memory_bank 里的地点/箱子）—— 上一次那份**有效**记忆就这么被一次失败的写入毁掉了，
+            //   面板上却只多一行 error（比「起不来」更难发现）。
+            //   现在照 `library/memory_store.js` 的 `writeStore()` 同一模式：
+            //   先写同目录的临时文件（**同分区**，rename 才是原子的、不会跨盘复制），
+            //   整份写成功之后才 rename 覆盖正式文件。任何一步失败 ⇒ 正式文件**保持原样**，
+            //   旧记忆仍在；失败仍然只记 `saveError`、返回 false、不抛（R6 #13 的约束不得退）。
+            //   临时文件名带 pid + 时间戳：多只 bot / 多个进程同时存记忆时不会互相踩同一个 tmp。
+            const tmp_fp = `${this.memory_fp}.tmp-${process.pid}-${Date.now()}`;
+            try {
+                writeFileSync(tmp_fp, JSON.stringify(this.capSize(data), null, 2));
+                renameSync(tmp_fp, this.memory_fp);   // 同分区 rename 原子替换
+            } catch (e) {
+                // 失败路径必须清理临时文件：否则 bots/<name>/ 下会堆一地半截 tmp，
+                // 而且下次排查时很容易把它们误当成「另一份记忆」。
+                try { unlinkSync(tmp_fp); } catch { /* 没写成/已被 rename ⇒ 没东西可清，忽略 */ }
+                throw e;
+            }
             console.log('Saved memory to:', this.memory_fp);
             this.saveError = null;
             return true;

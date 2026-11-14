@@ -212,9 +212,11 @@ const base = () => ({
         && Math.abs((noJob.deadline - Date.now()) - manifest.timeoutMs) < 2000
         && withJob.jobId === 12
         && Math.abs((withJob.deadline - Date.now()) - 5000) < 2000
-        // ★ bot_paths 从相对路径改成绝对路径（另一条线在改），这里两种形态都接受：
-        //   本用例要锁的是"mapDir 来自 mapDirOf、不是自己拼的"，不是路径前缀长什么样。
-        && String(noJob.mapDir ?? '').replace(/\\/g, '/').endsWith('bots/unit_bot/map');
+        // ★ R8 P2-5：地图目录从 `<bots>/<name>/map` 变成
+        //   `<bots>/<name>/worlds/<worldId>/<dimension>/map`（按存档 + 维度隔离）。
+        //   本用例要锁的仍然是"mapDir 来自 mapDirOf、不是自己拼的"，
+        //   所以只断言结尾 `/map` 且中间带 bot 名，不锁世界/维度的具体值。
+        && /\/bots\/unit_bot\/worlds\/[^/]+\/[^/]+\/map$/.test(String(noJob.mapDir ?? '').replace(/\\/g, '/'));
 
     const r1 = await noJob.reserve('block:oak_log');
     const r2 = await noJob.release('block:oak_log');
@@ -272,10 +274,13 @@ const base = () => ({
     const a = mapDirOf({ bot: { username: 'u1' } });
     const b = mapDirOf({ username: 'u2' });
     const c = mapDirOf({ bot: {} });
-    // ★ 同上：mapDirOf 可能返回相对（`./bots/...`）或绝对路径，两种都算对。
+    // ★ R8 P2-5：地图目录现在按「存档 + 维度」隔离，形状是
+    //   `<bots>/<name>/worlds/<worldId>/<dimension>/map`。
+    //   本用例锁的是"入参三种形态都认、兜底 agent"，不是世界/维度的具体值，
+    //   所以只断言"含 bots/<名字>/"且"以 /map 结尾"。
     const norm = (v) => String(v ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
-    const tail = (v) => norm(v).endsWith('bots/u1/map') || norm(v).endsWith('bots/u1/map/');
-    if (tail(a) && norm(b).endsWith('bots/u2/map') && norm(c).endsWith('bots/agent/map')) {
+    const shape = (v, name) => new RegExp(`/bots/${name}/worlds/[^/]+/[^/]+/map$`).test(norm(v));
+    if (shape(a, 'u1') && shape(b, 'u2') && shape(c, 'agent')) {
         okCase('mapDirOf 兼容 agent / bot 且兜底 agent', `${a} | ${b} | ${c}`);
     } else {
         badCase('mapDirOf 兼容 agent / bot 且兜底 agent', JSON.stringify({ a, b, c }));

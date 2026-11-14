@@ -279,10 +279,23 @@ export class AgentProcess {
             return { exited: true, escalated: false, reason: 'no-child' };
         }
         const r = await stopChildAndWait(this.process, { ...this.stopOpts, ...opts });
-        // 无论结果如何，这个句柄都不该再被当成"在跑"
-        this.running = false;
-        if (!r.exited) {
-            console.error(`[agent:${this.name}] 强杀后仍未确认退出（${r.reason}）—— 可能残留孤儿，请检查进程表`);
+        // ★★★ 第八轮 P1-1：**只有确认退出（r.exited === true）才清存活态。**
+        //   缺陷原貌：这里无条件 `this.running = false`，哪怕强杀后仍没收到 exit。
+        //   后果不只是「状态不准」——`_restartAndStart()` 的判据是
+        //   `hadChild = !!(this.running && this.process)`：
+        //     ① 第一次 forceRestart：running=true ⇒ 走 stopAndWait ⇒ 强杀失败却把 running 清成 false；
+        //     ② 紧接着第二次 forceRestart：running 已经是 false ⇒ hadChild=false ⇒
+        //        **跳过旧进程检查直接 start()** ⇒ 旧进程还活着 + 新进程也起来了 = 同一个 bot 双开
+        //        （两条 board 连接、两份租约、同名互踢、玩家消息一半丢）。
+        //   所以现在：未确认退出就把 running 与 process 句柄**一起留着**，让它们继续挡住
+        //   `start()` 的重复启动闸与 `forceRestart()` 的 hadChild 检查（下次会再试一次停，
+        //   真停了才允许拉起），并把 exited:false 如实返回 —— 宁可这次不起，也不假装成功。
+        //   'no-child' 分支语义不变：它在函数开头就返回了，本来走不到这里。
+        if (r.exited) {
+            this.running = false;
+        } else {
+            console.error(`[agent:${this.name}] 强杀后仍未确认退出（${r.reason}）—— 保留存活态：`
+                + '继续阻止启动新进程（防双开），请检查进程表');
         }
         return r;
     }

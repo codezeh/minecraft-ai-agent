@@ -13,6 +13,9 @@
  *
  * 全部离线：假 bot + 假 mapDir，不连服务器、不读地形库。
  */
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { walkTo } from '../src/agent/library/executor.js';
 import { goTo } from '../src/agent/library/nav_core.js';
 
@@ -33,7 +36,12 @@ function makeBot({ x = 0, y = 64, z = 0 } = {}) {
     };
 }
 
-const MAP_DIR = '__no_such_map__';   // 一旦真的进入规划就会失败，正好证明"没进规划"
+// ★ R8 P2-5：原来是仓库内的相对路径 `'__no_such_map__'`（靠"库打不开"来保证不进规划）。
+//   现在 `terrain3d.openDb3d` 会 `mkdirSync` —— 地图目录按「存档 + 维度」分层后必须能自建
+//   （否则第一次扫描永远打不开库），于是这个相对路径会被**真的建在仓库里**，留下野文件。
+//   改成系统临时目录：不进规划这件事由假 bot 的接口保证，不靠"打不开库"。
+const MAP_DIR = mkdtempSync(join(tmpdir(), 'bot005-map-'));
+process.on('exit', () => { try { rmSync(MAP_DIR, { recursive: true, force: true }); } catch { /* ignore */ } });
 
 // ── ① 只有垂直差：必须 HEIGHT_MISS，不能 OK ────────────────────────────
 {

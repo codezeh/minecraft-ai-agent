@@ -14,7 +14,7 @@
  *
  * 输出：PASS <用例> / FAIL <用例> <实际>，全过退出码 0。
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execStep } from '../src/agent/library/executor.js';
@@ -118,11 +118,22 @@ const types = (ev) => ev.map((e) => e.type).join(',');
 }
 
 // 6. mapDir 打不开 → 发 landing-check-error，不再静默；仍然照走（查不到就不拦）
+//
+// ★ R8 P2-5：夹具从"不存在的嵌套目录"改成"父路径是个**文件**"。
+//   原因：`terrain3d.openDb3d` 现在会 `mkdirSync(baseDir, {recursive:true})` ——
+//   地图目录变成 `<bots>/<name>/worlds/<worldId>/<dimension>/map` 后，第一次扫描时
+//   目录本来就不存在，不建就等于"地图永远打不开"。所以"目录不存在"不再是错误，
+//   旧夹具会变成**能正常打开**（于是不再发 landing-check-error）⇒ 假红。
+//   这里要锁的是"库**真的**打不开时不许静默"，所以用一个必然打不开的路径：
+//   父级是一个普通文件 ⇒ mkdir 必然失败 ⇒ 开库必然抛。
 {
-    const bad = join(tmpdir(), `landing-missing-${Date.now()}`, 'no', 'such', 'dir');
+    const blocker = join(tmpdir(), `landing-blocker-${Date.now()}`);
+    writeFileSync(blocker, 'not a directory', 'utf8');
+    const bad = join(blocker, 'map');
     const { r, events, moved } = await walkOnto(null, { mapDir: bad });
     check('库打不开 → 发 landing-check-error 且照走', moved && events.some((e) => e.type === 'landing-check-error'),
         `code=${r.code} moved=${moved} events=${types(events)}`);
+    try { rmSync(blocker, { force: true }); } catch { /* ignore */ }
 }
 
 console.log('============================================');

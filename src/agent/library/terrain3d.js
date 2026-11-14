@@ -21,6 +21,7 @@
  *   区块用四个角的世界坐标登记在 chunk_index，保证精确定位、不会因取整算错块。
  */
 import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
 import Vec3 from 'vec3';
 // ★ R7 第 3 项：扫描失败要用**注册过的**错误码返回（`fail()` 对未注册码直接 throw）。
 //   注册点为什么在这里、不在 contract.js，见下面 TERRAIN_SCAN_FAILED 的说明。
@@ -94,8 +95,19 @@ const CLIMB_RE = /(^|_)ladder$|^vine$|_vines(_plant)?$|cave_vines/;
 export const Y_MIN = -64;
 export const Y_MAX = 320;
 
-/** 打开（必要时创建）3D 库。 */
+/**
+ * 打开（必要时创建）3D 库。
+ *
+ * ★ R8 P2-5：**先建目录**。
+ *   地图目录从 `<bots>/<name>/map` 变成 `<bots>/<name>/worlds/<worldId>/<dimension>/map`
+ *   之后，新目录在**第一次扫描前并不存在**，而 `node:sqlite` 不会替你建父目录 ——
+ *   它会直接抛 `unable to open database file`，表现成"扫描全失败、地图永远空"。
+ *   原来这件事靠调用方（`mindserver_proxy` 的 mkdirSync）兜，但那只覆盖面板取图那条路；
+ *   walkTo/scanSphere 这条主路径没人建目录。把 mkdir 放在**唯一开库入口**，
+ *   所有调用方（含新加的维度/存档目录）就都不会踩这个坑。
+ */
 export function openDb3d(baseDir) {
+    try { mkdirSync(baseDir, { recursive: true }); } catch { /* 建不了就让下面的 open 如实报错 */ }
     const db = new DatabaseSync(`${baseDir}/terrain3d.db`);
     db.exec(`
         PRAGMA journal_mode = WAL;
@@ -204,7 +216,13 @@ function stmts(db) {
     if (s) return s;
     s = {
         ins: db.prepare('INSERT OR REPLACE INTO surf (x, z, y, t) VALUES (?, ?, ?, ?)'),
+        // 整列删：R8 P2-4 **之前**的行为。现在 scanSphere 不再用它（会把球外/未加载段的
+        // 记忆一起清掉）。留着是因为 `tools/terrain_scan_preserve_unit.mjs` 的**反向验证**
+        // 就是把它换回去看断言是否变红 —— 删掉它那条回归就失去了"能变红"的证明手段。
         delCol: db.prepare('DELETE FROM surf WHERE x = ? AND z = ?'),
+        // ★ R8 P2-4：只删**本次真正观测到的 y 区间**（等价于"用这次看到的东西覆盖这一段"）。
+        //   整列删（delCol）是旧行为，但它会把球外/未加载段的记忆一起清掉，见 scanSphere 注释。
+        delColRange: db.prepare('DELETE FROM surf WHERE x = ? AND z = ? AND y BETWEEN ? AND ?'),
         regChunk: db.prepare(`INSERT OR REPLACE INTO chunk_index
             (cx, cz, x0, z0, x1, z1, cells, scanned_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`),
         hasChunk: db.prepare('SELECT cells FROM chunk_index WHERE cx = ? AND cz = ?'),
@@ -364,17 +382,27 @@ export function scanSphere(bot, baseDir, center, radius = 32) {
                 // 本列见过的最低（最深）水面 y。从上往下扫，第一个液体就是最高的水面。
                 let waterTopY = null;
 
-                // ★ 2026-10-28 修（关键）：**每列扫描前先清空该列旧记录**。
+                // ★★ R8 P2-4（2026-11-14）：**先收集"本次可靠读到的面"，再替换这一段**。
                 //
-                // 实测根因：同一列同时存在 6 个面（y=69/66/65/64/63），
-                // 但复刻内层循环验证过 —— 当前逻辑对该列只会记录 1 条（y=69）。
-                // 多出来的是**历史遗留**：早期有 bug 的版本写进去的脏数据，
-                // 而 scanSphere 只 INSERT，从不清理 → 脏数据永久留存，
-                // 规划器据此认为"那一列有好几个可站立面"，实际走不上去（NO_PATH）。
+                // 旧行为（缺陷）：循环前先 `DELETE FROM surf WHERE x=? AND z=?`（整列全删），
+                // 再从上往下 `INSERT`。两个后果，都是静默的：
+                //   ① 区块没加载时 `blockAt` 一律返回 null → `missing++; break;`
+                //      ⇒ 这一列**一个面都没读到，但旧数据已经被删光了**
+                //      ⇒ "她走过的地方，只要有一刻区块没加载，地图就被抹掉"；
+                //   ② 整列删除连带清掉**扫描球高度范围之外**的楼层（球半径 32 只看得到
+                //      cy±32，而库里可能有她以前下矿记的 y=20）。球外 = 这次没看，
+                //      不是"这次看了发现没有"。
                 //
-                // 现在：先删这一列的旧面，再按当前逻辑重写。
-                // 语义正确性：扫描 = "我现在看到的这一列是什么样"，就该覆盖旧认识。
-                s.delCol.run(wx, wz);
+                // 新语义：**扫描 = 用这次观测覆盖这次能观测到的部分**，不是"看不见就当没有"。
+                //   · `blocks` 收集本次真正读到的面；`obsTop/obsBot` 记录本次读到的 y 区间
+                //     （因为 `!b` 会 break，实际观测区间总是**连续**的一段 [obsBot, obsTop]）；
+                //   · 整列一行都没读到（`loaded === 0`）⇒ 保留原数据、什么都不删；
+                //   · 有读到 ⇒ 只删 [obsBot, obsTop] 这一段的旧记录再写入这次的观测。
+                //     这样"这里以前是实心、现在挖空了"仍然能被正确覆盖（该段整段重写），
+                //     而球外的楼层不受影响。
+                const obs = [];        // 本次读到的面 {y, t}，按扫描顺序（从高到低）
+                let obsTop = null;     // 本次实际读到的最高 y
+                let obsBot = null;     // 本次实际读到的最低 y
 
                 for (let y = yTop; y >= yBot; y--) {
                     // 用 bot.blockAt(Vec3)：项目里原子层统一这么取（atom_perceive.blockAt 也是）
@@ -393,6 +421,8 @@ export function scanSphere(bot, baseDir, center, radius = 32) {
                     if (!b) { missing++; break; }
 
                     loaded++;
+                    if (obsTop === null) obsTop = y;
+                    obsBot = y;
                     const name = String(b.name || '');
                     const isAir = AIR.has(name);
 
@@ -412,11 +442,7 @@ export function scanSphere(bot, baseDir, center, radius = 32) {
                         // 液体段内部 prevAir 一直是 true，会导致每格都记。
                         if (!prevLiquid) {
                             const t = classifyBlock(name);
-                            if (t !== null) {
-                                s.ins.run(wx, wz, y, t);
-                                found++;
-                                cells++;
-                            }
+                            if (t !== null) obs.push({ y, t });
                         }
                         prevLiquid = true;
                         prevAir = true;      // 液体"可穿过"，让水下地面也能被记录
@@ -438,9 +464,7 @@ export function scanSphere(bot, baseDir, center, radius = 32) {
                     const tb = isAir ? null : classifyBlock(name);
 
                     if (tb === T.CLIMBABLE) {
-                        s.ins.run(wx, wz, y, T.CLIMBABLE);
-                        found++;
-                        cells++;
+                        obs.push({ y, t: T.CLIMBABLE });
                         // 可攀爬不是"地面"，所以 prevAir 保持 true，
                         // 它下方真正的地面仍然会被记录。
                         prevAir = true;
@@ -458,16 +482,21 @@ export function scanSphere(bot, baseDir, center, radius = 32) {
                                 && (tb === T.SOLID || tb === T.BUILT)) {
                                 storeT = T.SUBMERGED;
                             }
-                            s.ins.run(wx, wz, y, storeT);
-                            found++;
-                            cells++;
+                            obs.push({ y, t: storeT });
                         }
                     }
                     prevAir = isAir;
                 }
-                // 整列都没读到（区块完全没加载）：跳过，不当成"没有面"
+                // ★ R8 P2-4：整列都没读到（区块完全没加载）⇒ **保留原数据**，一个面都不删。
+                //   旧代码在这里 `continue` 之前已经把整列删掉了，等于"看不见 = 那里没有"。
                 if (loaded === 0) continue;
 
+                // 用本次观测替换**本次观测到的区间**（[obsBot, obsTop] 是连续的一段）。
+                s.delColRange.run(wx, wz, obsBot, obsTop);
+                for (const o of obs) s.ins.run(wx, wz, o.y, o.t);
+
+                found = obs.length;
+                cells += found;
                 if (found > 0) {
                     columns++;
                     const k = `${Math.floor(wx / 16)},${Math.floor(wz / 16)}`;

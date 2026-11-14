@@ -3213,13 +3213,23 @@ function startStatePolling() {
                 }),
             ]);
 
+            const now = Date.now();
             for (const [name, agent] of targets) {
                 const hit = Array.isArray(settled) ? settled.find((r) => r.name === name) : null;
                 if (hit?.ok) {
                     agent.last_state = hit.state;
-                    states[name] = hit.state;
+                    // ★ R8 P2-10：记录**最后一次成功采样**的时刻。前端用它算数据年龄；
+                    //   只看"包到没到"会把缓存回放显示成实时（同一份状态回放 100 秒 = 永远"刚刚"）。
+                    agent.last_state_at = now;
+                    agent.last_state_stale = false;
+                    states[name] = { ...hit.state, sampledAt: now, sampleStale: false };
                 } else if (agent.last_state) {
-                    states[name] = agent.last_state;
+                    // 采样超时：沿用上一帧（好过让面板渲染 {error}），但必须**如实标注**它是旧的。
+                    states[name] = {
+                        ...agent.last_state,
+                        sampledAt: agent.last_state_at ?? 0,
+                        sampleStale: true,
+                    };
                 } else {
                     states[name] = { error: String(hit?.reason ?? 'state timeout') };
                 }
