@@ -127,7 +127,70 @@ function makeError(code: string, message: string, status: number): ConfigError {
   return e
 }
 
-async function call<T>(path: string, init?: RequestInit): Promise<T> {
+/**
+ * ★ WEB-06（中）：`call<T>()` 用 `as T` **把形状断言掉了**。
+ *
+ * 缺陷原貌：`return data as T` —— 服务端少一个字段、`meta` 浅一层、`groups` 换形状，
+ *   前端都"编译期通过"，错误全部推迟到**模板渲染时**才炸（然后就是整页白屏那类）。
+ *   `SettingsView` 还链式取 `config.data?.meta.pendingApply.network`：可选链只保护了前两层，
+ *   `pendingApply` 缺失时照样抛。
+ *
+ * 修法：改成**校验式**签名 `call(path, guard)` —— 每个调用点显式给出"我期望什么形状"，
+ *   形状不对就抛 `ConfigError('BAD_SHAPE')`（可显示、可重试），而不是把脏对象塞进视图。
+ */
+function isObj(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v)
+}
+
+/** `/api/config` 响应的形状校验：四组配置 + meta 都在，才认。 */
+export function assertConfigResponse(v: unknown): ConfigResponse {
+  if (!isObj(v)) throw makeError('BAD_SHAPE', '配置响应不是对象（服务端可能返回了错误页）', 200)
+  for (const k of ['network', 'identity', 'backup', 'runtime'] as const) {
+    if (!isObj(v[k])) throw makeError('BAD_SHAPE', `配置响应缺少 ${k} 组（形状不符）`, 200)
+  }
+  if (!isObj(v.meta)) throw makeError('BAD_SHAPE', '配置响应缺少 meta（形状不符）', 200)
+  const meta = v.meta as Record<string, unknown>
+  // meta 的每个子字段都补齐成"可安全使用"的形状，避免视图里再出现 `meta.x.y.z` 链式裸取
+  const groups = isObj(meta.groups) ? meta.groups : {}
+  const pending = isObj(meta.pendingApply) ? meta.pendingApply : {}
+  const backupTail = isObj(meta.backupLogTail) ? meta.backupLogTail : {}
+  const out: ConfigResponse = {
+    network: v.network as unknown as NetworkConfig,
+    identity: v.identity as unknown as IdentityConfig,
+    backup: v.backup as unknown as BackupConfig,
+    runtime: v.runtime as unknown as RuntimeConfig,
+    meta: {
+      groups: groups as Record<ConfigGroup, GroupMeta>,
+      policy: (isObj(meta.policy) ? meta.policy : {}) as unknown as IdentityPolicy,
+      pendingApply: { network: pending.network === true },
+      backupLogTail: {
+        exists: backupTail.exists === true,
+        lines: Array.isArray(backupTail.lines) ? (backupTail.lines as string[]) : [],
+        error: typeof backupTail.error === 'string' ? backupTail.error : undefined,
+      },
+      agents: Array.isArray(meta.agents) ? (meta.agents as AgentModelInfo[]) : [],
+      profiles: Array.isArray(meta.profiles) ? (meta.profiles as ProfileInfo[]) : [],
+    },
+  }
+  return out
+}
+
+/** `PUT /:group` 的回执形状：`{ok, applied, backup}`。 */
+function assertSaveResponse(v: unknown): { ok: boolean; applied: Record<string, unknown>; backup: string | null } {
+  if (!isObj(v)) throw makeError('BAD_SHAPE', '保存回执不是对象（无法确认是否写盘成功）', 200)
+  if (typeof v.ok !== 'boolean') throw makeError('BAD_SHAPE', '保存回执缺少 ok 字段（无法确认是否写盘成功）', 200)
+  return {
+    ok: v.ok,
+    applied: isObj(v.applied) ? v.applied : {},
+    backup: typeof v.backup === 'string' ? v.backup : null,
+  }
+}
+
+/**
+ * 唯一 HTTP 出口：**必须**传一个 guard 把 `unknown` 收成具体类型，
+ * 不允许再出现 `call<T>()` 那种"编译期断言、运行期裸奔"的用法。
+ */
+async function call<T>(path: string, guard: (v: unknown) => T, init?: RequestInit): Promise<T> {
   let res: Response
   try {
     res = await fetch(`${BASE}${path}`, {
@@ -143,21 +206,21 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   if (text) {
     try { data = JSON.parse(text) } catch { data = null }
   }
-  const body = (data ?? {}) as { error?: string; message?: string }
+  const body = (isObj(data) ? data : {}) as { error?: string; message?: string }
   if (!res.ok) {
     if (!body.error && res.status === 401) {
       throw makeError('UNAUTHORIZED', '面板鉴权失败：握手 token 过期或缺失，请用带 ?token= 的地址重新打开', 401)
     }
     throw makeError(body.error || `HTTP_${res.status}`, body.message || `请求失败（HTTP ${res.status}）`, res.status)
   }
-  return data as T
+  return guard(data)   // ★ 不再 `data as T`
 }
 
 export async function loadConfig(): Promise<void> {
   config.loading = true
   config.error = ''
   try {
-    config.data = await call<ConfigResponse>('')
+    config.data = await call('', assertConfigResponse)
   } catch (e) {
     config.error = (e as ConfigError).message
   } finally {
@@ -182,10 +245,7 @@ export async function saveGroup(
   // 否则服务端 409 CONFIG_CONFIRM_REQUIRED 且不写盘。confirm 只代表"本次提交已确认"。
   const body = opts.confirm ? { ...patch, confirm: true } : patch
   try {
-    const r = await call<{ ok: boolean; applied: Record<string, unknown>; backup: string | null }>(
-      `/${group}`,
-      { method: 'PUT', body: JSON.stringify(body) },
-    )
+    const r = await call(`/${group}`, assertSaveResponse, { method: 'PUT', body: JSON.stringify(body) })
     const appliedKeys = Object.keys(r.applied || {}).join(', ')
     const bak = r.backup ? `（已备份 ${r.backup.split(/[\\/]/).pop()}）` : ''
     config.notice = `已保存 ${group}：${appliedKeys}${bak}`

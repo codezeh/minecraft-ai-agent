@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import { useRoute } from 'vue-router'
 import { store, currentAgent, selectAgent, dismissError, dataStale, stateAgeMs } from './stores/agents'
 import { reconnectNow } from './api/socket'
+import ErrorBoundary from './components/ErrorBoundary.vue'
 
 const route = useRoute()
 
@@ -78,14 +79,28 @@ const staleClass = computed(() => (dataStale.value ? 'bad' : 'ok'))
       </div>
     </header>
 
-    <div v-if="store.lastError" class="banner">
+    <!--
+      ★ WEB-19（低）：这条横幅是**异步出现的错误/状态提示**，但原来没有任何 ARIA 语义 ——
+      屏幕阅读器不会播报，键盘/读屏用户完全感知不到"连接断了/操作失败了"。
+      现在：`role="alert"` + `aria-live="assertive"`（错误要立刻播报），
+      关闭按钮给 `aria-label`（原来只有一个"×"字符，读屏念出来是"乘号"）。
+    -->
+    <div v-if="store.lastError" class="banner" role="alert" aria-live="assertive">
       <span class="txt">{{ store.lastError }}</span>
       <button v-if="!store.connected" class="mini" @click="reconnectNow()">重试连接</button>
-      <button class="mini ghost" title="关闭这条提示" @click="dismissError()">×</button>
+      <button class="mini ghost" title="关闭这条提示" aria-label="关闭这条提示" @click="dismissError()">×</button>
     </div>
 
     <main class="content">
-      <RouterView />
+      <!--
+        ★ WEB-01：`RouterView` 外面套局部错误边界（components/ErrorBoundary.vue 里的 onErrorCaptured）。
+        为什么是**局部**而不是全局兜底：一条脏行只该弄坏它所在的那一页，导航栏/连接状态必须还在
+        （否则用户看到的是一片空白，还会以为"面板挂了/没数据"）。
+        `:key="route.path"` 让换页时边界自动复位 —— 一页坏了不该把后面每一页都变成错误提示。
+      -->
+      <ErrorBoundary :key="route.path">
+        <RouterView />
+      </ErrorBoundary>
     </main>
   </div>
 </template>

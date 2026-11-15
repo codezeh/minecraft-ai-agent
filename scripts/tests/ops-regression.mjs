@@ -341,14 +341,50 @@ check('R6#52 镜像非 root 运行', /^USER node$/m.test(dockerfileSrc))
   const composeSrc = readSrc('mindcraft/docker-compose.yml')
 
   check('P1-3 compose 门禁脚本存在', fs.existsSync(gate), `→ ${gate}`)
-  const envLines = (composeSrc.match(/^\s{4}environment:/gm) || []).length
-  check('P1-3 同级 environment 只出现一次（原缺陷是 2 次）', envLines === 1, `→ ${envLines} 次`)
+
+  // ★ 2026-11-15 t15：口径从「整个文件数 environment 行」改成「**按 service** 数」。
+  //   原检查（`(composeSrc.match(/^\s{4}environment:/gm) || []).length === 1`）与它自己的
+  //   标题（"同级 environment"）都不区分 service，而 compose 的 environment 本就是每个
+  //   service 一份：viaproxy 为自己的 HOME/JAVA_TOOL_OPTIONS 加一份合法 environment，
+  //   就被这条判成"2 次 ⇒ 红"。门禁口径过严，不是 compose 写错。
+  //   真正要防的是「**同一个** service 内出现两个 environment:」（宽容解析只留最后一个
+  //   ⇒ 静默丢键），所以这里也按 service 块统计。
+  const serviceBlocks = (text) => {
+    const lines = text.split(/\r?\n/)
+    const blocks = []
+    let inServices = false
+    let cur = null
+    for (const raw of lines) {
+      const noComment = raw.replace(/^\s*#.*$/, '')
+      if (!noComment.trim()) continue
+      const indent = noComment.match(/^ */)[0].length
+      const body = noComment.slice(indent)
+      if (!inServices) { if (indent === 0 && /^services:/.test(body)) inServices = true; continue }
+      if (indent === 0) break
+      if (indent === 2) { cur = { name: body.replace(/:.*$/, '').trim(), lines: [] }; blocks.push(cur); continue }
+      if (cur) cur.lines.push({ indent, body })
+    }
+    return blocks
+  }
+  const envPerService = (text) =>
+    serviceBlocks(text).map((b) => ({ name: b.name, n: b.lines.filter((l) => l.indent === 4 && l.body.startsWith('environment:')).length }))
+
+  const liveEnv = envPerService(composeSrc)
+  const mindcraftEnv = liveEnv.find((x) => x.name === 'mindcraft')
+  check('P1-3 mindcraft 服务内 environment 恰好一处（同一服务重复会静默丢键）',
+    !!mindcraftEnv && mindcraftEnv.n === 1, `→ ${JSON.stringify(liveEnv)}`)
+  check('P1-3 任何服务内 environment 都不超过一处（按 service 统计，不是按文件）',
+    liveEnv.every((x) => x.n <= 1), `→ ${JSON.stringify(liveEnv)}`)
   // 原本会被"只留后者"丢掉的那批变量必须都还在
   for (const v of ['SETTINGS_JSON', 'MIND_SERVER_HOST', 'MINDSERVER_TOKEN', 'MC_WORLD_DIR']) {
     check(`P1-3 合并后仍保留 ${v}`, new RegExp(`^ {6}${v}:`, 'm').test(composeSrc))
   }
-  check('P1-3 旧缺陷形态（两个 environment 块）已消失',
-    !/^ {4}environment:\n(?: {6}.*\n)*? {4}environment:/m.test(composeSrc.replace(/\r/g, '')))
+  // 旧缺陷形态：**同一个 service 块内**连着两个 environment
+  const dupSameService = serviceBlocks(composeSrc).some((b) => {
+    const envIdx = b.lines.map((l, i) => (l.indent === 4 && l.body.startsWith('environment:') ? i : -1)).filter((i) => i >= 0)
+    return envIdx.length > 1
+  })
+  check('P1-3 旧缺陷形态（同一 service 内两个 environment 块）已消失', !dupSameService)
 
   const runGate = (f) => spawnSync('node', [gate, f], { encoding: 'utf8' })
   const live = runGate(composeFile)
@@ -381,6 +417,39 @@ check('R6#52 镜像非 root 运行', /^USER node$/m.test(dockerfileSrc))
   const gMissing = runGate(w('missing.yml', missing))
   check('P1-3 夹具：缺 MIND_SERVER_HOST ⇒ 红（丢键会被门禁拦住）', gMissing.status === 1, `→ status=${gMissing.status}`)
   check('P1-3 夹具报出缺的是 MIND_SERVER_HOST', /MIND_SERVER_HOST/.test(gMissing.stdout || ''))
+
+  // ── t15 变异测试（缺一不可，这是"门禁既没被收成永不报错、也不再假红"的双向证明）──
+  // ① 两个服务**各自**一份 environment：合法 YAML，必须 PASS（修前这里会红 —— 正是本任务的缺陷）
+  const twoServices = [
+    'services:', '  mindcraft:', '    build: .', '    environment:',
+    '      SETTINGS_JSON: |', '        {"auto_open_ui": false}',
+    '      MIND_SERVER_HOST: "0.0.0.0"', envToken, '      MC_WORLD_DIR: /app/world',
+    '  viaproxy:', '    image: ghcr.io/viaversion/viaproxy@sha256:' + '0'.repeat(64),
+    '    environment:', '      HOME: /app/run', '      JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=70"', '',
+  ].join('\n')
+  const gTwo = runGate(w('two-services.yml', twoServices))
+  check('P1-3 夹具：两个服务各一份 environment ⇒ 绿（修前会假红的正是这一形态）', gTwo.status === 0,
+    `→ status=${gTwo.status} ${(gTwo.stdout || '').trim().slice(0, 200)}`)
+
+  // ② **同一个**服务内两份 environment：必须红（证明按 service 统计后，这条规则没被架空）
+  const dupInViaproxy = [
+    'services:', '  mindcraft:', '    environment:',
+    '      SETTINGS_JSON: |', '        {}', '      MIND_SERVER_HOST: "0.0.0.0"',
+    envToken, '      MC_WORLD_DIR: /app/world',
+    '  viaproxy:', '    image: ghcr.io/viaversion/viaproxy@sha256:' + '0'.repeat(64),
+    '    environment:', '      HOME: /app/run',
+    '    environment:', '      OTHER: "1"', '',
+  ].join('\n')
+  const gDup2 = runGate(w('dup-second-service.yml', dupInViaproxy))
+  check('P1-3 夹具：第二个服务内重复 environment ⇒ 红（按 service 统计仍然抓得住）', gDup2.status === 1,
+    `→ status=${gDup2.status}`)
+  check('P1-3 夹具：红的时候点名是哪个 service（services.viaproxy）', /services\.viaproxy 的 environment/.test(gDup2.stdout || ''),
+    `→ ${((gDup2.stdout || '').split('\n').filter((l) => /environment 出现了/.test(l))[0] || '').trim()}`)
+
+  // ③ PASS 文案必须与新口径一致（旧文案写的是"environment 单一"，容易被读成"全文件只有一份"）
+  check('P1-3 门禁 PASS 文案已改为按 service 口径', /每个 service 的 environment 至多一处/.test(gGood.stdout || ''),
+    `→ ${(gGood.stdout || '').trim().slice(0, 120)}`)
+
   fs.rmSync(fx, { recursive: true, force: true })
 }
 

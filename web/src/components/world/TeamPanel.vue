@@ -67,10 +67,11 @@ const phaseBox = computed(() => {
           <span class="faint mono id">{{ t.id }}</span>
         </span>
         <span class="c-mem">
-          <span v-for="m in t.members" :key="m.avatar_id" class="who" :title="'加入于 ' + fmtTime(m.joined_at)">
+          <!-- ★ WEB-01：members 兜底为空数组（缺字段的行不再让整块面板消失） -->
+          <span v-for="m in (t.members ?? [])" :key="m.avatar_id" class="who" :title="'加入于 ' + fmtTime(m.joined_at)">
             {{ m.avatar_id }}<i class="faint">·{{ roleOf(m.role) }}</i>
           </span>
-          <span v-if="!t.members.length" class="faint">没有成员</span>
+          <span v-if="!(t.members ?? []).length" class="faint">没有成员</span>
         </span>
         <span class="c-chest num" :title="t.chests ? '坐标见下方（只有本队可见）' : '还没登记共享仓'">
           {{ t.chests }} 个
@@ -102,7 +103,7 @@ const phaseBox = computed(() => {
     </div>
 
     <p class="hint faint">
-      只读：本页不建队/不加入/不登记坐标。共享仓坐标**只有队员能看**（服务端按成员判定），
+      只读：本页不建队/不加入/不登记坐标。共享仓坐标<b>只有队员能看</b>（服务端按成员判定），
       所以这里只展开当前 bot 所在队伍的坐标；其它队伍只显示登记数量。
       面板要以某只 bot 的身份读坐标，靠的是 `team:chest-list` 的 `bot` 参数（服务端裁决身份，
       面板侧无法自证，`online-mode=false` 下名字可自报 —— 这是已知边界）。

@@ -1,7 +1,8 @@
-import { reactive, computed } from 'vue'
-import { socket, request, connect, emitControl, isOnline, pauseReconnect } from '../api/socket'
+import { reactive, computed, watch } from 'vue'
+import { socket, request, connect, emitControl, emitControlWithId, makeRequestId, isOnline, pauseReconnect } from '../api/socket'
 import { humanizeControl } from '../api/humanize'
 import type { AgentInfo, FullState, TerrainResult } from '../api/types'
+import { clock, acquireClock } from './clock'
 import {
   STALE_AFTER_MS, ingestStatePacket, stateAgeMsOf, stateStaleOf, freshnessUnknown,
 } from './state-freshness'
@@ -31,8 +32,10 @@ export interface OutputLine {
   text: string
 }
 
-const MAX_CHAT = 500
+const MAX_CHAT = 200
 // #64：输出日志与对话是两份独立缓冲（不再互挤容量），输出留得更久便于排障。
+// ★ PERF-12：对话从 500 降到 200 —— 没有虚拟滚动，DOM 行数就是真实开销；
+//   200 条已经覆盖"最近聊了什么"，更早的仍在 sessionStorage 里（见 persistHistory）。
 const MAX_OUTPUT = 1000
 
 export const store = reactive({
@@ -67,28 +70,47 @@ export const store = reactive({
   subscribeError: '',
   /** #57：已发出但未确认的控制动作，key = `${agent}:${event}`。 */
   pendingActions: {} as Record<string, { event: string; at: number }>,
+  /**
+   * ★ SEC-07：最近一次控制事件用的幂等键（key 同上）。
+   * 用途：`UNKNOWN_RESULT`（超时，结果未知）之后用户点"重试"时**复用同一个 id**，
+   * 服务端才会回放上次 ack 而不是再执行一次副作用。确认成功/失败后即可清掉。
+   */
+  controlRequestIds: {} as Record<string, string>,
   /** #57：最近一次控制失败帧（按 agent 记，供卡片就地显示）。 */
   actionError: {} as Record<string, string>,
   /** #66：握手 token 失效（不再无脑重连）。 */
   authFailed: false,
   terrainCache: {} as Record<string, TerrainResult>,
   terrainLoading: false,
-  lastError: '',
-  /** #63：lastError 是否可关闭（临时错误不该挂一整天）。 */
-  lastErrorAt: 0,
+  /**
+   * ★ WEB-03（中）：**只有 `setError()` 能写错误**。
+   *
+   * 缺陷原貌：`lastError` 是普通字段，`refreshTerrain()` 里两处直接 `store.lastError = …`
+   *   （`agents.ts:657/675` 旧行号）——绕过了 `setError()`，于是 `lastErrorAt` **不同步**：
+   *   · 时间戳还是上一次的值 ⇒ 新错误可能**立刻**被 `state-update` 的"15 秒自动清理"擦掉（"秒消失"）；
+   *   · 或者从没写过时间戳 ⇒ 这条错误**永不消失**（一直挂在横幅上）。
+   *
+   * 修法：内部字段改成 `_lastError` / `_lastErrorAt`，对外用**只读 getter** 暴露。
+   *   再有任何 `store.lastError = …` 的写法都会被 TypeScript 直接拒绝（readonly property），
+   *   不是靠注释约定，而是**编译期**就过不去。
+   */
+  _lastError: '',
+  _lastErrorAt: 0,
+  get lastError(): string { return this._lastError },
+  get lastErrorAt(): number { return this._lastErrorAt },
 })
 
 let seq = 0
 
-/** #63：统一写错误（带时间戳），临时错误可被成功响应清掉。 */
+/** #63：统一写错误（带时间戳），临时错误可被成功响应清掉。**这是唯一允许写 lastError 的入口**（WEB-03）。 */
 export function setError(msg: string) {
-  store.lastError = msg
-  store.lastErrorAt = Date.now()
+  store._lastError = msg
+  store._lastErrorAt = Date.now()
 }
 
 export function dismissError() {
-  store.lastError = ''
-  store.lastErrorAt = 0
+  store._lastError = ''
+  store._lastErrorAt = 0
 }
 
 /**
@@ -141,6 +163,38 @@ function persistHistory() {
 let subTimer: ReturnType<typeof setTimeout> | null = null
 let subAttempt = 0
 
+/**
+ * ★ WEB-12（低）：重连时的订阅**必须走 ack 层**。
+ *
+ * 缺陷原貌：`socket.on('connect')` 里是裸的 `socket.emit('listen-to-agents')`。
+ *   服务端对这条事件有**限流**（10 次/60 秒），超限时只 `return` 不给任何提示，
+ *   而 ack 层（`request()`）会把 `{ok:false, code:'RATE_LIMITED', retryAfterMs}` 带回来 ——
+ *   裸 emit 把这层信息**直接丢了**，用户只看到"一直没有状态更新"。
+ *
+ * 修法：抽一个 `subscribe()`，`connect` 与 `armSubscribeWatch` **共用同一份**实现
+ *   （原来两处各写了一遍，语义已经开始漂移）。它统一处理限流提示与退避重试。
+ */
+function subscribe(): void {
+  void request<{ ok?: boolean; code?: string; retryAfterMs?: number }>('listen-to-agents')
+    .then((r) => {
+      if (r && r.ok === false && r.code === 'RATE_LIMITED') {
+        const wait = Number(r.retryAfterMs ?? 0)
+        store.subscribeError = `订阅被限流${wait > 0 ? `，约 ${Math.ceil(wait / 1000)} 秒后自动重试` : ''}。`
+        armSubscribeWatch(wait > 0 ? wait : 5000 * Math.max(1, subAttempt))
+        return
+      }
+      if (r && r.ok === false) {
+        // 其它拒绝原因也要说出来（原来裸 emit 时代这里是空白）
+        store.subscribeError = `订阅请求被服务端拒绝（${r.code || '未知原因'}）`
+      }
+    })
+    .catch((e: any) => {
+      // 断线/超时：armSubscribeWatch 会兜底重试，这里只记下来别让界面以为"已经订阅了"
+      store.subscribeError = `订阅没有回执（${e?.code || '未知'}）：正在退避重试…`
+      armSubscribeWatch(5000 * Math.max(1, subAttempt))
+    })
+}
+
 function armSubscribeWatch(delayMs = 12000) {
   if (subTimer) clearTimeout(subTimer)
   subTimer = setTimeout(() => {
@@ -152,21 +206,8 @@ function armSubscribeWatch(delayMs = 12000) {
       return
     }
     // ★ S-3 收尾：listen-to-agents 现在有 ack，别再靠"有没有状态帧"猜。
-    void request<{ ok?: boolean; code?: string; retryAfterMs?: number }>('listen-to-agents')
-      .then((r) => {
-        if (r && r.ok === false && r.code === 'RATE_LIMITED') {
-          const wait = Number(r.retryAfterMs ?? 0)
-          store.subscribeError = `订阅被限流${wait > 0 ? `，约 ${Math.ceil(wait / 1000)} 秒后自动重试` : ''}。`
-          armSubscribeWatch(wait > 0 ? wait : 5000 * subAttempt)
-          return
-        }
-        store.subscribeError = `未收到状态更新，正在重新订阅（第 ${subAttempt} 次）…`
-        armSubscribeWatch(5000 * subAttempt)
-      })
-      .catch(() => {
-        store.subscribeError = `未收到状态更新，正在重新订阅（第 ${subAttempt} 次）…`
-        armSubscribeWatch(5000 * subAttempt)
-      })
+    store.subscribeError = `未收到状态更新，正在重新订阅（第 ${subAttempt} 次）…`
+    subscribe()
   }, delayMs)
 }
 
@@ -296,8 +337,14 @@ export function initStore() {
 
   // #64：刷新页面后把最近的消息接回来（不依赖服务端重放）
   restoreHistory()
-  // #63：1 Hz 心跳，驱动"数据已过期 Ns"（只是本地时钟，不碰服务端）
-  setInterval(() => { store.now = Date.now() }, 1000)
+  /**
+   * #63：1 Hz 心跳，驱动"数据已过期 Ns"（只是本地时钟，不碰服务端）
+   * ★ PERF-12：**不再自建 interval** —— 用共享的 `./clock`（全站只有一个 1 Hz 定时器），
+   *   每跳把值同步进 `store.now`，这样既保留了 store.now 的既有语义（多处读它），
+   *   又不会和 world.ts / IdentityPanel 各跑一份、同一秒触发三次渲染。
+   */
+  acquireClock()
+  watch(() => clock.now, (v) => { store.now = v })
 
   socket.on('connect', () => {
     store.connected = true
@@ -307,8 +354,13 @@ export function initStore() {
     store.subscribed = false
     store.subscribeError = ''
     dismissError()
-    // 每次（重）连接都要重新订阅；服务端侧不会重复计数同一条 socket。
-    socket.emit('listen-to-agents')
+    // ★ WEB-11：连上了就说明新的会话开始 —— 上一次断线留的"可能有消息丢失"提示到此为止。
+    //   原来只在 disconnect 里置 true，**从不复位** ⇒ 提示永久常驻（用户以为一直在丢消息）。
+    //   真正的丢失窗口由 disconnect 那一刻的横幅承担；重连后本条如实清掉。
+    store.chatGap = false
+    // ★ WEB-12：每次（重）连接都要重新订阅；走 ack 层（限流/拒绝都能显示出来）。
+    //   服务端侧不会重复计数同一条 socket。
+    subscribe()
     armSubscribeWatch()
   })
 
@@ -327,6 +379,8 @@ export function initStore() {
     store.subscribed = false
     store.chatGap = true
     store.pendingActions = {}
+    // ★ WEB-04：断线后旧地形不再可信（重连第一帧可能已经是另一个世界）—— 作废在飞请求并清缓存
+    invalidateTerrainCache()
     // #57：还在"发送中"的消息不可能再被确认了，落成失败（不要永远转圈）
     for (const c of store.chat) {
       if (c.state === 'pending') { c.state = 'failed'; c.reason = '发送后连接断开' }
@@ -450,16 +504,73 @@ export async function agentAction(
   // 报告实测过"界面报超时失败，重连后 server-stop 真的执行了"。
   const key = `${a.name}:${evt}`
   if (store.pendingActions[key]) return false   // #65：连点不再重复下发
-  const r = await emitControl(evt, a.name)
-  if (!r.ok) {
-    setError(humanizeControl(r.code, r.message))
-    return false
-  }
-  // ack 已经回答了"服务端执行了没"；这里的 pending 只是短时按钮锁，防止连点。
+  /**
+   * ★ WEB-02（高）：锁必须**在 `await` 之前**置位。
+   *
+   * 缺陷原貌（r6 #65 的**语义丢失**，不是没做）：
+   *   `if (pendingActions[key]) return false` → `await emitControl(...)` → **成功后才** `pendingActions[key] = …`
+   *   ⇒ ack 回来之前的整个窗口（控制面超时 8s）里 `pendingActions[key]` 恒 `undefined`，
+   *   判断恒假 ⇒ 连点每一发都真的下发。启停/销毁重复下发，语义上等于"按了几下就执行几次"。
+   *
+   * 修法：置位提到 await **之前**（这才是"在飞"的定义），并在 `finally` 里按结果释放：
+   *   · 失败/离线/超时 ⇒ **立即**释放（不照抄 3s 超时：失败了就应该能马上重试）；
+   *   · 成功 ⇒ 保留原来 3 秒的短时按钮锁（ack 已回，纯粹防抖，不是"在飞"）。
+   */
   store.pendingActions[key] = { event: evt, at: Date.now() }
-  delete store.actionError[a.name]
-  setTimeout(() => { delete store.pendingActions[key] }, 3000)
-  return true
+  let ok = false
+  try {
+    // ★ SEC-07：先记下这次的幂等键（失败时留给"重试"复用）
+    const rid = makeRequestId()
+    store.controlRequestIds[key] = rid
+    const r = await emitControlWithId(evt, rid, a.name)
+    if (!r.ok) {
+      setError(humanizeControl(r.code, r.message))
+      return false
+    }
+    delete store.actionError[a.name]
+    delete store.controlRequestIds[key]   // 已确定成功：幂等键不再需要
+    ok = true
+    // ★ WEB-04：agent 被销毁后，它的地形缓存没有任何意义（同名重建也是新世界）
+    if (evt === 'destroy-agent') invalidateTerrainCache(a.name)
+    return true
+  } finally {
+    if (ok) {
+      // ack 已经回答了"服务端执行了没"；这里的 pending 只是短时按钮锁，防止连点。
+      setTimeout(() => { delete store.pendingActions[key] }, 3000)
+    } else {
+      delete store.pendingActions[key]   // 失败/离线/异常 ⇒ 立即可重试
+    }
+  }
+}
+
+/**
+ * ★ SEC-07：**幂等重试**上一次结果未知的控制事件。
+ *
+ * 为什么需要单独的入口：`UNKNOWN_RESULT` 意味着"已经发出去了，只是没等到回执"。
+ * 用户再点一次时如果生成新 requestId，服务端会当成一次**新的操作**再执行一遍
+ * （重复 spawn / 重复停止）。这里复用上一次的 id，服务端按 `Map<requestId, ack>` 回放，
+ * 副作用只会有一次。
+ */
+export async function retryAgentAction(
+  evt: 'start-agent' | 'stop-agent' | 'restart-agent' | 'destroy-agent',
+): Promise<boolean> {
+  const a = currentAgent.value
+  if (!a) return false
+  const key = `${a.name}:${evt}`
+  const rid = store.controlRequestIds[key]
+  if (!rid) return agentAction(evt)   // 没有可复用的 id ⇒ 当作一次全新的操作
+  if (store.pendingActions[key]) return false
+  store.pendingActions[key] = { event: evt, at: Date.now() }
+  try {
+    const r = await emitControlWithId(evt, rid, a.name)
+    if (!r.ok) { setError(humanizeControl(r.code, r.message)); return false }
+    delete store.actionError[a.name]
+    delete store.controlRequestIds[key]
+    if (evt === 'destroy-agent') invalidateTerrainCache(a.name)
+    return true
+  } finally {
+    delete store.pendingActions[key]
+  }
 }
 
 /** #57：查询某 agent 某个动作是否在飞行中（界面用来加锁/显示"已发起…"）。 */
@@ -611,6 +722,28 @@ export function relinkAvatar(
   return request('identity-avatar-relink', agentName, personId)
 }
 
+/**
+ * ★ WEB-04（中）：地形请求要**代号**，迟到回执不许写缓存。
+ *
+ * 缺陷原貌（三处）：
+ *   1. 没有请求代号 —— 超时 30s 之后真的回执到了，`store.terrainCache[a.name] = res`
+ *      照样写进去，把更新的那份覆盖掉（"越刷越旧"）；
+ *   2. 超时分支只是 `resolve({ok:false})`，**没有标记 settled**，迟到的 ack 仍会走到写缓存那一行；
+ *   3. 缓存**从不失效** —— `disconnect` / `destroy-agent` / 换 bot 后旧地形还挂在
+ *      `terrainCache` 里，重连第一帧就可能把上一个世界的图当现在的。
+ *
+ * 修法：每次请求取 `terrainSeq`；回执先比对代号，且只有"这一代且没 settled"才落缓存；
+ *   断线/销毁 agent/切换时清掉对应缓存（`invalidateTerrainCache`）。
+ */
+let terrainSeq = 0
+
+/** 作废在飞的地形请求，并清掉缓存（断线 / destroy-agent / 切 bot 时用）。 */
+export function invalidateTerrainCache(agentName?: string): void {
+  terrainSeq += 1 // 让还在路上的回执全部作废（它们回来时代号已经不同了）
+  if (agentName) delete store.terrainCache[agentName]
+  else store.terrainCache = {}
+}
+
 export async function refreshTerrain(opts: {
   mode?: 'around' | 'full'
   radius?: number
@@ -632,26 +765,42 @@ export async function refreshTerrain(opts: {
    * 而 `emitControl` 是"发了就不管"的语义（且它不接受 ack 回调）。
    */
   if (!isOnline()) {
-    const reason = '未连接到 mindserver，地形请求没有发出'
-    store.lastError = reason
-    return { ok: false, reason }
+    // ★ WEB-03：走 setError（带时间戳），不许直写 lastError
+    setError('未连接到 mindserver，地形请求没有发出')
+    return { ok: false, reason: '未连接到 mindserver，地形请求没有发出' }
   }
+  const seq = ++terrainSeq
+  const owner = a.name
   store.terrainLoading = true
+  let settled = false
   try {
     const res = await new Promise<TerrainResult>((resolve) => {
-      const timer = setTimeout(() => resolve({ ok: false, reason: '超时(30s)' }), 31000)
+      const timer = setTimeout(() => {
+        // ★ WEB-04：超时即 settled —— 之后到达的 ack 一律丢弃（不再写缓存）
+        settled = true
+        resolve({ ok: false, reason: '超时(30s)' })
+      }, 31000)
       socket.emit(
         'request-terrain',
-        a.name,
+        owner,
         { mode: opts.mode || 'around', radius: opts.radius ?? 48, lod: opts.lod ?? 2 },
         (r: TerrainResult) => {
+          if (settled) return // 迟到回执：这一代已经结束了
+          settled = true
           clearTimeout(timer)
           resolve(r || { ok: false, reason: 'no response' })
         },
       )
     })
-    if (res.ok) store.terrainCache[a.name] = res
-    else store.lastError = '地形加载失败：' + (res.reason || 'unknown')
+    // ★ WEB-04：代号不符（期间又发起了新请求 / 缓存被作废）⇒ 不写缓存、如实说明
+    if (seq !== terrainSeq) {
+      return { ok: false, reason: '地形响应已过期（期间有更新的请求），已丢弃' }
+    }
+    if (currentAgent.value?.name !== owner) {
+      return { ok: false, reason: `地形响应属于 ${owner}，当前已切换，已丢弃` }
+    }
+    if (res.ok) store.terrainCache[owner] = res
+    else setError('地形加载失败：' + (res.reason || 'unknown')) // ★ WEB-03
     return res
   } finally {
     store.terrainLoading = false

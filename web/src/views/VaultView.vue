@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import {
   vault, refreshVault, initVault, unlockVault, lockVault, putVaultItem, deleteVaultItem,
   clearVaultMessages, VAULT_NAME_PATTERN, VAULT_MAX_VALUE_BYTES, VAULT_MIN_PASSPHRASE,
+  vaultValueBytes,
 } from '../stores/vault'
 
 /**
@@ -65,9 +66,23 @@ function validateName(name: string): string {
   return ''
 }
 
+/**
+ * ★ WEB-14（低）：长度校验必须用**字节**，而不是 `String.length`。
+ *
+ * 缺陷原貌：`if (value.length > VAULT_MAX_VALUE_BYTES) return \`…不能超过 N 个字符\`` ——
+ *   两处都错：
+ *   ① `String.length` 是 **UTF-16 码元数**，不是字节数。中文 1 个字符 = 3 字节、
+ *      emoji（代理对）= 4 字节，于是"看起来 2000 字"的值实际可能 6000+ 字节，
+ *      前端**放行**、服务端按字节**拒绝** ⇒ 用户看到的错误与前端提示自相矛盾；
+ *   ② 文案写"个字符"而常量叫 `MAX_VALUE_BYTES` —— 名字与说法对不上，最容易被下一轮读错。
+ *   现在用 `TextEncoder` 数 UTF-8 字节，文案统一说"字节"。
+ */
 function validateValue(value: string): string {
   if (!value) return '值不能为空'
-  if (value.length > VAULT_MAX_VALUE_BYTES) return `值不能超过 ${VAULT_MAX_VALUE_BYTES} 个字符`
+  const bytes = vaultValueBytes(value)
+  if (bytes > VAULT_MAX_VALUE_BYTES) {
+    return `值不能超过 ${VAULT_MAX_VALUE_BYTES} 字节（当前 ${bytes} 字节；中文/emoji 占多字节，别按"字数"估）`
+  }
   if (/[\u0000-\u001f\u007f]/.test(value)) return '值里有换行或控制字符（复制时常见尾部带换行），请检查'
   return ''
 }

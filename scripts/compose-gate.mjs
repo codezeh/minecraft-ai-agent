@@ -44,6 +44,29 @@ const scan = (src) => {
   return out
 }
 
+// ★ 按 service 切块（2026-11-15 t15）：`services:` 下每个缩进 2 的服务头各自的块。
+//   为什么需要它：compose 的 environment 是**每个 service 一份**，跨服务各自带 environment
+//   完全合法；门禁真正要防的是「**同一个** service 内出现两个 environment:」（宽容解析只留
+//   最后一个 ⇒ 静默丢键）。修前这里没有这个函数，直接对整个文件数行，导致口径过严。
+const splitServiceBlocks = (lines) => {
+  const out = []
+  let i = 0
+  while (i < lines.length && !(lines[i].indent === 0 && /^services:/.test(lines[i].text))) i++
+  if (i >= lines.length) return out
+  let cur = null
+  for (i += 1; i < lines.length; i++) {
+    const ln = lines[i]
+    if (ln.indent === 0) break // 顶层下一个键（networks: / volumes: …）
+    if (ln.indent === 2) {
+      cur = { name: ln.text.replace(/:.*$/, '').trim(), lines: [] }
+      out.push(cur)
+      continue
+    }
+    if (cur) cur.lines.push(ln)
+  }
+  return out
+}
+
 // 键值切分：只认「冒号后跟空白或行尾」的映射写法（`a:b` 在 block 上下文里是普通标量）
 const splitKey = (text) => {
   let q = null
@@ -170,9 +193,25 @@ if (doc instanceof Map) {
       if (extra.length) console.log(`NOTE   environment 另有变量（不影响门禁）：${extra.join(', ')}`)
     }
   }
-  // 同一 service 下 environment 只许出现一次（重复键本身已在上面判死，这里是可读的第二道）
-  const envLines = src.split(/\r?\n/).filter((l) => /^\s{4}environment:\s*$/.test(l)).length
-  if (envLines !== 1) bad(`services.mindcraft 的 environment 出现了 ${envLines} 次（必须是 1 次）`)
+  // ── 每个 service 各自最多一个 environment（同一 service 内重复才是缺陷）──────────
+  // 判定口径与上面那段 `svc.get('environment') instanceof Map` **完全一致**：按 service，
+  // 不是按文件（同一套判据的两个视角：解析结果看"是不是映射"，这里看"出现了几处"以便可读）。
+  // 修前（2026-11-15 t15 之前）：
+  //     const envLines = src.split(/\r?\n/).filter((l) => /^\s{4}environment:\s*$/.test(l)).length
+  //     if (envLines !== 1) bad('services.mindcraft 的 environment 出现了 N 次（必须是 1 次）')
+  //   —— 它数的是**整个文件**里缩进 4 的 `environment:` 行。于是：
+  //     · 任何第二个服务自带 environment（合法 YAML，如 viaproxy 的 HOME/JAVA_TOOL_OPTIONS）
+  //       都会让门禁假红；本行注释写着"同一 service 下"，实现却按文件数，两者自相矛盾。
+  //     · 反过来，同一 service 内两个 environment 早在上面就被"重复键"判死了，所以这条
+  //       规则从没真正起过它自称的那个作用。
+  //   现在：每个 service 块内数**独立行**（`environment:` / `environment: {…}` 两种写法都算），
+  //        要求各自 ≤ 1。mindcraft"必须恰好 1 个"由上面那段 Map 判据保证（缺失即不是 Map）。
+  for (const b of splitServiceBlocks(scan(src))) {
+    const n = b.lines.filter((l) => l.indent === 4 && l.text.startsWith('environment:')).length
+    if (n > 1) {
+      bad(`services.${b.name} 的 environment 出现了 ${n} 次（同一个 service 内只能有 1 个：宽容解析只留最后一个 ⇒ 静默丢键）`)
+    }
+  }
 }
 
 if (errors.length) {
@@ -180,5 +219,6 @@ if (errors.length) {
   for (const e of errors) console.log(`      · ${e}`)
   process.exit(1)
 }
-console.log(`PASS  compose 可解析，environment 单一且变量完整（${Object.keys(REQUIRED_ENV).join(', ')}）`)
+console.log(`PASS  compose 可解析，每个 service 的 environment 至多一处（mindcraft 必须恰好一处）、mindcraft 变量完整（${Object.keys(REQUIRED_ENV).join(', ')}）`)
+
 process.exit(0)

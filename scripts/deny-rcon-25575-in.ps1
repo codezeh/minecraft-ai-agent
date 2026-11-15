@@ -1,15 +1,23 @@
 ﻿# 收紧 RCON 入站暴露（需管理员权限）
 #
-# 背景（2026-11-06 终审 R3 / F-SEC-202）：
+# 背景（2026-11-06 终审 R3 / F-SEC-202；2026-11-15 SEC-05 复核更正）：
 #   Paper 1.21.8 **没有独立的 rcon 绑定参数** —— RCON 只能跟 server-ip 走。
-#   而收 server-ip 到 127.0.0.1 会**连带收窄 25565**，手机/局域网就进不来了
-#   （这正是 config/network.json 里 bind:all 的用途）。
+#   ★ 2026-11-15 起 config/network.json 已改为 bind=localhost（SEC-02 方案 A，用户拍板），
+#     于是 server.properties 的 server-ip=127.0.0.1 ⇒ 25575 **本身**已只监听回环地址。
+#     ⇒ 本脚本的防火墙规则从此是**纵深/回退保护**，不再是唯一防线：
+#       谁把 bind 改回 all（server-ip 变空），这条规则不用重装就仍然拦着 25575。
+#   为什么当初用防火墙而不是直接收 server-ip：收 server-ip 到 127.0.0.1 会**连带收窄 25565**，
+#   手机/局域网就进不来 —— 那时主服是 bind:all，所以只能单独拦 RCON 端口。
+#   现在"局域网连不上"是用户主动选择的代价（不是 bug），见 config/network.json 里的说明。
+#   另一条不变的事实：Windows 防火墙**不过滤 loopback** ⇒ 本规则不会误伤 bot
+#   （bot 走 127.0.0.1:25575，与本规则无关）。
 #
-#   所以推荐用**防火墙**拦 RCON 端口：Windows 防火墙不检查 loopback，
-#   bot 走 127.0.0.1:25575 照常，25565 不动、手机照玩。
-#
-# 已做的缓解（不需要管理员）：
-#   · rcon.password 已从 32 位轮换为 48 位随机串（爆破不可行）
+# 已做的缓解（**只写能自证的**）：
+#   · rcon.password 强度：旧注释写着"已从 32 位轮换为 48 位随机串"，而 2026-11-15 实测
+#     server/server.properties:46 是 **32 个十六进制字符**（= 128 bit 熵）—— 注释与事实不符，
+#     已删除该断言。真实长度改为**运行时读文件核对**：-Verify 与安装后都会打印
+#     "rcon.password 实测 N 个字符"，由 Get-RconPasswordAudit 判 <16 才告警。
+#     要不要真换成 48 位属于**运行期操作**（改值 + 重启服务器），留给用户，脚本不代改。
 #   · broadcast-rcon-to-ops=false（不给 341 个 op 播报运维动作）
 #
 # 本脚本做两件事：
@@ -46,6 +54,47 @@ param(
 )
 
 $ruleName = 'deny-rcon-25575-in'
+
+# ── 判据 E：rcon.password 强度（只读，只核对长度，绝不打印口令本身）──────────
+# ★ SEC-05（2026-11-15）：旧头注释写着"已从 32 位轮换为 48 位"，实测是 32 位 ——
+#   提示文案与事实不符，而这类注释正是下一个人"跳过复核"的唯一依据。
+#   所以这里把"长度"变成**每次都从文件读出来**的运行时事实，不再留猜测空间。
+# 判定口径（刻意宽松）：
+#   · 取不到（文件/行缺失）或 < 16 个字符 ⇒ 告警（读不到 = 无法自证；<16 = 64 bit 以下）
+#   · 16..47 ⇒ 只陈述实测长度（32 hex = 128 bit 熵，爆破不可行，不告警）
+#   · >= 48 ⇒ 陈述达标
+# 不新增退出码：本脚本的退出码契约是 0/1/2/3/4（-Verify 的四种结论），
+# 口令强度是"纵深有多硬"，不是"规则是否生效"，混进同一个码会让 start-panel 的门禁误判。
+function Get-RconPasswordAudit {
+    param([string]$PropertiesPath)
+    $out = [ordered]@{ Ok = $false; Length = 0; Warn = $false; Lines = @() }
+    if (-not (Test-Path -LiteralPath $PropertiesPath)) {
+        $out.Warn = $true
+        $out.Lines = @(('无法核对 rcon.password：找不到 ' + $PropertiesPath))
+        return [pscustomobject]$out
+    }
+    $hit = Select-String -LiteralPath $PropertiesPath -Pattern '^[ \t]*rcon\.password[ \t]*=' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $hit) {
+        $out.Warn = $true
+        $out.Lines = @('无法核对 rcon.password：文件里没有这一行（= RCON 没有口令，比长度不足更糟）—— 请人工确认')
+        return [pscustomobject]$out
+    }
+    $pw = ($hit.Line -replace '^[ \t]*rcon\.password[ \t]*=', '').Trim()
+    $out.Ok = $true
+    $out.Length = $pw.Length
+    # 熵只在"全是十六进制"时才敢下结论（32 hex = 128 bit）；别的字符集不做假设。
+    $entropy = ''
+    if ($pw -match '^[0-9a-fA-F]+$') { $entropy = ('，全十六进制 ⇒ 约 ' + ($pw.Length * 4) + ' bit 熵') }
+    if ($pw.Length -lt 16) {
+        $out.Warn = $true
+        $out.Lines = @(("rcon.password 实测只有 {0} 个字符{1} —— 弱于 64 bit，建议换成 >= 32 位随机串后重启服务器" -f $pw.Length, $entropy))
+    } elseif ($pw.Length -lt 48) {
+        $out.Lines = @(("rcon.password 实测 {0} 个字符{1}；旧注释曾声称「已轮换为 48 位」，与事实不符，该断言已删除。>= 16 位不告警" -f $pw.Length, $entropy))
+    } else {
+        $out.Lines = @(("rcon.password 实测 {0} 个字符{1} —— 达到 48 位口径" -f $pw.Length, $entropy))
+    }
+    return [pscustomobject]$out
+}
 
 # ── 判据 A：规则的 Profile 是否覆盖某个网络类别 ─────────────────────────────
 # Windows 防火墙规则的 Profile 是 Domain/Private/Public 的集合，也可能是 Any。
@@ -213,6 +262,14 @@ function Get-RconEffectiveness {
 }
 
 if ($Verify) {
+    # ★ SEC-05：口令强度先核对（只读、不阻断、不改退出码）—— 它是"这条防线有多硬"的一部分，
+    #   而旧注释恰恰在这里说过谎（见文件头更正）。
+    $pwPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'server\server.properties'
+    $pwAudit = Get-RconPasswordAudit -PropertiesPath $pwPath
+    foreach ($l in @($pwAudit.Lines)) {
+        Write-Host ('      ' + $l) -ForegroundColor $(if ($pwAudit.Warn) { 'Yellow' } else { 'DarkGray' })
+    }
+
     $form = Get-RconRuleForm -Name $ruleName
 
     # ① 规则不存在：25575 完全暴露
@@ -331,6 +388,14 @@ if ($effAfter.Code -eq 0) {
     Write-Host '         然后重跑自检：scripts\deny-rcon-25575-in.ps1 -Verify' -ForegroundColor Yellow
     Write-Host '         说明：这种情况下 start-panel 的门禁会拒绝启动（判据是同一份）。' -ForegroundColor DarkGray
 }
+
+# ★ SEC-05：装完也把口令强度实测一遍（同一份判据，只读）。
+$pwAudit = Get-RconPasswordAudit -PropertiesPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'server\server.properties')
+Write-Host '  ── rcon.password 强度（实测，不是注释）───────────────' -ForegroundColor Cyan
+foreach ($l in @($pwAudit.Lines)) {
+    Write-Host ('      ' + $l) -ForegroundColor $(if ($pwAudit.Warn) { 'Yellow' } else { 'DarkGray' })
+}
+Write-Host ''
 
 Write-Host '  ── 怎么验证（缺一不可）───────────────────────────────' -ForegroundColor Cyan
 Write-Host '  A. 本机 loopback 仍通（证明 bot 没被误伤）：'

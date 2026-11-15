@@ -11,7 +11,7 @@ const error = ref('')
 const data = computed(() => terrain.decoded)
 
 const marker = computed(() => {
-  const p = currentState.value?.gameplay.position
+  const p = currentState.value?.gameplay?.position
   return p ? { x: p.x, y: p.y, z: p.z } : null
 })
 

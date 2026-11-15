@@ -39,12 +39,25 @@ async function act(evt: string, name: string) {
     return
   }
   if (evt === 'destroy-agent') confirmDestroy.value = ''
+  /**
+   * ★ WEB-02（高）：与 `stores/agents.ts:agentAction` 同一处缺陷 ——
+   *   防连点锁原来是 **`await` 成功之后**才置位的，ack 未回的 8 秒窗口里连点全部放行。
+   *   现在：① 在飞就拒绝（`busy` 置位在 await 之前）；② `finally` 里按结果释放 ——
+   *   失败/离线**立即**恢复可点（不让人干等），成功才保留 800ms 的短时防抖。
+   */
+  if (busy.value) return
   // WEB-001：启停/重启/销毁是**有副作用**的控制命令，断线时绝不能 emit
   // （socket.io 会把事件存进 sendBuffer，重连后突然执行 —— 实测过 server-stop 迟到执行）。
-  const r = await emitControl(evt, name)
-  if (!r.ok) { err.value = humanizeControl(r.code, r.message); return }
   busy.value = true
-  setTimeout(() => { busy.value = false }, 800)
+  let ok = false
+  try {
+    const r = await emitControl(evt, name)
+    if (!r.ok) { err.value = humanizeControl(r.code, r.message); return }
+    ok = true
+  } finally {
+    if (ok) setTimeout(() => { busy.value = false }, 800)
+    else busy.value = false
+  }
 }
 
 // ---------- profile ----------
@@ -140,7 +153,7 @@ async function createAgent() {
         createMsg.value = `未发送（当时断线），可以安全重试：${name} 还没有被创建。`
           + '等连上 mindserver 后再点一次「创建」即可。'
       } else if (e?.code === 'UNKNOWN_RESULT') {
-        createMsg.value = `创建请求 ${CREATE_ACK_TIMEOUT_MS / 1000} 秒没有回应 —— **结果未知**，`
+        createMsg.value = `创建请求 ${CREATE_ACK_TIMEOUT_MS / 1000} 秒没有回应 —— 结果未知，`
           + '正在重新读取 agent 列表确认（不要立刻重复创建）…'
         // 服务端 create-agent 无论 ack 是否丢，都会紧跟一次 agents-status 推送；这里给它一点时间。
         await new Promise((r) => setTimeout(r, 800))

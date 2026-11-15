@@ -43,7 +43,7 @@ function fmt(v: any) { return v === undefined || v === null || v === '' ? '-' : 
         <span class="avatar">◆</span>
         <div>
           <div class="name">{{ a?.name || '无 agent' }}</div>
-          <div class="sub faint">{{ s?.gameplay.biome || '未知群系' }} · {{ s?.gameplay.dimension || '-' }}</div>
+          <div class="sub faint">{{ g?.biome || '未知群系' }} · {{ g?.dimension || '-' }}</div>
         </div>
       </div>
       <span class="badge" :class="inGame ? 'ok' : 'bad'">{{ inGame ? '在线' : '离线' }}</span>
@@ -53,12 +53,12 @@ function fmt(v: any) { return v === undefined || v === null || v === '' ? '-' : 
       <div class="bar">
         <span class="k">❤</span>
         <div class="track"><i class="fill hp" :style="{ width: healthPct + '%' }" /></div>
-        <span class="v num">{{ fmt(s?.gameplay.health) }}</span>
+        <span class="v num">{{ fmt(g?.health) }}</span>
       </div>
       <div class="bar">
         <span class="k">⛁</span>
         <div class="track"><i class="fill food" :style="{ width: hungerPct + '%' }" /></div>
-        <span class="v num">{{ fmt(s?.gameplay.hunger) }}</span>
+        <span class="v num">{{ fmt(g?.hunger) }}</span>
       </div>
     </div>
 
@@ -72,10 +72,10 @@ function fmt(v: any) { return v === undefined || v === null || v === '' ? '-' : 
       <dt>朝向</dt>
       <dd>{{ s?.facing?.text || '-' }}</dd>
       <dt>天气/时间</dt>
-      <dd>{{ fmt(s?.gameplay.weather) }} · {{ fmt(s?.gameplay.timeLabel) }}</dd>
+      <dd>{{ fmt(g?.weather) }} · {{ fmt(g?.timeLabel) }}</dd>
       <dt>附近</dt>
       <dd>
-        <span v-if="s?.nearby.humanPlayers.length">{{ s.nearby.humanPlayers.join(', ') }}</span>
+        <span v-if="(s?.nearby?.humanPlayers ?? []).length">{{ (s!.nearby!.humanPlayers ?? []).join(', ') }}</span>
         <span v-else class="faint">无玩家</span>
       </dd>
     </dl>

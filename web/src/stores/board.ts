@@ -66,7 +66,39 @@ export function canCancel(j: Job): boolean {
   return !TERMINAL.has(j.state)
 }
 
+/**
+ * ★ WEB-05（中）：`refreshBoard` 要**请求代号**，`board:changed` 要**防抖**。
+ *
+ * 缺陷原貌（与 `world.ts` 七处 RACE-GUARD 口径不一致）：
+ *   · `socket.on('board:changed')` 里直接 `void refreshBoard()` —— 调度器高频改单时
+ *     每条变更都发一次 `board:list`（服务端与面板都在做无谓的活）；
+ *   · `refreshBoard` 没有代号：两次请求乱序返回时，**旧的那份会把新的盖掉**
+ *     （界面上看到的是"取消的单又回来了"）；
+ *   · `board.loading` 忙时直接 `return` ⇒ 那条 changed 被**丢掉**，列表一直停在旧状态。
+ *
+ * 修法：① 500ms 尾随防抖（`scheduleRefresh`）；② `boardSeq` 代号，只有最新一代能写回；
+ *   ③ 忙时不丢事件，改标 `dirty`，本轮请求结束后自动补一次。
+ */
+let boardSeq = 0
+let debounceTimer: ReturnType<typeof setTimeout> | null = null
+/** 忙的时候有没有改单事件被压下来（结束后补一次，别丢）。 */
+let dirtyWhileLoading = false
+
+const DEBOUNCE_MS = 500
+
+/** 防抖刷新（`board:changed` 与视图里的手动刷新都走这里）。 */
+export function scheduleRefresh(delayMs = DEBOUNCE_MS): void {
+  if (debounceTimer) clearTimeout(debounceTimer)
+  debounceTimer = setTimeout(() => {
+    debounceTimer = null
+    void refreshBoard()
+  }, Math.max(0, delayMs))
+}
+
 export async function refreshBoard(): Promise<void> {
+  // ★ 忙时标 dirty：结束之后补一次（不再像原来那样把 changed 直接丢掉）
+  if (board.loading) { dirtyWhileLoading = true; return }
+  const seq = ++boardSeq
   board.loading = true
   board.error = ''
   try {
@@ -75,12 +107,19 @@ export async function refreshBoard(): Promise<void> {
       openOnly: board.openOnly,
       limit: 200,
     })
+    if (seq !== boardSeq) return // RACE-GUARD board：旧回执到达 ⇒ 丢弃（不覆盖新列表）
     if (!r?.ok) { board.error = r?.reason || '读取任务板失败'; return }
     board.jobs = Array.isArray(r.jobs) ? r.jobs : []
   } catch (e: any) {
+    if (seq !== boardSeq) return
     board.error = '读取任务板失败：' + (e?.message || String(e))
   } finally {
-    board.loading = false
+    if (seq === boardSeq) board.loading = false
+    // 忙期间压下来的变更：补一次（排在同一次宏任务之后，避免自旋）
+    if (dirtyWhileLoading && seq === boardSeq) {
+      dirtyWhileLoading = false
+      scheduleRefresh(0)
+    }
   }
 }
 
@@ -129,8 +168,9 @@ export function initBoard() {
   if (inited) return
   inited = true
   // 板变化时自动刷新（只刷新"正在看板"的页面由 view 自己控制，这里只登记监听）
+  // ★ WEB-05：**防抖** + 忙时补一次（原来是无防抖直调，且 loading 期间直接丢弃事件）
   socket.on('board:changed', () => {
-    if (!board.watching || board.loading) return
-    void refreshBoard()
+    if (!board.watching) return
+    scheduleRefresh()
   })
 }

@@ -3,7 +3,7 @@ import { computed, ref, onMounted, watch, nextTick } from 'vue'
 import { store, currentState, currentAgent, retrySubscribe } from '../stores/agents'
 import { humanize } from '../api/humanize'
 import {
-  diag, pullEvents, clearEvents, fetchTaskState, fetchMemory, eventTone, eventDetail,
+  diag, pullEvents, clearEvents, fetchTaskState, fetchMemory, eventTone,
 } from '../stores/diag'
 
 type Tab = 'events' | 'task' | 'memory' | 'state' | 'output'
@@ -22,7 +22,8 @@ const filteredEvents = computed(() => {
   const q = diag.filter.trim().toLowerCase()
   const list = [...diag.events].reverse()
   if (!q) return list
-  return list.filter(e => (e.type + ' ' + eventDetail(e)).toLowerCase().includes(q))
+  // ★ WEB-18：用落库时预计算的 `detail`（不再每帧对每行现算 eventDetail）
+  return list.filter(e => (e.type + ' ' + (e.detail ?? '')).toLowerCase().includes(q))
 })
 
 const listEl = ref<HTMLElement | null>(null)
@@ -32,14 +33,35 @@ function time(ts: number) {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`
 }
 
+/**
+ * ★ WEB-18（低）：`copy()` 原来**没有 catch**。
+ *
+ * 缺陷原貌：`await navigator.clipboard?.writeText(text)` —— 在非安全上下文（http + 非 localhost）、
+ *   权限被拒（用户点了"不允许"）、或浏览器不支持时都会**抛异常**。
+ *   由于是裸 await 且调用点在模板里，结果是：未处理的 Promise 拒绝 + 按钮点了**毫无反应**，
+ *   用户只能反复点（以为是自己没点中）。
+ *
+ * 修法：包 try/catch，并把结果如实说给用户（复制成功/失败+原因/内容为空）。
+ */
+const copyMsg = ref('')
+
 async function copy() {
+  copyMsg.value = ''
   const text =
     tab.value === 'events' ? filteredEvents.value.map(e => JSON.stringify(e)).join('\n')
     : tab.value === 'task' ? JSON.stringify(diag.taskState, null, 2)
     : tab.value === 'memory' ? (diag.memory?.memory || '')
     : tab.value === 'state' ? stateJson.value
     : output.value.map(o => o.text).join('\n')
-  await navigator.clipboard?.writeText(text)
+  if (!text) { copyMsg.value = '这里没有可复制的内容'; return }
+  if (!navigator.clipboard) { copyMsg.value = '这个浏览器不允许剪贴板写入（需要 https 或 localhost）'; return }
+  try {
+    await navigator.clipboard.writeText(text)
+    copyMsg.value = '已复制到剪贴板'
+  } catch (e: any) {
+    copyMsg.value = '复制失败：' + (e?.message || String(e)) + '（可手动选中文本复制）'
+  }
+  setTimeout(() => { copyMsg.value = '' }, 4000)
 }
 
 watch(tab, (t) => {
@@ -73,6 +95,8 @@ onMounted(() => {
       <button v-if="!store.subscribed" @click="retrySubscribe()">重试订阅</button>
       <span class="faint small">{{ currentAgent?.name || '-' }}</span>
       <button @click="copy">复制</button>
+      <!-- ★ WEB-18：复制的结果必须可见（成功/失败/无可复制内容），别让人反复点 -->
+      <span v-if="copyMsg" class="small" :class="/^已复制/.test(copyMsg) ? 'faint' : 'bad'" role="status">{{ copyMsg }}</span>
     </div>
 
     <!-- 事件流 -->
@@ -91,7 +115,7 @@ onMounted(() => {
           <span class="seq faint num">#{{ e.seq }}</span>
           <span class="t faint num">{{ time(e.ts) }}</span>
           <span class="type">{{ e.type }}</span>
-          <span class="detail">{{ eventDetail(e) }}</span>
+          <span class="detail">{{ e.detail ?? '' }}</span>
         </div>
         <div v-if="!filteredEvents.length" class="faint empty">
           还没有事件。让她动起来（发个「砍 8 个木头」或在游戏里叫她），导航层的 dig / plan-fail /

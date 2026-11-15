@@ -53,7 +53,7 @@ const visitorText = computed(() => {
 
     <div v-if="federationView.phase === 'ok'" class="msg" :class="federationView.visitorWired === false ? 'warn' : 'dim'">
       {{ visitorText }}<template v-if="federationView.visitorWired === false">
-        —— 访问凭证（`visit_grants`）已经能签发/作废/列出，但**核销与"这条连接是谁"的映射还没接**，
+        —— 访问凭证（`visit_grants`）已经能签发/作废/列出，但<b>核销与「这条连接是谁」的映射还没接</b>，
         所以真跨机串门仍不可用（federation.md §9）。
       </template>
     </div>
@@ -157,7 +157,7 @@ const visitorText = computed(() => {
 
     <p class="hint faint">
       只读：本页不签发/不核销/不作废凭证（那些是写操作，只在面板的联邦操作入口里做）。
-      **token 永远不会出现在这里**：服务端回执走的是白名单字段（grantId/hostId/guestId/*At/maxUses/usedCount/note），
+      <b>token 永远不会出现在这里</b>：服务端回执走的是白名单字段（grantId/hostId/guestId/*At/maxUses/usedCount/note），
       库里也只存 `sha256(token)`；签发的那一次回执才带明文 token，且只给发起方看一次。
     </p>
   </div>

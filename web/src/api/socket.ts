@@ -3,7 +3,16 @@ import { io, type Socket } from 'socket.io-client'
 //   web/scripts/ack-offline-unit.mjs）。这里只是薄封装，导出的名字/错误类型/超时口径都不许变。
 //   ack-core.mjs 没有 .d.ts（本仓红线：不新增依赖；tsconfig 也没开 allowJs），所以这一行要忽略类型：
 // @ts-ignore -- 纯 JS 模块，无类型声明；返回/错误形状在本文件的 RequestError 处统一约束
-import { createAckRequest as createAckRequestCore } from './ack-core.mjs'
+import { createAckRequest as createAckRequestCore, makeRequestId as makeRequestIdCore } from './ack-core.mjs'
+
+/**
+ * ★ SEC-07：生成幂等键（`crypto.randomUUID()`，老环境回退成时间戳+随机）。
+ * 约定见 `ack-core.mjs` 的 SEC-07 段与 `docs/audit-r11/fix-web-rest.md`：
+ * **控制面（有副作用）事件带 requestId，只读事件不带**；重试必须复用同一个 id。
+ */
+export function makeRequestId(): string {
+  return String(makeRequestIdCore())
+}
 
 // 整页只允许一条连接：mindserver 按 socket 计数，重复 listen-to-agents 会重复起计时器。
 // dev 走 vite proxy，prod 与页面同源，两种模式都不需要写死端口。
@@ -160,7 +169,7 @@ export type ControlErrorCode =
 
 export type ControlResult =
   | { ok: true; [key: string]: any }
-  | { ok: false; code: ControlErrorCode; message: string; retryAfterMs?: number }
+  | { ok: false; code: ControlErrorCode; message: string; retryAfterMs?: number; requestId?: string }
 
 /** 服务端 ack 只有 `{ok:true}`（可带字段）和 `{ok:false, code, message}` 两种形状。 */
 const CONTROL_ACK_TIMEOUT_MS = 8000
@@ -180,17 +189,65 @@ function normalizeControlResult(res: any): ControlResult {
 }
 
 /**
+ * ★ SEC-07：**哪些控制事件带 requestId**（与服务端 t10 的 `Map<requestId, ack>` 严格对应）。
+ *
+ * 为什么不是"所有 emitControl 都带"：多带一个参数会改变服务端处理器的参数个数
+ * （`(…args, callback)` 里 callback 的位次往后挪一位）。只在**服务端已经登记幂等**的事件上带，
+ * 其余保持原样 —— 这样任何一侧漏改都只是"没有幂等"，而不是"回调收错参数"。
+ *
+ * 服务端（t10 control-plane）必须为这张表里的事件认第四个/第三个参数 `{ requestId }`：
+ *   `emit(event, ...args, { requestId }, ackCallback)` —— **ack 回调永远最后一位**。
+ */
+const IDEMPOTENT_CONTROL_EVENTS = new Set([
+  'start-agent',
+  'stop-agent',
+  'restart-agent',
+  'destroy-agent',
+])
+
+/** 这个事件是否走幂等通道（导出让调用方/测试断言用）。 */
+export function isIdempotentControlEvent(event: string): boolean {
+  return IDEMPOTENT_CONTROL_EVENTS.has(event)
+}
+
+/**
  * 发一个**有副作用**的事件（启停/重启/销毁 agent、给游戏发指令…），等 ack 才 resolve。
  *
  * 断线立即 `OFFLINE`（不发，见 WEB-001）；发出去 8 秒没回执只能报 `UNKNOWN_RESULT` ——
  * 调用方必须把结果如实显示给用户，且不许把"结果未知"当成确定失败去自动重试。
+ *
+ * ★ SEC-07：**幂等事件**（见 `IDEMPOTENT_CONTROL_EVENTS`）每次调用带一个 `requestId`，
+ * 失败结果里把它带回来；调用方要重试时用 `emitControlWithId(event, requestId, ...args)`
+ * **复用同一个 id** —— 服务端按 id 回放上次 ack，副作用不会执行第二次。
+ * 非幂等事件（如 `send-message`）保持原来的参数形状不变。
  */
 export function emitControl(event: string, ...args: any[]): Promise<ControlResult> {
+  if (!IDEMPOTENT_CONTROL_EVENTS.has(event)) {
+    return emitControlRaw(event, '', ...args)
+  }
+  return emitControlRaw(event, makeRequestId(), ...args)
+}
+
+/** 带**指定** requestId 的控制事件（重试专用，强制走幂等通道）。 */
+export function emitControlWithId(
+  event: string,
+  requestId: string,
+  ...args: any[]
+): Promise<ControlResult> {
+  return emitControlRaw(event, String(requestId || makeRequestId()), ...args)
+}
+
+/**
+ * 实际发送：`rid` 为空 ⇒ 保持历史参数形状（不带 meta）；
+ * 非空 ⇒ `emit(event, ...args, { requestId: rid }, ackCallback)`。
+ */
+function emitControlRaw(event: string, rid: string, ...args: any[]): Promise<ControlResult> {
   if (!socket.connected) {
     return Promise.resolve({
       ok: false,
       code: 'OFFLINE',
       message: '未连接到 mindserver，这条操作没有发出去：' + event,
+      ...(rid ? { requestId: rid } : {}),
     })
   }
   return new Promise((resolve) => {
@@ -200,13 +257,19 @@ export function emitControl(event: string, ...args: any[]): Promise<ControlResul
       if (done) return
       done = true
       if (timer) clearTimeout(timer)
-      resolve(r)
+      // 失败也把 id 带回去：调用方要重试就复用它（成功的回执没有重试需求）
+      resolve(r.ok || !rid ? r : { ...r, requestId: rid })
     }
     timer = setTimeout(() => {
       finish({ ok: false, code: 'UNKNOWN_RESULT', message: '已发出但没收到回执，结果未知' })
     }, CONTROL_ACK_TIMEOUT_MS)
     try {
-      ;(socket as any).emit(event, ...args, (res: any) => finish(normalizeControlResult(res)))
+      if (rid) {
+        // ★ SEC-07 约定：`emit(event, ...args, { requestId }, ackCallback)` —— ack 永远最后一位
+        ;(socket as any).emit(event, ...args, { requestId: rid }, (res: any) => finish(normalizeControlResult(res)))
+      } else {
+        ;(socket as any).emit(event, ...args, (res: any) => finish(normalizeControlResult(res)))
+      }
     } catch (e: any) {
       finish({ ok: false, code: 'OFFLINE', message: '发送失败：' + (e?.message || String(e)) })
     }

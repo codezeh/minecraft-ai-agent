@@ -58,8 +58,11 @@
     备份根目录，默认 <repo>/backups。
 
 .PARAMETER Keep
-    保留最近多少个 world-* 备份。不传则取 `config/backup.json` 的 `keep`（缺省 7）。
-    0 表示不清理。只清理**含 manifest.json** 的目录。
+    保留最近多少个 world-* 备份，合法区间 **1-365**。不传则取 `config/backup.json` 的 `keep`（缺省 7）。
+    ★ OPS-05（2026-11-15）：**0 已不再是合法值**。旧版本的 `keep=0` 校验通过、但保留策略写的是
+      `if ($Keep -gt 0)` ⇒ 真实效果是「**永不清理**」，与 `0` 的字面含义正好相反（配置里写着 0 就是
+      假证据）。现在 0 会在读取侧被判为非法（config）或在参数绑定处直接报错（命令行），
+      想只留很少几份就写 1。只清理**含 manifest.json** 的目录。
 
 .PARAMETER Mode
     Cold（默认，推荐）：服务端在跑就拒绝。Hot：需要 -Force，预期失败但保证 save-on。
@@ -104,7 +107,8 @@
 [CmdletBinding()]
 param(
     [string]$OutDir,
-    [int]$Keep = 7,
+    # ★ OPS-05：0 不再合法（它以前的真实语义是"永不清理"）。想只留 1 份请写 1。
+    [ValidateRange(1, 365)][int]$Keep = 7,
     [ValidateSet('Cold', 'Hot')][string]$Mode = 'Cold',
     [switch]$Force,
     [switch]$KeepPartial,
@@ -178,6 +182,12 @@ if ($ExcludeSecrets -and $IncludeSecrets) {
     Write-Host 'FAIL -ExcludeSecrets 与 -IncludeSecrets 互斥，请只留一个（不带任何就是按 config/backup.json）。' -ForegroundColor Red
     exit 1
 }
+# ★ SEC-04：`-ExcludeSecrets:$false` 也是"放宽口令脱敏"，但它读起来像"关掉脱敏开关"，
+#   与 `-IncludeSecrets` 的表达力完全不在同一档。为了只留一个意图通道，这条也拒绝。
+if ($PSBoundParameters.ContainsKey('ExcludeSecrets') -and -not $ExcludeSecrets -and -not $IncludeSecrets) {
+    Write-Host 'FAIL -ExcludeSecrets:$false 不是"要带明文口令"的写法，请改用 -IncludeSecrets（意图明确、manifest 会记来源）。' -ForegroundColor Red
+    exit 1
+}
 $secretsSource = 'config/backup.json'
 if ($IncludeSecrets) {
     $ExcludeSecrets = $false
@@ -187,6 +197,20 @@ elseif ($PSBoundParameters.ContainsKey('ExcludeSecrets')) {
     $secretsSource = $(if ($ExcludeSecrets) { '命令行 -ExcludeSecrets' } else { '命令行 -ExcludeSecrets:$false' })
 }
 else {
+    # ★ SEC-04（2026-11-15）：配置文件**只准更严**。任何来自 config/backup.json 的
+    #   "放宽口令脱敏"请求（`excludeSecrets: false`）一律**拒绝执行**，而不是照做：
+    #   改一行 JSON 就能让下一次自动备份把明文 rcon.password 打进 backups/（而 backups/
+    #   对 Authenticated Users 可写可读），这是一条**不需要管理员**的提权链。
+    #   要带明文口令只有一个入口：命令行显式 `-IncludeSecrets`（人在场、有意图、会留痕）。
+    if ($backupCfg.secretsRelaxRequested -and -not $PSBoundParameters.ContainsKey('ExcludeSecrets')) {
+        Write-Fail '拒绝执行：config/backup.json 里的 excludeSecrets=false 不被接受（配置文件只允许"更严"的方向）。'
+        Write-Host '     为什么：配置可被本机任意用户改写，允许它放宽口令脱敏 = 任何人都能让下一次自动备份' -ForegroundColor Yellow
+        Write-Host '             把 server.properties 的明文 RCON 口令打进 backups/（那里对本机用户可读）。' -ForegroundColor Yellow
+        Write-Host '     修法（二选一）：' -ForegroundColor Cyan
+        Write-Host '       · 把 config/backup.json 的 excludeSecrets 改回 true（推荐）；' -ForegroundColor Cyan
+        Write-Host '       · 确实要带明文口令：命令行显式加 -IncludeSecrets（本次是人工操作、会记录在 manifest.secretsPolicy）。' -ForegroundColor Cyan
+        exit 1
+    }
     $ExcludeSecrets = [bool]$backupCfg.excludeSecrets
 }
 
@@ -226,6 +250,24 @@ function Get-FileSha256Shared([string]$Path) {
     } finally { $sha.Dispose() }
 }
 
+# ★ PERF-11（2026-11-15）：把"边复制边算哈希"做成一个函数 —— 同一份字节**只读一遍**。
+#   以前 SQLite 快照与抽样条目各要一次额外的全量读（Get-FileSha256Shared / Get-FileHash）。
+#   现在写入 zip 的那一趟顺手算出来，哈希值直接进 manifest。
+function Copy-StreamHashed($In, $Out) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $buf = New-Object byte[] (64 * 1024)
+        while ($true) {
+            $n = $In.Read($buf, 0, $buf.Length)
+            if ($n -le 0) { break }
+            [void]$sha.TransformBlock($buf, 0, $n, $null, 0)
+            $Out.Write($buf, 0, $n)
+        }
+        [void]$sha.TransformFinalBlock((New-Object byte[] 0), 0, 0)
+        return (($sha.Hash | ForEach-Object { $_.ToString('x2') }) -join '')
+    } finally { $sha.Dispose() }
+}
+
 function Test-PathLocked([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { return $false }
     try {
@@ -233,6 +275,24 @@ function Test-PathLocked([string]$Path) {
         $fs.Dispose()
         return $false
     } catch { return $true }
+}
+
+# ★ OPS-06（2026-11-15）：备份与存档**同盘**，写满时最先受害的是 Minecraft 存档；
+#   而"保留策略到底删没删"以前没有任何判据。取剩余空间只有这一处实现。
+function Get-FreeSpaceBytes([string]$Path) {
+    try {
+        $full = (Resolve-Path -LiteralPath $Path).Path
+        $vol = [System.IO.Path]::GetPathRoot($full)
+        $di = New-Object System.IO.DriveInfo($vol)
+        return [int64]$di.AvailableFreeSpace
+    } catch { return [int64](-1) }
+}
+
+function Format-Bytes([int64]$n) {
+    if ($n -lt 0) { return '未知' }
+    if ($n -ge 1GB) { return ('{0:N2} GB' -f ($n / 1GB)) }
+    if ($n -ge 1MB) { return ('{0:N1} MB' -f ($n / 1MB)) }
+    return ('{0:N0} KB' -f ($n / 1KB))
 }
 
 function Get-WorldEvidence {
@@ -410,7 +470,10 @@ function New-SqliteSnapshot {
         method      = 'VACUUM INTO'
         dest        = $DestDb
         bytes       = [int64](Get-Item -LiteralPath $DestDb).Length
-        sha256      = (Get-FileSha256Shared $DestDb)
+        # ★ PERF-11：这里**不再**算 sha256（那是额外一次全量读）。哈希在把这份快照
+        #   写进 zip 的那一趟顺带算出来（New-WorldZip 的 ReplaceHashes），
+        #   由调用方回填到 manifest 的 databases 元数据里。没回填 = 备份没走完（manifest 也没写）。
+        sha256      = $null
         userVersion = [int64]$q.userVersion
         tables      = $tbl
         integrity   = [string]$q.integrity
@@ -429,6 +492,32 @@ function New-WorldZip {
 
     Add-Type -AssemblyName System.IO.Compression -ErrorAction SilentlyContinue
     Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+
+    # ★ PERF-11：抽样清单（"证据少一点、但每个字节只读一遍"）。
+    #   默认校验（verify-world-backup.ps1 不加 -Deep）只比这几条的 SHA256；
+    #   要逐字节校验整包时加 -Deep（那时才做整包哈希 + 逐条目哈希）。
+    #   抽样规则是确定的（不是随机）：level.dat → server.properties → 第一个 ≤8MB 的普通文件，
+    #   最多 3 条 —— 这样"同一份备份每次算出来的 sampleHashes 都一样"，可复核。
+    $sampleRels = New-Object System.Collections.Generic.List[string]
+    # 注意：这里**不要**出现服务端发行版的关键字（本仓 ops-regression.mjs 会断言 backup-world.ps1
+    # 不按发行版字样匹配 java；同一份源码扫描也会被这些字样误伤）。
+    $samplePriority = @('level.dat', 'server.properties', 'usercache.json')
+    foreach ($want in $samplePriority) {
+        if ($sampleRels.Count -ge 3) { break }
+        foreach ($f in $Files) {
+            if ($f.Rel -eq $want -and -not $Replace.ContainsKey($f.Rel)) { $sampleRels.Add($f.Rel); break }
+        }
+    }
+    if ($sampleRels.Count -eq 0) {
+        foreach ($f in $Files) {
+            if ($Replace.ContainsKey($f.Rel)) { continue }
+            if ($f.Size -le 0 -or $f.Size -gt 8MB) { continue }
+            $sampleRels.Add($f.Rel); break
+        }
+    }
+
+    $sampleHashes = New-Object System.Collections.Generic.List[object]
+    $replaceHashes = @{}
 
     $fs = [System.IO.File]::Open($ZipPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
     $zip = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create)
@@ -456,9 +545,18 @@ function New-WorldZip {
             #   必须同步 scripts/lib/zip_layout.ps1 与 restore-drill 的落位断言（R8 #3）。
             $entry = $zip.CreateEntry("$Leaf/$($f.Rel)", [System.IO.Compression.CompressionLevel]::Optimal)
             $entryStream = $entry.Open()
+            $wantHash = $sampleRels.Contains($f.Rel)
             try {
                 $in = [System.IO.File]::Open($f.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-                try { $in.CopyTo($entryStream) } finally { $in.Dispose() }
+                try {
+                    if ($wantHash) {
+                        # 同一次读：写进 zip + 算出 sha256（PERF-11：不再为哈希再读一遍）
+                        $h = Copy-StreamHashed $in $entryStream
+                        $sampleHashes.Add([ordered]@{ name = "$Leaf/$($f.Rel)"; bytes = [int64]$f.Size; sha256 = $h })
+                    } else {
+                        $in.CopyTo($entryStream)
+                    }
+                } finally { $in.Dispose() }
             } finally { $entryStream.Dispose() }
             $written++
             if ($written % 300 -eq 0) { Write-Info "… 已写入 $written 个条目" }
@@ -469,7 +567,11 @@ function New-WorldZip {
             $entryStream = $entry.Open()
             try {
                 $in = [System.IO.File]::Open($src, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
-                try { $in.CopyTo($entryStream) } finally { $in.Dispose() }
+                try {
+                    # ★ PERF-11：快照（board.sqlite / database.db）的 sha256 在这一趟算出来，
+                    #   不再走 New-SqliteSnapshot 里的 Get-FileSha256Shared（那是额外一次全量读）。
+                    $replaceHashes[$rel] = Copy-StreamHashed $in $entryStream
+                } finally { $in.Dispose() }
             } finally { $entryStream.Dispose() }
             $written++
         }
@@ -477,7 +579,13 @@ function New-WorldZip {
         try { $zip.Dispose() } catch { }
         try { $fs.Dispose() } catch { }
     }
-    return [pscustomobject]@{ FileCount = $written; ExcludedCount = $excluded; ExclusionReasons = $reasons }
+    return [pscustomobject]@{
+        FileCount        = $written
+        ExcludedCount    = $excluded
+        ExclusionReasons = $reasons
+        SampleHashes     = $sampleHashes.ToArray()
+        ReplaceHashes    = $replaceHashes
+    }
 }
 
 function Get-ZipInventory {
@@ -596,6 +704,43 @@ $final = Join-Path $outFull $finalName
 if (Test-Path -LiteralPath $final) {
     Write-Fail "目标目录已存在：$final（请稍后重试，避免覆盖）"
     exit 1
+}
+
+# ── 磁盘剩余空间预检（★ OPS-06）───────────────────────────────────────
+# 判据：上一次备份的体积 × 1.5（压缩率与增量都会让它波动，留 50% 余量）。
+# 空间不足**不静默继续**：WARN + 记 backup-auto.log，因为失败的压缩会留下半成品，
+# 而写满的目标盘会连带把 Minecraft 存档写坏（备份与存档同盘）。
+$freeBytes = Get-FreeSpaceBytes $outFull
+$prevBackupBytes = [int64]0
+$prevBackupName = ''
+try {
+    $prevDir = @(Get-ChildItem -LiteralPath $outFull -Directory -Filter 'world-*' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notlike '*.partial' -and (Test-Path (Join-Path $_.FullName 'manifest.json')) } |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1)
+    if ($prevDir.Count -gt 0) {
+        $prevBackupName = $prevDir[0].Name
+        $prevBackupBytes = [int64](@(Get-ChildItem -LiteralPath $prevDir[0].FullName -Recurse -File -Force -ErrorAction SilentlyContinue) |
+                Measure-Object -Property Length -Sum).Sum
+    }
+} catch { $prevBackupBytes = [int64]0 }
+
+if ($freeBytes -ge 0) {
+    Write-Info ("剩余空间：{0}（{1}）" -f (Format-Bytes $freeBytes), $outFull)
+    if ($prevBackupBytes -gt 0) {
+        $needBytes = [int64]($prevBackupBytes * 1.5)
+        if ($freeBytes -lt $needBytes) {
+            Write-Warn2 ("剩余空间可能不足：上一份备份 {0}（{1}），本次按 1.5 倍估算需要 {2}，实际只剩 {3}" -f `
+                    $prevBackupName, (Format-Bytes $prevBackupBytes), (Format-Bytes $needBytes), (Format-Bytes $freeBytes))
+            Write-Info '  继续执行，但压缩中途写满会留下 .partial（不会被当成备份）；建议先清理旧备份或换 -OutDir。'
+            if ($FromConfig) {
+                Write-BackupAutoLog -Root $root -Level 'WARN' -Message ("备份前剩余空间偏紧：需要约 {0}，只剩 {1}（上一份 {2}）" -f `
+                        (Format-Bytes $needBytes), (Format-Bytes $freeBytes), $prevBackupName)
+            }
+        }
+    }
+} else {
+    Write-Warn2 "读不到 $outFull 的剩余空间 —— 跳过空间预检（不阻止备份）"
 }
 
 Write-Step "备份目标：$final"
@@ -853,6 +998,18 @@ try {
 
     if ($targets.Count -eq 0) { throw '没找到任何要备份的目录/文件' }
 
+    # ★ OPS-06：源体积 vs 剩余空间的**硬**判据。压缩包不会大于原始字节，而 region/*.mca
+    #   的压缩率通常 50-70%；连原始字节的一半都放不下时没有任何成功可能 —— 与其压到一半
+    #   写满磁盘（半成品 + 目标盘写满连带伤存档），不如现在就说清楚。
+    if ($freeBytes -ge 0) {
+        $rawBytes = [int64]0
+        foreach ($t in $targets) { foreach ($f in $t.Files) { $rawBytes += [int64]$f.Size } }
+        if ($rawBytes -gt 0 -and $freeBytes -lt [int64]($rawBytes * 0.5)) {
+            throw ("剩余空间不足：源数据 {0}，按最乐观的 50% 压缩率也需要 {1}，实际只剩 {2} —— 先清理旧备份或换 -OutDir/加盘" -f `
+                    (Format-Bytes $rawBytes), (Format-Bytes ([int64]($rawBytes * 0.5))), (Format-Bytes $freeBytes))
+        }
+    }
+
     # ── 压缩 + 自检 ────────────────────────────────────────────────
     $entries = New-Object System.Collections.Generic.List[object]
 
@@ -864,6 +1021,17 @@ try {
 
         $zipPath = Join-Path $partial "$($t.Leaf).zip"
         $zipStat = New-WorldZip -Leaf $t.Leaf -ZipPath $zipPath -Files $t.Files -Replace $t.Replace
+
+        # ★ PERF-11：SQLite 快照的 sha256 是"写进 zip 那一趟"算出来的（不再单独读一遍），
+        #   这里把它回填进 manifest 的 databases 元数据 —— verify 的 -Deep 模式仍然拿它逐字节比对。
+        if ($zipStat.ReplaceHashes -and $zipStat.ReplaceHashes.Count -gt 0) {
+            foreach ($rel in @($zipStat.ReplaceHashes.Keys)) {
+                $fullKey = "$($t.Leaf)/$rel"
+                if ($t.Databases -and $t.Databases.Contains($fullKey)) {
+                    $t.Databases[$fullKey]['sha256'] = [string]$zipStat.ReplaceHashes[$rel]
+                }
+            }
+        }
 
         # 复制期间零变更（快照与源目录必须同一时刻）
         $postMap = @{}
@@ -926,6 +1094,9 @@ try {
             inventoryDigest        = $inv.InventoryDigest
             counts                 = $counts
             databases              = $t.Databases
+            # ★ PERF-11：抽样哈希（默认校验只比这几条；-Deep 才做整包/逐条目全量）。
+            #   这些值是"写 zip 那一趟"顺手算的，没有为它们多读一遍源文件。
+            sampleHashes           = @($zipStat.SampleHashes)
             # ★ R8 #6：多存档时"当前世界那一份板库"是哪条路径。恢复/校验直接读它，
             #   不再靠猜（旧备份没有这个字段 ⇒ 回退到"唯一候选"逻辑，仍然可校验）。
             boardCurrent           = $(if ($t.PSObject.Properties['BoardCurrent']) { $t.BoardCurrent } else { $null })
@@ -1074,14 +1245,48 @@ try {
 if ($exitCode -ne 0) { exit $exitCode }
 
 # ── 保留策略（只清理本脚本产出的目录：必须含 manifest.json）──────────
+# ★ OPS-05：$Keep 现在恒 >= 1（config 侧与参数侧都拒绝 0），所以这段总是会执行。
+#   ★ OPS-06（2026-11-15）：以前是
+#       Write-Info "清理旧备份：..."  然后 Remove-Item ... -ErrorAction SilentlyContinue
+#   —— 删除失败被静默吞掉，日志却照样打印"清理旧备份"，于是"保留策略看起来生效了"
+#   而 backups/ 只增不减，唯一的判据（屏幕上那行字）还是错的。现在：
+#     · 去掉 SilentlyContinue，逐条 try/catch；
+#     · 删除后**回读校验**（Test-Path），仍然存在 ⇒ 计入失败；
+#     · 有任何一条失败 ⇒ 记 ERROR 到 backup-auto.log 并且**退出码非 0**（不假装成功）。
+$pruneFailed = 0
+$pruneDone = 0
 if ($Keep -gt 0) {
     $olds = @(Get-ChildItem $outFull -Directory -Filter 'world-*' |
             Where-Object { $_.Name -notlike '*.partial' -and (Test-Path (Join-Path $_.FullName 'manifest.json')) } |
             Sort-Object LastWriteTime -Descending |
             Select-Object -Skip $Keep)
     foreach ($d in $olds) {
-        Write-Info "清理旧备份：$($d.Name)"
-        Remove-Item $d.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        $err = $null
+        try {
+            Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop
+        } catch {
+            $err = $_.Exception.Message
+        }
+        # 回读校验：不管 Remove-Item 报没报错，都以"它还在不在"为准
+        if (Test-Path -LiteralPath $d.FullName) {
+            $pruneFailed++
+            $why = $(if ($err) { $err } else { 'Remove-Item 没有报错，但目录仍然存在' })
+            Write-Warn2 "清理旧备份失败：$($d.Name) —— $why"
+            Write-Info '  （常见原因：文件被占用/只读/被安全软件锁定；目录会继续占空间）'
+        } else {
+            $pruneDone++
+            Write-Info "清理旧备份：$($d.Name)"
+        }
+    }
+    if ($olds.Count -gt 0) {
+        Write-Info ("保留策略：keep={0}，清理成功 {1} 份、失败 {2} 份" -f $Keep, $pruneDone, $pruneFailed)
+    }
+    if ($pruneFailed -gt 0) {
+        Write-Fail ("保留策略未完全生效：{0} 份旧备份删不掉（backups/ 会继续增长到磁盘满）" -f $pruneFailed)
+        if ($FromConfig) {
+            Write-BackupAutoLog -Root $root -Level 'ERROR' -Message ("保留策略失败：{0} 份旧备份删除后仍然存在（keep={1}）—— backups/ 会继续增长" -f $pruneFailed, $Keep)
+        }
+        exit 1
     }
 }
 

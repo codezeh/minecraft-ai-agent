@@ -6,7 +6,21 @@ export interface AgentEvent {
   seq: number
   ts: number
   type: string
+  /**
+   * ★ WEB-18（低）：`eventDetail(e)` 的**预计算结果**（不是服务端字段）。
+   *   原来模板里每行每帧现算（`JSON.stringify` 对象字段），400 条事件 + 每秒重渲染时
+   *   是纯浪费，而且 `filteredEvents` 的文本搜索也要再算一遍。
+   *   现在落库时算一次，搜索/渲染都直接用。
+   */
+  detail?: string
   [k: string]: any
+}
+
+/** ★ WEB-18：落库前补上 `detail`（只算一次）。 */
+function decorateEvent(e: AgentEvent): AgentEvent {
+  if (!e || typeof e !== 'object') return e
+  if (typeof e.detail === 'string') return e
+  return { ...e, detail: eventDetail(e) }
 }
 
 export interface TaskState {
@@ -92,7 +106,7 @@ function addEvent(agentName: string, e: AgentEvent) {
   if (diag.paused) return
   // 视图还没对上当前 agent（例如刚切换、重拉还没回来）→ 先清掉别人的残留
   if (cur && eventsOwner !== cur) resetForAgent(cur)
-  diag.events.push(e)
+  diag.events.push(decorateEvent(e))
   if (cur) cursors.set(cur, Math.max(cursors.get(cur) ?? 0, e.seq))
   if (diag.events.length > MAX_EVENTS) diag.events.splice(0, diag.events.length - MAX_EVENTS)
 }
@@ -187,7 +201,10 @@ export async function pullEvents() {
   cursorBeyondServer = Number.isFinite(serverSeq) && since > serverSeq
   // R8-P2-11-RESTART-END
   if (cursorBeyondServer) {
-    console.warn(`[diag] ${owner} 的游标 ${since} 超出服务端已产生的最大 seq ${serverSeq}：判定为进程重启，重置游标并补拉`)
+    // ★ WEB-20：生产环境不许把调试信息直接打到 console（里面含 agent 名/seq 等运行态细节）。
+    if (import.meta.env.DEV) {
+      console.warn(`[diag] ${owner} 的游标 ${since} 超出服务端已产生的最大 seq ${serverSeq}：判定为进程重启，重置游标并补拉`)
+    }
     cursors.set(owner, 0)
     const retry = await ack<{ ok: boolean; events: AgentEvent[]; reason?: string; stats?: { seq?: number } }>(
       'get-events', owner, 0)
@@ -200,11 +217,13 @@ export async function pullEvents() {
 
   if (eventsOwner !== owner) resetForAgent(owner)
   for (const e of res.events || []) {
-    if (!diag.events.some(x => x.seq === e.seq)) diag.events.push(e)
+    if (!diag.events.some(x => x.seq === e.seq)) diag.events.push(decorateEvent(e))
     cursors.set(owner, Math.max(cursors.get(owner) ?? 0, Number(e?.seq) || 0))
   }
   diag.events.sort((x, y) => x.seq - y.seq)
   if (diag.events.length > MAX_EVENTS) diag.events.splice(0, diag.events.length - MAX_EVENTS)
+  // ★ WEB-18：补拉成功 ⇒ 清掉上一次的失败提示（原来只写不清，一条旧错误永久挂在工具栏上）
+  diag.lastError = ''
 }
 
 export async function clearEvents() {

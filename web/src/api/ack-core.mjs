@@ -41,6 +41,35 @@ export class AckError extends Error {
   }
 }
 
+/**
+ * ★ SEC-07（中）：**幂等键（requestId）** —— 破坏性 socket 事件的"超时后重试"不再重复执行。
+ *
+ * 缺陷原貌：控制面事件（start/stop/restart/destroy-agent、create-agent、send-message…）没有幂等键。
+ *   8 秒没等到 ack 时界面只能报"结果未知"；用户看到"结果未知"自然会**再点一次** ——
+ *   服务端如果第一次其实已经执行了，这一下就是**第二次执行**（重复 spawn / 重复销毁）。
+ *   这是"传输层不确定"直接升级成"业务层重复副作用"。
+ *
+ * 约定（**与 t10 control-plane 的服务端实现必须一字不差**，台账里也写死了）：
+ *   · 客户端为每个**有副作用**的请求生成 `requestId`（`crypto.randomUUID()`，回退见 `makeRequestId`）；
+ *   · 它作为**倒数第二个**参数发出：`emit(event, ...args, { requestId }, ackCallback)`；
+ *     —— ack 回调永远在最后一位，服务端既有签名 `(…args, cb)` 只需在参数表末尾多认一个 meta 对象；
+ *   · 服务端以 `Map<requestId, ack>` 缓存结果（TTL 5 分钟、容量上限），**重复即回放上次 ack**，
+ *     不再重新执行副作用；
+ *   · 客户端重试时**必须复用同一个 requestId**（`emitControlWithId`），这才叫幂等。
+ *   · 只读事件（`request` / `requestRead`）**不带** requestId —— 它们没有副作用，
+ *     而多塞一个参数会改变既有只读处理器的签名。
+ */
+
+/** 生成一个不透明幂等键（只要求"够随机、不重复"，服务端只当字符串键用）。 */
+export function makeRequestId() {
+  try {
+    const c = /** @type {any} */ (globalThis).crypto
+    if (c && typeof c.randomUUID === 'function') return String(c.randomUUID())
+  } catch { /* 老环境/被策略禁用：走下面的回退 */ }
+  const rnd = () => Math.random().toString(36).slice(2, 10)
+  return `rid-${Date.now().toString(36)}-${rnd()}-${rnd()}`
+}
+
 /** 错误工厂（不想 `new` 的调用方用这个；等价于 `new AckError(...)`）。 */
 export function ackError(code, event, message) {
   return new AckError(code, event, message)
@@ -57,9 +86,10 @@ export function ackError(code, event, message) {
  * @param {any[]} [opts.args] 事件参数（原样展开，回调由本函数追加）
  * @param {number} [opts.timeoutMs] 等回执的毫秒数
  * @param {{offline?: string, unknown?: string}} [opts.messages] 覆盖默认文案
+ * @param {string} [opts.requestId] ★ SEC-07：幂等键。传了就以 `{requestId}` 作为**倒数第二个**参数发出
  * @returns {Promise<T>}
  */
-export function createAckRequest({ isConnected, emit, event, args = [], timeoutMs, messages = {} } = {}) {
+export function createAckRequest({ isConnected, emit, event, args = [], timeoutMs, messages = {}, requestId = '' } = {}) {
   const connected = typeof isConnected === 'function' ? isConnected() === true : isConnected === true
   const offlineMessage = messages.offline || `未连接到 mindserver，请求未发送：${event}`
   const unknownMessage = messages.unknown || `请求已发出但没有回执，结果未知：${event}`
@@ -100,7 +130,10 @@ export function createAckRequest({ isConnected, emit, event, args = [], timeoutM
 
     try {
       // ★ 回调只认第一次：超时之后迟到的回执不能把已拒绝的 promise 再 resolve 一次。
-      emit(event, ...args, (res) => { finish(resolve, res) })
+      // ★ SEC-07：带 requestId 时多传一个 meta 参数（**倒数第二**，ack 回调仍在最后）。
+      //   服务端据此把 ack 记进 `Map<requestId, ack>`，重复请求直接回放，不再重新执行副作用。
+      const wireArgs = requestId ? [...args, { requestId }] : args
+      emit(event, ...wireArgs, (res) => { finish(resolve, res) })
     } catch {
       // emit 自己就抛了（socket 已销毁之类）⇒ 事件 100% 没发出去 ⇒ 按 OFFLINE 报，可安全重试。
       finish(reject, new AckError('OFFLINE', event, offlineMessage))

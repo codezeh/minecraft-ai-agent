@@ -114,7 +114,7 @@ const ledgerPhase = computed(() => {
 
       <div v-if="negativeItems.length" class="msg warn">
         ⚠ {{ negativeItems.length }} 种物品的预占超过了已知库存：服务端对账时会把这类列成警告，
-        但**不会**替你撤销别人的券（需要人工确认）。
+        但<b>不会</b>替你撤销别人的券（需要人工确认）。
       </div>
 
       <!-- ② 预占中：holder / qty / 到期 -->
@@ -186,7 +186,7 @@ const ledgerPhase = computed(() => {
               <option v-for="r in reasons" :key="r" :value="r">{{ r }}</option>
             </select>
             <span class="faint small">
-              账本只记**物理上真的动了**的数量（取用为负、对账修正为差额）；
+              账本只记<b>物理上真的动了</b>的数量（取用为负、对账修正为差额）；
               `reconcile` 那几行的 `delta` 就是账实差异。
             </span>
           </div>
@@ -214,10 +214,10 @@ const ledgerPhase = computed(() => {
     </div>
 
     <p class="hint faint">
-      两条必须知道的边界：① 共享库存**按存档**存（`inventory_*` 表没有 `team_id`），不是按队 ——
+      两条必须知道的边界：① 共享库存<b>按存档</b>存（`inventory_*` 表没有 `team_id`），不是按队 ——
       所以这一页统计的是整个存档的共享库，"队"只体现在容器坐标是否属于本队。
-      ② 真正的**账实差异**只能由客户端开箱上报后由 `inventory:reconcile` 写入；
-      面板没有开箱观测，**不会**替你对账（那会写进凭空造出来的差额）。
+      ② 真正的<b>账实差异</b>只能由客户端开箱上报后由 `inventory:reconcile` 写入；
+      面板没有开箱观测，<b>不会</b>替你对账（那会写进凭空造出来的差额）。
     </p>
   </div>
 </template>

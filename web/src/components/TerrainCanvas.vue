@@ -3,6 +3,7 @@ import { ref, onMounted, onBeforeUnmount, watch } from 'vue'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { TYPE_META } from '../api/types'
+import { createRenderLoop } from '../api/render-loop'
 
 const props = defineProps<{
   data: {
@@ -32,7 +33,6 @@ let mesh: THREE.InstancedMesh | null = null
 let failMesh: THREE.InstancedMesh | null = null
 let markerGroup: THREE.Group | null = null
 let resizeObs: ResizeObserver | null = null
-let raf = 0
 let fittedFor = ''
 
 const COLORS = new Map<number, THREE.Color>()
@@ -46,14 +46,29 @@ function isVisible(i: number): boolean {
   return true
 }
 
-/** 每列最上层（"只看最上层"模式）；一次遍历建表，避免每次点击 O(n²) */
-let topIndex: Map<string, number> | null = null
+/**
+ * 每列最上层（"只看最上层"模式）；一次遍历建表，避免每次点击 O(n²)
+ *
+ * ★ WEB-08 后半（captain 追加）：键从**字符串**改成**数值**。
+ *   原来 `d.x[i] + ',' + d.z[i]` 给**每个面**都拼一个临时字符串（几万面 = 几万个字符串 +
+ *   几万次哈希），建表与每次重建都要重来一遍。现在用整数键（见 `colKey`）：
+ *   零分配、哈希更快，且不会因为 `-0`/`12` 这类字符串化差异出现"同一列两个键"。
+ */
+const COL_BIAS = 33_554_432   // 2^25：把负坐标平移到非负
+const COL_BASE = 67_108_864   // 2^26：单轴跨度
+let topIndex: Map<number, number> | null = null
+
+/** (x,z) → 唯一整数键（|x|,|z| < 2^25；地形数据是玩家周围局部，远超安全范围）。 */
+function colKey(x: number, z: number): number {
+  return (Math.floor(x) + COL_BIAS) * COL_BASE + (Math.floor(z) + COL_BIAS)
+}
+
 function buildTopIndex() {
   topIndex = new Map()
   const d = props.data
   if (!d) return
   for (let i = 0; i < d.count; i++) {
-    const k = d.x[i] + ',' + d.z[i]
+    const k = colKey(d.x[i], d.z[i])
     const cur = topIndex.get(k)
     if (cur === undefined || d.y[i] > d.y[cur]) topIndex.set(k, i)
   }
@@ -70,13 +85,32 @@ function buildTopIndex() {
  * 修法：写入前先确保容量够；不够就**重建**（并释放旧的 geometry/material —— 见 WEB-005）。
  *   容量只增不减，避免"隐藏图层→再显示"时反复重建。
  */
+/**
+ * ★ WEB-20（低）：容量**不能塞进 three 对象的私有字段**。
+ *
+ * 缺陷原貌：`(next as any)._cap = …` / `(current as any)._cap` —— 把自定义字段挂到
+ *   three 的实例上。风险有两条：① three 版本升级后 `instanceMatrix.count` 与 `_cap`
+ *   可能不再同步（而代码恰好用 `_cap ?? instanceMatrix.count` 兜底，掩盖了不一致）；
+ *   ② 这个字段会随对象一起被到处传递/序列化，属"私有字段污染"。
+ *
+ * 修法：模块级 `WeakMap<InstancedMesh, number>` —— 生命周期跟对象走，垃圾回收自动清理，
+ *   不污染 three 对象，也不怕版本差异。
+ */
+const CAPACITY = new WeakMap<THREE.InstancedMesh, number>()
+
+/** ★ WEB-20 配套：容量只在 WeakMap 里，没有就退回 three 自己的 `instanceMatrix.count`。 */
+function capacityOf(m: THREE.InstancedMesh | null): number {
+  if (!m) return 0
+  return CAPACITY.get(m) ?? m.instanceMatrix?.count ?? 0
+}
+
 function ensureCapacity(
   current: THREE.InstancedMesh | null,
   needed: number,
   makeGeo: () => THREE.BufferGeometry,
   makeMat: () => THREE.Material,
 ): THREE.InstancedMesh {
-  const cap = (current as any)?._cap ?? current?.instanceMatrix?.count ?? 0
+  const cap = capacityOf(current)
   if (current && cap >= needed) return current
   if (current) {
     // ★ WEB-005：重建前把旧资源真的释放掉（不只是从场景移除）
@@ -87,7 +121,7 @@ function ensureCapacity(
   }
   const next = new THREE.InstancedMesh(makeGeo(), makeMat(), Math.max(1, needed))
   next.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
-  ;(next as any)._cap = Math.max(1, needed)
+  CAPACITY.set(next, Math.max(1, needed))   // ★ WEB-20：不再 `(next as any)._cap = …`
   next.count = 0
   scene?.add(next)
   return next
@@ -105,43 +139,82 @@ function refreshBounds(im: THREE.InstancedMesh) {
   im.computeBoundingBox?.()
 }
 
+/**
+ * ★ WEB-08 后半（captain 追加）：实例重建**分帧**，不再一口气阻塞主线程。
+ *
+ * 缺陷原貌：`rebuildInstances()` 在一个同步 `for` 里遍历**全部**面（几万～几十万），
+ *   每面做一次 `makeTranslation` + `setColorAt`。地形一大，这一帧就卡住主线程
+ *   （页面冻结、输入无响应、连 rAF 都掉），而且每次切图层/改高度范围都要再来一次。
+ *
+ * 修法：按 `REBUILD_CHUNK` 面一批，每批用 `setTimeout(…, 0)` 让出主线程，
+ *   批次之间可交互；每批结束请求一次渲染（看得见进度，而不是"一直白屏然后突然出现"）。
+ *   **代号 `rebuildToken`** 保证：新一轮重建开始时，上一轮的剩余批次自动作废
+ *   （否则会往新的 mesh 里写旧数据）。
+ */
+const REBUILD_CHUNK = 20_000
+let rebuildToken = 0
+/** 正在分帧重建中（诊断/断言用）。 */
+let rebuildPending = 0
+
 function rebuildInstances() {
   const d = props.data
   if (!mesh) return
-  if (!d) { mesh.count = 0; refreshBounds(mesh); return }   // ★ 无数据就把旧的清掉（别留上一张图）
-  mesh = ensureCapacity(
+  const token = ++rebuildToken
+  rebuildPending = 0
+  if (!d) {
+    mesh.count = 0
+    refreshBounds(mesh)
+    requestRender()
+    return
+  }
+  const target = ensureCapacity(
     mesh, d.count,
     () => new THREE.BoxGeometry(1, 1, 1),
     () => new THREE.MeshLambertMaterial({ color: 0xffffff }),
   )
+  mesh = target
 
   const m = new THREE.Matrix4()
   const color = new THREE.Color()
+  const span = Math.max(1, d.bbox.y1 - d.bbox.y0)
   let n = 0
+  let i = 0
 
-  for (let i = 0; i < d.count; i++) {
-    if (!isVisible(i)) continue
-    if (props.topOnly && topIndex) {
-      const k = d.x[i] + ',' + d.z[i]
-      if (topIndex.get(k) !== i) continue
+  const step = () => {
+    if (token !== rebuildToken) return   // 被新一轮取代 ⇒ 丢弃剩余批次
+    const end = Math.min(d.count, i + REBUILD_CHUNK)
+    for (; i < end; i++) {
+      if (!isVisible(i)) continue
+      if (props.topOnly && topIndex && topIndex.get(colKey(d.x[i], d.z[i])) !== i) continue
+      // 方块本体占 [x, x+1]，几何中心在 +0.5
+      m.makeTranslation(d.x[i] + 0.5, d.y[i] + 0.5, d.z[i] + 0.5)
+      target.setMatrixAt(n, m)
+      // 按高度做一点明暗，否则整片同色看不出起伏
+      const base = COLORS.get(d.t[i]) || color.set('#888888')
+      const k2 = 0.72 + 0.38 * ((d.y[i] - d.bbox.y0) / span)
+      color.copy(base).multiplyScalar(k2)
+      target.setColorAt(n, color)
+      n++
     }
-    // 方块本体占 [x, x+1]，几何中心在 +0.5
-    m.makeTranslation(d.x[i] + 0.5, d.y[i] + 0.5, d.z[i] + 0.5)
-    mesh.setMatrixAt(n, m)
-
-    // 按高度做一点明暗，否则整片同色看不出起伏
-    const base = COLORS.get(d.t[i]) || color.set('#888888')
-    const span = Math.max(1, d.bbox.y1 - d.bbox.y0)
-    const k2 = 0.72 + 0.38 * ((d.y[i] - d.bbox.y0) / span)
-    color.copy(base).multiplyScalar(k2)
-    mesh.setColorAt(n, color)
-    n++
+    if (i < d.count) {
+      // 还有剩余：先把这一批显示出来，再让出一帧
+      target.count = n
+      target.instanceMatrix.needsUpdate = true
+      if (target.instanceColor) target.instanceColor.needsUpdate = true
+      refreshBounds(target)
+      requestRender()
+      rebuildPending = 1
+      setTimeout(step, 0)
+      return
+    }
+    target.count = n
+    target.instanceMatrix.needsUpdate = true
+    if (target.instanceColor) target.instanceColor.needsUpdate = true
+    refreshBounds(target)      // ★ WEB-010
+    rebuildPending = 0
+    requestRender()
   }
-
-  mesh.count = n
-  mesh.instanceMatrix.needsUpdate = true
-  if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true
-  refreshBounds(mesh)      // ★ WEB-010
+  step()   // 第一批同步执行：小地图立刻可见，大地图最多卡一个 chunk
 }
 
 function rebuildFails() {
@@ -258,7 +331,9 @@ function fitCamera(force = false) {
   camera.far = dist * 20
   camera.updateProjectionMatrix()
   controls.target.set(cx, cy, cz)
+  // ★ 按需渲染：相机被程序改动后显式请求一帧（change 事件也会触发，幂等）
   controls.update()
+  requestRender()
 }
 
 function resetView() {
@@ -266,17 +341,43 @@ function resetView() {
   fitCamera(true)
 }
 
-// W13：窗口在后台/最小化时停 rAF，避免常驻 60fps 白烧 GPU。
-let visible = true
-function loop() {
-  if (!visible) { raf = 0; return }
-  raf = requestAnimationFrame(loop)
-  controls?.update()
-  if (renderer && scene && camera) renderer.render(scene, camera)
-}
-function onVisibility() {
-  visible = document.visibilityState !== 'hidden'
-  if (visible && !raf) raf = requestAnimationFrame(loop)
+/**
+ * ★ WEB-08 后半 / PERF-06：**按需渲染（脏标记）**，调度语义在 `api/render-loop.ts`（纯逻辑、可单测）。
+ *
+ * 缺陷原貌（WEB-08 修完"注册成对"之后剩下的那一半）：`loop()` 无条件每帧
+ *   `requestAnimationFrame` + `controls.update()` + `renderer.render()` ——
+ *   只要页面在前台就**永远 60fps**，哪怕相机一动不动、数据一秒没变。
+ *   地形页常常是"加载完看一会儿"，静止时这 60fps 是纯烧 GPU/电。
+ *
+ * 修法：只有真的"变了"才画一帧：
+ *   · `requestRender()` 置脏并按需排一帧（已排过就不重复排 —— 多次变更合并成一次）；
+ *   · 相机交互：`OrbitControls` 的 `change` 事件 → `requestRender()`；
+ *   · 阻尼惯性：`controls.update()` 返回 `true` 表示"还在动" ⇒ 继续排下一帧；
+ *   · 数据/尺寸/图层变化：各自已有的 watch 里都会 `requestRender()`。
+ *   `inUpdate` 守卫用来避免"update() 内部派发 change → 又请求渲染"的自激循环。
+ *
+ * ★ 为什么抽到 `render-loop.ts`：WebGL 上下文在 Node 里跑不起来，
+ *   调度语义只有抽出来才能用假 rAF 逐帧断言（见 docs/audit-r11/fix-web-rest.md §证据）。
+ */
+const renderLoop = createRenderLoop({
+  render: () => { if (renderer && scene && camera) renderer.render(scene, camera) },
+  update: () => controls?.update() === true,
+  isVisible: () => document.visibilityState !== 'hidden',
+})
+
+/** 请求渲染一帧（幂等）。 */
+function requestRender() { renderLoop.requestRender() }
+
+/** 可见性变化：交给调度器（后台不排帧，回前台补一帧）。 */
+function onVisibility() { renderLoop.onVisibilityChange() }
+
+/**
+ * 相机被用户/程序改动 ⇒ 请求一帧（按需渲染入口）。
+ * 注：`controls.update()` 内部派发的 change 也会走到这里 —— 那只是一次幂等的
+ * `requestRender()`（已排过帧就只标脏），不会造成自激：真正决定续帧的是 update() 的返回值。
+ */
+function onControlsChange() {
+  requestRender()
 }
 
 function sizeToHost() {
@@ -287,6 +388,7 @@ function sizeToHost() {
   renderer.setSize(w, h, false)
   camera.aspect = w / h
   camera.updateProjectionMatrix()
+  requestRender()   // ★ 按需渲染：尺寸变了才画一帧（原来靠 60fps 常驻循环顺带画）
 }
 
 onMounted(() => {
@@ -339,6 +441,30 @@ onMounted(() => {
   resizeObs = new ResizeObserver(sizeToHost)
   resizeObs.observe(el)
 
+  /**
+   * ★ WEB-08 / PERF-06（r6 W13 的**回归**）：这一行 `addEventListener` 原来**整行缺失**。
+   *
+   * 缺陷原貌：`onVisibility` 定义了、`onBeforeUnmount` 里也 `removeEventListener` 了、
+   *   `loop()` 里还有 `if (!visible)` 判断 —— 唯独**注册那一行没有**。
+   *   后果：`visible` 恒为 `true` ⇒ 页面切到后台/最小化/Tab 隐藏时
+   *   `requestAnimationFrame` 仍然每帧跑满 60fps，`controls.update()` + `renderer.render()`
+   *   照常烧 GPU 与电量（这就是 PERF-06 的性能视角：同一处代码，一次改完）。
+   *
+   * 修法：注册与反注册**成对**（卸载在 `onBeforeUnmount`），并把初始值按当前可见性对齐 ——
+   *   否则"挂载时就在后台"（后台标签页恢复、或先渲染后切页）仍会先跑一段白烧的 rAF。
+   *   可见性变化时调度器自己会重新拉起（`render-loop.ts` 的 `onVisibilityChange`）。
+   *   注：初始可见性由调度器自己读（`isVisible: () => document.visibilityState !== 'hidden'`），
+   *   所以"挂载时就在后台"也不会排帧。
+   */
+  document.addEventListener('visibilitychange', onVisibility)
+
+  /**
+   * ★ WEB-08 后半：相机交互也要驱动渲染（按需渲染的入口之一）。
+   * `change` 在用户拖拽/缩放/平移后派发；`requestRender()` 幂等，重复触发只算一次。
+   * 卸载时成对移除（见 onBeforeUnmount）。
+   */
+  controls.addEventListener('change', onControlsChange)
+
   if (props.data) {
     buildTopIndex()
     rebuildInstances()
@@ -346,12 +472,16 @@ onMounted(() => {
     fitCamera()
   }
   rebuildMarker()
-  loop()
+  requestRender()   // 首帧（原来是 loop() 无条件跑满 60fps）
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', onVisibility)
-  cancelAnimationFrame(raf)
+  controls?.removeEventListener('change', onControlsChange)
+  // ★ WEB-08 后半：让还在排队的分帧重建批次作废（否则会往已释放的 mesh 写数据）
+  rebuildToken += 1
+  rebuildPending = 0
+  renderLoop.stop()          // 停掉按需渲染调度（含已排队的帧）
   resizeObs?.disconnect()
   controls?.dispose()
   mesh?.geometry.dispose()
@@ -394,8 +524,8 @@ watch(
   () => [props.showTypes.join(','), props.yMin, props.yMax, props.topOnly],
   () => rebuildInstances(),
 )
-watch(() => props.showFails, rebuildFails)
-watch(() => props.marker, rebuildMarker, { deep: true })
+watch(() => props.showFails, () => { rebuildFails(); requestRender() })
+watch(() => props.marker, () => { rebuildMarker(); requestRender() }, { deep: true })
 
 defineExpose({ resetView })
 </script>

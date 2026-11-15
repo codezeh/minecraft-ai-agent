@@ -413,7 +413,22 @@ function stamp() {
     protocol,
   }
 
-  fs.writeFileSync(LOCK_PATH, JSON.stringify(lock, null, 2) + '\n', 'utf8')
+  // ★ OPS-16（2026-11-15）：原子写。以前直接 writeFileSync(LOCK_PATH) —— --stamp 中途被中断
+  //   （Ctrl-C / 磁盘满 / 断电）就会得到**半截 JSON**，而它是 git 跟踪的发布门禁输入：
+  //   --verify 会报"解析失败"而不是"锁与仓库不一致"，两种结论的处置完全不同；
+  //   半截文件还很容易被 git add 进提交。现在写同目录 .tmp → rename（同目录 rename 是原子的）：
+  //   compat.lock.json 要么是**上一份完整的**，要么是**这一份完整的**，不存在半截。
+  const lockTmpPath = `${LOCK_PATH}.tmp`
+  try {
+    fs.writeFileSync(lockTmpPath, JSON.stringify(lock, null, 2) + '\n', 'utf8')
+    fs.renameSync(lockTmpPath, LOCK_PATH)
+  } catch (e) {
+    try { if (fs.existsSync(lockTmpPath)) fs.unlinkSync(lockTmpPath) } catch { /* 清不掉也不掩盖原始错误 */ }
+    fail(`写锁失败（已保留原有 ${LOCK_NAME}，未产生半截文件）：${e.message}`, [
+      `目标：${LOCK_PATH}`,
+      '常见的具体原因：文件被编辑器/AV 占用、磁盘满、目录只读。',
+    ])
+  }
 
   ok(`已写锁 ${LOCK_NAME}（parent ${parent.short} + mindcraft ${child.short}）`)
   printRepoWarnings('父仓', parent)

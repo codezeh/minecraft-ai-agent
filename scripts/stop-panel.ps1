@@ -3,8 +3,27 @@
 #   打印判据来源后退出 0 —— 不连服务端、不读键盘、不做自动备份。
 #   加它的原因：本脚本原来以 Read-Host 结束，非交互环境下无法"真跑一次"来验证工具链。
 param([switch]$DryRun)
-$ErrorActionPreference = 'Continue'
+# ★ OPS-19（2026-11-15）：`Continue` → `Stop`。
+#   以前这里是 **Continue**：`scripts/lib/*.ps1` **全部不设** $ErrorActionPreference（dot-source，
+#   随调用方），于是 lib 里任何非终止错误都被吞掉继续执行 —— "停止面板说完成了、其实没停"
+#   正是 OPS-002 当年那个洞。全仓其它主脚本都是 Stop，stop-panel 是唯一例外。
+#   需要容错的点改成**显式** -ErrorAction SilentlyContinue / try-catch（下面逐处标注）。
+$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+# ★ OPS-19：交互式确认只有这一个实现。
+#   Read-Host 在非交互环境（计划任务、CI、把 .bat 挂到别的调度器、stdin 被重定向）会**永久阻塞**，
+#   让"停止面板"挂死在一个没人看的窗口上 —— 卡死比报错难查得多。
+#   判据三条：DryRun 不问；stdin 被重定向不问；不是交互会话不问。
+function Wait-EnterIfInteractive {
+    param([string]$Prompt = '按回车关闭')
+    if ($DryRun) { return }
+    try {
+        if ([Console]::IsInputRedirected) { return }
+        if (-not [Environment]::UserInteractive) { return }
+    } catch { return }
+    try { Read-Host $Prompt | Out-Null } catch { }
+}
 
 $root = Split-Path -Parent $PSScriptRoot
 # ★ R8 #12（2026-11-14）：这里原来把**一个开发机的绝对 node 路径**写死在仓库里（换机必挂）。
@@ -17,12 +36,12 @@ $script = Join-Path $root 'web\scripts\stop-all.mjs'
 
 # ★ P2-7：进程判据只有一份（scripts/lib/server_proc.ps1），别在本脚本里另写匹配规则。
 $procLib = Join-Path $PSScriptRoot 'lib/server_proc.ps1'
-if (-not (Test-Path -LiteralPath $procLib)) { Write-Host "[错误] 缺少进程判据库：$procLib" -ForegroundColor Red; Read-Host; exit 1 }
+if (-not (Test-Path -LiteralPath $procLib)) { Write-Host "[错误] 缺少进程判据库：$procLib" -ForegroundColor Red; Wait-EnterIfInteractive; exit 1 }
 . $procLib
 
 # ★ R8 #12：Node 判据只有一份（scripts/lib/node_toolchain.ps1），与 start-panel.ps1 完全同一份。
 $nodeLib = Join-Path $PSScriptRoot 'lib/node_toolchain.ps1'
-if (-not (Test-Path -LiteralPath $nodeLib)) { Write-Host "[错误] 缺少 Node 判据库：$nodeLib" -ForegroundColor Red; exit 1 }
+if (-not (Test-Path -LiteralPath $nodeLib)) { Write-Host "[错误] 缺少 Node 判据库：$nodeLib" -ForegroundColor Red; Wait-EnterIfInteractive; exit 1 }
 . $nodeLib
 
 Write-Host '============================================================' -ForegroundColor DarkCyan
@@ -41,13 +60,14 @@ if (-not $nodeState.Ok) {
     Write-Host '        修法：装 Node.js 22+ 并加入 PATH；或解压到 <仓库>\.tools\node-<版本>\ ；' -ForegroundColor Yellow
     Write-Host '              或设环境变量 MC_NODE_EXE 指向 node.exe 后重开本窗口。' -ForegroundColor Yellow
     Write-Host '        （停止端与启动端用的是同一份判据：scripts\lib\node_toolchain.ps1）' -ForegroundColor DarkGray
-    if (-not $DryRun) { Read-Host '按回车关闭' | Out-Null }
+    if (-not $DryRun) { Wait-EnterIfInteractive }
     exit 1
 }
 $node = $nodeState.Path
 Write-Host ('node：' + $nodeState.Path + '   版本=' + $nodeState.Version + '   来源=' + $nodeState.Source) -ForegroundColor DarkGray
 
-if (-not (Test-Path $script)) { Write-Host "[错误] 找不到 $script" -ForegroundColor Red; Read-Host; exit 1 }
+# ★ OPS-19：这两处原来直接 `Read-Host`（无 DryRun 保护、非交互环境直接挂死）—— 统一走 Wait-EnterIfInteractive。
+if (-not (Test-Path $script)) { Write-Host "[错误] 找不到 $script" -ForegroundColor Red; Wait-EnterIfInteractive; exit 1 }
 
 # ★ R8 #12：只读自检分支（不连服务端、不做自动备份、不读键盘）
 #   用途：换机排障与回归测试 —— "停止端到底会用哪个 node、判据从哪来"必须能一条命令问出来。
@@ -64,10 +84,24 @@ if ($DryRun) {
 
 # F-WEB-205：stop-all.mjs 要读 mindcraft/.mindserver-token，而该文件写在 mindserver 的 **cwd** 下
 # ⇒ 必须切到 mindcraft 再跑。以前没有 pushd，脚本永远拿不到 token（只能靠人从日志里手抄）。
-Push-Location (Join-Path $root 'mindcraft')
+# ★ OPS-19：EAP 现在是 Stop，所以这里要**显式**兜住"目录不存在/启动失败"，否则会以一个裸异常结束
+#   （用户看不到"关服没成功、别强关窗口"这段唯一有用的提示）。
+$mindDir = Join-Path $root 'mindcraft'
+if (-not (Test-Path -LiteralPath $mindDir)) {
+    Write-Host "[错误] 找不到 $mindDir" -ForegroundColor Red
+    Write-Host '        服务器仍在运行，请不要直接关窗口（会丢未刷盘的存档）。' -ForegroundColor Yellow
+    Wait-EnterIfInteractive
+    exit 1
+}
+$stopCode = $null
+Push-Location $mindDir
 try {
     & $node $script
     $stopCode = $LASTEXITCODE
+} catch {
+    # 启动 stop-all.mjs 本身失败也算"没停成"，绝不能让它看起来像成功
+    Write-Host ("[错误] 运行 stop-all.mjs 失败：" + $_.Exception.Message) -ForegroundColor Red
+    $stopCode = 1
 } finally {
     Pop-Location
 }
@@ -136,7 +170,7 @@ if ($stopCode -eq 0) {
     Write-Host ''
 }
 
-Read-Host '按回车关闭' | Out-Null
+Wait-EnterIfInteractive '按回车关闭'
 
 # ★ t20 A：把停止结果码透传给**进程退出码**。以前本脚本以 Read-Host 结束，
 #   PowerShell 进程恒返回 0（t12 实测：屏幕上写着“[ERROR] 拿不到握手 token”“[ERROR] 关服没有成功”，

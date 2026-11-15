@@ -60,6 +60,89 @@ foreach ($rel in @('profiles', 'bots')) {
     } else { Write-Ok2 "mindcraft/$rel（目录）" }
 }
 
+# ─────────────────────────────────────────────────────────────────────────────
+# OPS-20（2026-11-15 审计）：**可写性**探测 —— 存在 ≠ 能写
+#
+# 为什么必须在这里查：容器以 uid 1000（Dockerfile 的 `USER node`）写这几个宿主目录。
+#   · Docker Desktop（Windows/macOS）：bind mount 走 9p/virtiofs，属主被映射 ⇒ 一般能写。
+#   · **原生 Linux 宿主**：若目录属主不是 1000（例如 root 或你的登录用户），容器内 node
+#     写不进去 ⇒ world-id.json 写不出、board.sqlite 打不开。症状与「挂载丢了」**一模一样**
+#     （world_id 每次重建都换、板与队伍看起来被清空），照着挂载去查会查错方向。
+# 上面那些循环只 `Test-Path`，对这种情况是绿的 —— 修前正是如此。
+#
+# 探测方式：在目录里真建一个文件、写 1 字节、再删掉（建/删都成功才算可写）。
+# 局限（诚实交代）：这个探测是**用当前 Windows/登录用户**跑的，它证明"目录本身可写"，
+#   不能直接证明"容器里的 uid 1000 可写"（在 Linux 上这两者可能不同）。所以下面还有一步：
+#   在 PowerShell Core + Linux 上读目录属主 uid，与容器 uid 1000 比对。
+# ─────────────────────────────────────────────────────────────────────────────
+function Test-DirWritable {
+    param([string]$Path)
+    $probe = Join-Path $Path ('.mc-write-probe-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    try {
+        $fs = [System.IO.File]::Open($probe, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        try { $fs.WriteByte(0x30) } finally { $fs.Dispose() }
+        Remove-Item -LiteralPath $probe -Force -ErrorAction Stop
+        return $true
+    }
+    catch {
+        try { if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue } } catch { }
+        Write-Host ('        底层报错：' + $_.Exception.Message) -ForegroundColor DarkGray
+        return $false
+    }
+}
+
+# 目录属主 uid（只有 PowerShell Core + 有 stat 时才可用；PS 5.1/Windows 返回 $null）
+function Get-DirOwnerUid {
+    param([string]$Path)
+    if ($PSVersionTable.PSEdition -ne 'Core') { return $null }
+    if (-not (Get-Command stat -ErrorAction SilentlyContinue)) { return $null }
+    try {
+        $u = & stat -c '%u' -- $Path 2>$null
+        if ($LASTEXITCODE -eq 0 -and "$u" -match '^\d+$') { return [int]$u }
+    }
+    catch { }
+    return $null
+}
+
+$onLinux = $false
+if (Get-Variable -Name IsLinux -ErrorAction SilentlyContinue) { $onLinux = [bool]$IsLinux }
+
+$containerUid = 1000   # Dockerfile: `USER node`（node 用户 uid 1000）
+$rwMounts = @(
+    @{ Rel = '../server/world';        Why = '存档目录：world-id.json sidecar 与区块数据' },
+    @{ Rel = 'bots';                   Why = 'bots 数据与任务板库 _worlds/<id>/_board/board.sqlite' },
+    @{ Rel = 'profiles';               Why = 'bot 人设/权限（compose 里是 rw 挂载）' },
+    @{ Rel = 'services/viaproxy';      Why = 'viaproxy 唯一可写目录（read_only 根下只开放这里）' }
+)
+foreach ($m in $rwMounts) {
+    $p = Join-Path $mc $m.Rel
+    if (-not (Test-Path -LiteralPath $p)) {
+        # 存在性由上面的循环负责；这里只管「存在之后能不能写」。缺了就跳过，别重复报错。
+        Write-Host ("  skip  " + $m.Rel + "（目录不存在，可写性无从谈起）") -ForegroundColor DarkGray
+        continue
+    }
+    if (Test-DirWritable -Path $p) {
+        Write-Ok2 ("" + $m.Rel + "（可写：已建/删探测文件；" + $m.Why + "）")
+    }
+    else {
+        Write-Bad2 ("" + $m.Rel + " **不可写** —— 容器内以 uid $containerUid 写这里，必然失败（" + $m.Why + "）")
+        Write-Host ('        修法（Linux 宿主，二选一）：a) chown -R {0}:{0} "<上面这个目录>"；b) 让容器以宿主属主运行 —— 在 mindcraft/docker-compose.yml 里给 mindcraft 取消注释 user: "${HOST_UID:-1000}:${HOST_GID:-1000}"，并 export HOST_UID=$(id -u) HOST_GID=$(id -g)（详见该文件 OPS-20 注释）。' -f $containerUid) -ForegroundColor Yellow
+        Write-Host '        注意：不要用「把目录设成 777」来绕过 —— 那是把存档交给本机任何用户。' -ForegroundColor Yellow
+        $bad++
+    }
+    if ($onLinux) {
+        $owner = Get-DirOwnerUid -Path $p
+        if ($null -ne $owner -and $owner -ne 0 -and $owner -ne $containerUid) {
+            Write-Warn2 ("" + $m.Rel + " 的属主 uid = $owner，而容器内是 $containerUid —— 原生 Linux 上这会写不进去（Docker Desktop 上无此问题）")
+            Write-Host ('        修法：chown -R {0}:{0} "<上面这个目录>"，或用 compose 的 user: "${HOST_UID:-1000}:${HOST_GID:-1000}" 让容器跟着宿主属主走。' -f $containerUid) -ForegroundColor Yellow
+        }
+    }
+}
+if (-not $onLinux) {
+    Write-Host '  note  上面是"用当前用户"做的可写探测；Docker Desktop（Windows/macOS）上 bind mount 属主被映射，容器内 uid 1000 通常能写，无需 chown。' -ForegroundColor DarkGray
+    Write-Host '        原生 Linux 宿主请以 PowerShell Core 跑本脚本，它会额外比对目录属主 uid 与容器 uid 1000。' -ForegroundColor DarkGray
+}
+
 if (-not $env:MINDSERVER_TOKEN) {
     Write-Warn2 'MINDSERVER_TOKEN 未设置：compose 会立刻报错（这是有意的，别改）。'
     Write-Host '        例：export MINDSERVER_TOKEN=$(openssl rand -hex 24)   # 任意长度都可以' -ForegroundColor Yellow

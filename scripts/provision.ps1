@@ -14,7 +14,7 @@
       `[错误] 找不到 JDK（.tools\jdk-*\bin\java.exe）` 或 `[错误] 找不到 server\server.jar`。
       唯一的供给线索是 `server/.paper-url` 里那条 Paper 下载 URL —— 以前**没有任何代码读它**。
 
-    本脚本就是那条「照做即可」的路径。三步都**幂等**，可以反复跑：
+    本脚本就是那条「照做即可」的路径。四步都**幂等**，可以反复跑：
 
       1) JDK 21    优先用 `.tools/jdk*\bin\java.exe`；没有则
                    · `-JdkZip <zip>`   本地 zip 解压到 `.tools/`
@@ -35,6 +35,15 @@
                    （`enable-rcon=true` 保留 —— `stop-panel` 的优雅关服链依赖 RCON）。
                    `server/eula.txt` 缺失时补 `eula=true`。
                    已存在则**只体检不修改**（可能正是在跑的那台服）。
+
+      4) 网络绑定  ★ SEC-02（2026-11-15）：调用 `node mindcraft/tools/server-net.mjs apply`，
+                   把 `config/network.json` 的 bind / whiteList / onlineMode **真正写进**
+                   `server.properties`，再回读并打印最终监听地址。
+                   为什么必须在这一步做：`server.properties` 被 `.gitignore` 排除，干净 clone
+                   只有 `server.properties.example`，而模板里 `server-ip=` 是**空** ⇒ 空 = Paper
+                   监听 `0.0.0.0`（25565 与 25575 都对局域网敞开）。只「复制模板 + 随机化口令」
+                   不等于完成供给 —— 新机器走完 provision 仍会裸奔，SEC-02 在首次部署路径上等于没修。
+                   缺 Node（≥22）时本步**明确失败**（不静默跳过）：没有它就无法收敛。
 
     安全与仓库卫生：
       · 口令只写进被 `.gitignore` 排除的 `server/server.properties`，**不打印全文、不入库**；
@@ -83,7 +92,7 @@
 
 .NOTES
     退出码：
-      0 = 三项前置全部就绪（`-DryRun` 下表示「照此执行即可就绪」）；
+      0 = 四项前置全部就绪（`-DryRun` 下表示「照此执行即可就绪」）；
       1 = 还有未满足项（已打印可照做的下一步）；
       2 = 参数/环境错误（缺 `server/`、缺 `.paper-url`、给定的 zip/jar 路径不存在等）。
 #>
@@ -396,6 +405,15 @@ if (Test-Path -LiteralPath $jarTarget) {
 }
 
 if ($needDownload) {
+    # ★ OPS-11（2026-11-15）：落盘必须**原子**。
+    #   以前：下载到 %TEMP%（通常在 C:）→ Move-Item 到仓库盘（本例 E:）—— 跨卷 Move **不是**
+    #   重命名，而是"复制 + 删源"；复制到一半（Ctrl-C/断电/磁盘满/AV 扫描）就得到**半截 jar**，
+    #   而原来的好 jar 已被 -Force 覆盖，且没有任何标记能被后续检查发现（下次起服 java 报
+    #   "Invalid or corrupt jarfile"）。本地拷贝那条 -Force 直接覆盖目标，同理。
+    #   现在：一律先落到**目标同目录**的暂存文件（同一卷）→ 复验 sha256 → 同卷 rename 覆盖。
+    #   rename 在同一卷上是原子的：server.jar 要么是旧的完整文件，要么是新的完整文件。
+    #   暂存名以 .jar 结尾 ⇒ 命中 .gitignore 的 `*.jar`，所以干净 clone 的 git status 不会多出未跟踪文件。
+    $jarStaging = Join-Path $server '.provision-staging.jar'
     if ($JarFile) {
         if (-not (Test-Path -LiteralPath $JarFile)) {
             Write-Bad "给的 -JarFile 不存在：$JarFile"
@@ -408,38 +426,53 @@ if ($needDownload) {
             $script:needAction = $true
         }
         elseif ($DryRun) {
-            Write-Plan "复制 $JarFile → $jarTarget"
+            Write-Plan "复制 $JarFile → $jarStaging（同卷暂存）"
+            Write-Plan "复验 sha256 → 同卷 rename 到 $jarTarget"
             $jarOk = $true
         }
         else {
-            Copy-Item -LiteralPath $JarFile -Destination $jarTarget -Force
-            Write-Ok "已从本地拷入：$jarTarget（sha256 校验通过）"
-            $jarOk = $true
+            try {
+                if (Test-Path -LiteralPath $jarStaging) { Remove-Item -LiteralPath $jarStaging -Force -ErrorAction Stop }
+                Copy-Item -LiteralPath $JarFile -Destination $jarStaging -Force -ErrorAction Stop
+                $stagedSha = Get-Sha256 $jarStaging
+                if ($expectSha -and $stagedSha -ne $expectSha) {
+                    throw ("暂存文件 sha256 不符（期望 $expectSha，实际 $stagedSha）—— 复制过程被中断/篡改，拒绝落盘")
+                }
+                # 同卷 rename：原子替换（-Force 覆盖旧 jar）
+                Move-Item -LiteralPath $jarStaging -Destination $jarTarget -Force -ErrorAction Stop
+                Write-Ok "已从本地拷入：$jarTarget（暂存 → 复验 sha256 → 同卷 rename）"
+                $jarOk = $true
+            }
+            catch {
+                Write-Bad "本地拷贝失败：$($_.Exception.Message)"
+                $script:needAction = $true
+            }
+            finally {
+                if (Test-Path -LiteralPath $jarStaging) { Remove-Item -LiteralPath $jarStaging -Force -ErrorAction SilentlyContinue }
+            }
         }
     }
     else {
         if ($DryRun) {
             Write-Plan "下载 $paperUrl"
             Write-Plan "校验 sha256（期望 $expectSha）"
-            Write-Plan "落到 $jarTarget（文件名来自 URL：$jarLeaf）"
+            Write-Plan "落到 $jarStaging（同卷暂存）→ 复验 → 同卷 rename 到 $jarTarget"
             $jarOk = $true
         }
         else {
-            $tmp = Join-Path $env:TEMP ('provision-paper-' + [guid]::NewGuid().ToString('n').Substring(0, 8) + '.jar')
             try {
                 Write-Info "下载 $paperUrl"
-                Invoke-WebRequest -Uri $paperUrl -OutFile $tmp -UseBasicParsing
-                $have = Get-Sha256 $tmp
-                if ($expectSha -and $have -ne $expectSha) {
-                    Write-Bad "下载到的文件 sha256 不符（期望 $expectSha，实际 $have）—— 拒绝落盘，可能是镜像/代理改了内容"
-                    $script:needAction = $true
+                if (Test-Path -LiteralPath $jarStaging) { Remove-Item -LiteralPath $jarStaging -Force -ErrorAction Stop }
+                # 直接下到目标同目录：跨卷复制这一步被彻底去掉
+                Invoke-WebRequest -Uri $paperUrl -OutFile $jarStaging -UseBasicParsing -ErrorAction Stop
+                $stagedSha = Get-Sha256 $jarStaging
+                if ($expectSha -and $stagedSha -ne $expectSha) {
+                    throw ("下载到的文件 sha256 不符（期望 $expectSha，实际 $stagedSha）—— 拒绝落盘，可能是镜像/代理改了内容")
                 }
-                else {
-                    Move-Item -LiteralPath $tmp -Destination $jarTarget -Force
-                    if ($expectSha) { Write-Ok "已就绪：$jarTarget（来自 $jarLeaf，sha256 校验通过）" }
-                    else { Write-Ok "已就绪：$jarTarget（来自 $jarLeaf，未校验 sha256）" }
-                    $jarOk = $true
-                }
+                Move-Item -LiteralPath $jarStaging -Destination $jarTarget -Force -ErrorAction Stop
+                if ($expectSha) { Write-Ok "已就绪：$jarTarget（来自 $jarLeaf，暂存复验 sha256 + 同卷 rename）" }
+                else { Write-Ok "已就绪：$jarTarget（来自 $jarLeaf，未校验 sha256）" }
+                $jarOk = $true
             }
             catch {
                 Write-Bad "下载失败：$($_.Exception.Message)"
@@ -447,7 +480,7 @@ if ($needDownload) {
                 $script:needAction = $true
             }
             finally {
-                if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+                if (Test-Path -LiteralPath $jarStaging) { Remove-Item -LiteralPath $jarStaging -Force -ErrorAction SilentlyContinue }
             }
         }
     }
@@ -554,23 +587,222 @@ else {
 }
 
 # ════════════════════════════════════════════════════════════════════
+# 3.5) SEC-02 首次部署收敛：config/network.json → server.properties
+#
+# 为什么需要这一步（SEC-02 的「首次部署路径」漏洞）：
+#   `config/network.json` 的头注释写着它是 server.properties 里那四行
+#   （server-ip / white-list / enforce-whitelist / online-mode）的**唯一真源**，
+#   但「真源」只有在**有人调用 apply** 时才会流到目标文件。以前 provision 全程不调用它：
+#   · server.properties 被 .gitignore 排除 ⇒ 本机上改好的 server-ip 不会进仓库；
+#   · 干净 clone 带的是 server.properties.example，其中 `server-ip=` 是**空**；
+#   · 空 = Paper 监听 0.0.0.0 ⇒ 25565（游戏）与 25575（RCON，跟 server-ip 走）都对局域网敞开。
+#   于是「本机安全、新机器不安全」，SEC-02 修了个寂寞。本步把 apply 接进部署路径，并回读打印。
+# ════════════════════════════════════════════════════════════════════
+function Invoke-Sec02BindConvergence {
+    <#
+      返回 @{ Ok; ServerIp; BindAll; Reason; ApplyCode; NodePath; ApplyOutput; ShowOutput }
+      判据来源（刻意**不**做第二套规则）：
+        · 「该是什么值」= config/network.json，由 server-net.mjs 自己解释；
+        · 「到底收敛没有」= server-net.mjs show 自己的结论（出现「需运行 apply」= 没收敛）；
+        · 「是否绑所有网卡」= scripts/lib/rcon_exposure.ps1 的 Read-RconBinding（与启动门禁同一份）。
+      这样 provision 打的字和启动门禁看到的状态不会各说各话。
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [switch]$DryRun,
+        # 允许注入已解析好的 node（测试用）；为 $null 时按 scripts/lib/node_toolchain.ps1 解析
+        [object]$NodeState
+    )
+
+    $res = [pscustomobject]@{
+        Ok          = $false
+        ServerIp    = ''
+        BindAll     = $null
+        Reason      = ''
+        ApplyCode   = $null
+        NodePath    = ''
+        ApplyOutput = ''
+        ShowOutput  = ''
+    }
+
+    $propsPath = Join-Path $Root 'server/server.properties'
+    $serverNet = Join-Path $Root 'mindcraft/tools/server-net.mjs'
+
+    if (-not (Test-Path -LiteralPath $propsPath)) {
+        $res.Reason = "找不到 $propsPath（server.properties 没生成成功）—— 无法收敛网络绑定"
+        return $res
+    }
+    if (-not (Test-Path -LiteralPath $serverNet)) {
+        $res.Reason = "找不到 $serverNet —— 没有它就没人把 config/network.json 写进 server.properties"
+        return $res
+    }
+
+    # Node 判据只有一份（scripts/lib/node_toolchain.ps1，与启动/停止端同一个）
+    if ($null -eq $NodeState) {
+        $nodeLib = Join-Path $Root 'scripts/lib/node_toolchain.ps1'
+        if (Test-Path -LiteralPath $nodeLib) {
+            . $nodeLib
+            $NodeState = Resolve-NodeExe -Root $Root -Override $env:MC_NODE_EXE -MinMajor 22
+        }
+    }
+    if ($null -eq $NodeState) {
+        $res.Reason = '缺 Node（≥22）且找不到 scripts/lib/node_toolchain.ps1 ⇒ 无法执行 server-net.mjs apply（server-ip 会停在空值 = 监听 0.0.0.0）'
+        return $res
+    }
+    if (-not $NodeState.Ok) {
+        $res.Reason = ("缺 Node（≥22）：无法执行 server-net.mjs apply ⇒ server-ip 会停在模板里的空值（= 监听 0.0.0.0）。原因：" + [string]$NodeState.Reason)
+        return $res
+    }
+    $res.NodePath = [string]$NodeState.Path
+
+    if ($DryRun) {
+        $res.Ok = $true
+        $res.Reason = 'dryrun'
+        return $res
+    }
+
+    # node 的 stderr 不算失败，成败一律看退出码（与 release.ps1 同口径）
+    $nodeExe = [string]$res.NodePath
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    Push-Location $Root
+    try {
+        $res.ApplyOutput = ((@(& $nodeExe $serverNet 'apply' 2>&1) | ForEach-Object { "$_" }) -join "`n")
+        $res.ApplyCode = $LASTEXITCODE
+        $res.ShowOutput = ((@(& $nodeExe $serverNet 'show' 2>&1) | ForEach-Object { "$_" }) -join "`n")
+        $showCode = $LASTEXITCODE
+    }
+    catch {
+        $res.Reason = ("执行 server-net.mjs 失败：" + $_.Exception.Message)
+        return $res
+    }
+    finally {
+        Pop-Location
+        $ErrorActionPreference = $prevEap
+    }
+
+    if ($res.ApplyCode -ne 0) {
+        $res.Reason = ("server-net.mjs apply 退出码 $($res.ApplyCode)（输出见下）")
+        return $res
+    }
+    if ($showCode -ne 0) {
+        $res.Reason = ("server-net.mjs show 退出码 $showCode —— 无法回读，不能声称已收敛")
+        return $res
+    }
+    # 回读：用工具自己的结论（不做第二套「该不该一致」的判据）
+    if ($res.ShowOutput -match '需运行 apply') {
+        $res.Reason = 'apply 之后 server-net show 仍显示「需运行 apply」—— 没有收敛'
+        return $res
+    }
+
+    # 从 show 的「实际:」行取 main 的 server-ip（只做展示，不做判断）
+    $parts = ($res.ShowOutput -split '\[main\]')
+    if ($parts.Count -ge 2) {
+        $m = [regex]::Match($parts[1], '实际:\s*server-ip=(\S+)')
+        if ($m.Success) { $res.ServerIp = $m.Groups[1].Value }
+    }
+
+    # 「是否绑所有网卡」用单一判据库（与 start-panel 的 RCON 门禁同一份）
+    $exposureLib = Join-Path $Root 'scripts/lib/rcon_exposure.ps1'
+    if (Test-Path -LiteralPath $exposureLib) {
+        . $exposureLib
+        $b = Read-RconBinding -PropertiesPath $propsPath
+        $res.BindAll = [bool]$b.BindAll
+    }
+    else {
+        # 兜底（判据库缺失时不影响主流程）：show 里空值会写成 (空=所有网卡)
+        $res.BindAll = ($res.ServerIp -eq '' -or $res.ServerIp -like '*(空*')
+    }
+
+    if ($res.BindAll) {
+        $res.Reason = 'server-ip 仍为空 ⇒ Paper 监听 0.0.0.0（25565/25575 局域网可达）'
+        return $res
+    }
+    $res.Ok = $true
+    $res.Reason = 'converged'
+    return $res
+}
+
+Write-Step '网络绑定（SEC-02：让 config/network.json 真正生效）'
+Write-Info '唯一真源 = config/network.json；本步执行 node mindcraft\tools\server-net.mjs apply（幂等，写前先 .bak 备份）'
+
+$bind = Invoke-Sec02BindConvergence -Root $root -DryRun:$DryRun
+$bindOk = $false
+$bindLabel = '未收敛'
+if ($DryRun) {
+    # ★ 连 -DryRun 也要看结论：函数在真执行前就做完了「props 在不在 / server-net.mjs 在不在 /
+    #   Node 有没有」这三项判据，所以这里能提前知道"真跑也收敛不了"，不该假装计划可用。
+    if ($bind.Ok) {
+        Write-Plan '运行 node mindcraft\tools\server-net.mjs apply（按 config/network.json 写 server-ip / white-list / enforce-whitelist / online-mode）'
+        Write-Plan '回读 server-ip 并打印最终监听地址（bind=localhost ⇒ server-ip=127.0.0.1 ⇒ LAN 不可达）'
+        $bindOk = $true
+        $bindLabel = 'localhost（计划中）'
+    }
+    else {
+        Write-Bad ("SEC-02 计划阶段就不可行：{0}" -f $bind.Reason)
+        Write-Info '（-DryRun 不执行 apply；上面这条说明"真跑也收敛不了"，修好再跑）'
+        $bindOk = $false
+        $script:needAction = $true
+    }
+}
+elseif ($bind.Ok) {
+    $bindOk = $true
+    $ip = $(if ($bind.ServerIp) { $bind.ServerIp } else { '127.0.0.1' })
+    if ($bind.ServerIp -like '*(空*') { $ip = '127.0.0.1' }
+    $bindLabel = $ip
+    Write-Ok ("server-net.mjs apply 完成（server-ip={0}）" -f $ip)
+    Write-Info '  white-list / enforce-whitelist / online-mode 也一并对齐了 config/network.json'
+}
+else {
+    Write-Bad ("SEC-02 未收敛：{0}" -f $bind.Reason)
+    if ($bind.ApplyOutput) {
+        $head = (@($bind.ApplyOutput -split "`n") | Select-Object -First 8) -join ' | '
+        Write-Info ("server-net apply 输出（前 8 行）：" + $head)
+    }
+    if ($bind.ShowOutput -and ($bind.ShowOutput -match '需运行 apply')) {
+        $diffs = (@($bind.ShowOutput -split "`n") | Where-Object { $_ -match '需运行 apply' }) -join ' | '
+        Write-Info ("仍不一致：" + $diffs)
+    }
+    Write-Info '修法：装 Node 22+ 后重跑本脚本；或手动 node mindcraft\tools\server-net.mjs apply 后重启服务器'
+    $script:needAction = $true
+}
+
+# ★ SEC-02：把结论打成**一行**，让首次部署的人一眼看到，而不是靠推断
+if ($bindOk) {
+    Write-Host ("      OK   SEC-02 收敛状态：bind={0} / LAN 不可达（预期）" -f $bindLabel) -ForegroundColor Green
+}
+else {
+    Write-Host '      WARN SEC-02 未收敛：server-ip 可能仍为空 ⇒ Paper 监听 0.0.0.0，同网段可连 25565/25575' -ForegroundColor Yellow
+}
+
+# ════════════════════════════════════════════════════════════════════
 # 结果
 # ════════════════════════════════════════════════════════════════════
 Write-Host ''
 Write-Host ('=' * 78) -ForegroundColor DarkGray
-Write-Host '[结果] 三项前置' -ForegroundColor Cyan
+Write-Host '[结果] 四项前置' -ForegroundColor Cyan
 
 $rows = @(
     [pscustomobject]@{ name = 'JDK 21'; ok = $jdkOk; where = '.tools\jdk*\bin\java.exe' },
     [pscustomobject]@{ name = 'Paper jar'; ok = $jarOk; where = 'server\server.jar' },
-    [pscustomobject]@{ name = '服务端配置'; ok = $cfgOk; where = 'server\server.properties + eula.txt' }
+    [pscustomobject]@{ name = '服务端配置'; ok = $cfgOk; where = 'server\server.properties + eula.txt' },
+    [pscustomobject]@{ name = '网络绑定'; ok = $bindOk; where = ("server-ip=$bindLabel（SEC-02 / config/network.json）") }
 )
 foreach ($r in $rows) {
     if ($r.ok) { Write-Host ('      OK   {0,-10} {1}' -f $r.name, $r.where) -ForegroundColor Green }
     else { Write-Host ('      FAIL {0,-10} {1}' -f $r.name, $r.where) -ForegroundColor Red }
 }
 
-$allOk = ($jdkOk -and $jarOk -and $cfgOk)
+$allOk = ($jdkOk -and $jarOk -and $cfgOk -and $bindOk)
+Write-Host ''
+# ★ SEC-02：无论最后成败，部署者都要能在最后一眼看到"网络绑定到底收敛没有"
+if ($bindOk) {
+    Write-Host ("      SEC-02 收敛状态：bind={0} / LAN 不可达（预期）" -f $bindLabel) -ForegroundColor Green
+}
+else {
+    Write-Host '      SEC-02 收敛状态：**未收敛** —— server-ip 为空 ⇒ Paper 监听 0.0.0.0（25565/25575 局域网可达）' -ForegroundColor Red
+    Write-Host '        修法：装 Node 22+ 后重跑本脚本，或手动 node mindcraft\tools\server-net.mjs apply 再重启服务器' -ForegroundColor Yellow
+}
 Write-Host ''
 if ($allOk) {
     if ($DryRun) {

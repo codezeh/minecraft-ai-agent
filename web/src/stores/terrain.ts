@@ -113,7 +113,14 @@ export function decodeTerrain(
     (res as any).dtype === 'int32'
       ? new Int32Array(posBytes.buffer, posBytes.byteOffset, posBytes.byteLength / 4)
       : new Int16Array(posBytes.buffer, posBytes.byteOffset, posBytes.byteLength / 2)
-  const types = b64ToBytes(res.types)
+  /**
+   * ★ WEB-09（低）：`types` **原来被解码两次**。
+   *   上面 `typesBytes` 已经 `b64ToBytes(res.types)` 过一遍（还用它校验了数量），
+   *   这里又调一次 `b64ToBytes(res.types)` —— 等于把同一段 base64 解两遍、
+   *   多分配一整块 `Uint8Array`（大地形时是几十 MB 级的纯浪费）。
+   *   现在直接复用 `typesBytes`。
+   */
+  const types = typesBytes
   const count = Math.min(res.count || 0, Math.floor(i16.length / 3))
 
   const x = new Float32Array(count)
@@ -127,11 +134,27 @@ export function decodeTerrain(
     t[i] = types[i] ?? 0   // W15：缺失类型码按"实心"兜底，且上面已校验数量
   }
 
-  const bbox = res.bbox || {
-    x0: Math.min(...x), x1: Math.max(...x),
-    z0: Math.min(...z), z1: Math.max(...z),
-    y0: Math.min(...y), y1: Math.max(...y),
+  /**
+   * ★ WEB-09（低）：bbox 缺失时**不要** `Math.min(...x)`。
+   *   `Math.min(...Float32Array)` 会把整个数组**展开成实参**：几万个面就会
+   *   触发"Maximum call stack size exceeded"（或至少极慢）。这里改一次 `for` 求 min/max，
+   *   顺便把 `multi`（列数）与 bbox 合并到同一趟循环里 —— 少一遍全量遍历。
+   *   `multi` 也改成**数值键**（`x * 1e7 + z` 这类整数），不再每面拼一个字符串
+   *   （原来 count 万级时会产生成几万个临时字符串，GC 压力明显）。
+   */
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity, z0 = Infinity, z1 = -Infinity
+  for (let i = 0; i < count; i++) {
+    const vx = x[i], vy = y[i], vz = z[i]
+    if (vx < x0) x0 = vx
+    if (vx > x1) x1 = vx
+    if (vy < y0) y0 = vy
+    if (vy > y1) y1 = vy
+    if (vz < z0) z0 = vz
+    if (vz > z1) z1 = vz
   }
+  const bbox = res.bbox || (count
+    ? { x0, x1, z0, z1, y0, y1 }
+    : { x0: 0, x1: 0, z0: 0, z1: 0, y0: 0, y1: 0 })
 
   terrain.decoded = { x, y, z, t, count, bbox, fails: res.fails || [] }
   // ★ WEB-007：记下这份数据的归属（画布/诊断可据此断言"显示的是谁的哪个世界"）
@@ -140,8 +163,9 @@ export function decodeTerrain(
   terrain.yMin = bbox.y0
   terrain.yMax = bbox.y1
 
-  const multi = new Set<string>()
-  for (let i = 0; i < count; i++) multi.add(x[i] + ',' + Math.floor(z[i]))
+  // 列数：数值键（x 与 floor(z)），避免每面一个字符串
+  const multi = new Set<number>()
+  for (let i = 0; i < count; i++) multi.add((x[i] | 0) * 1000003 + (Math.floor(z[i]) | 0))
   terrain.stats = `${count.toLocaleString()} 面 · ${multi.size.toLocaleString()} 列 · y ${bbox.y0}~${bbox.y1} · lod ${res.lod ?? 1} · ${res.ms ?? '?'}ms`
   return terrain.decoded
 }

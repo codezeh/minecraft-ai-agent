@@ -193,6 +193,40 @@ function New-Token {
     ($bytes | ForEach-Object { $_.ToString('x2') }) -join ''
 }
 
+# ★ OPS-12（2026-11-15）：%TEMP% 里的临时文件清理 + ACL 收紧。
+#   背景：发布自检曾经把**明文 MINDSERVER_TOKEN** 写进 %TEMP%\t10-env-*.env，只有 finally 才删；
+#   Stop-Process -Force / 任务管理器结束 / 断电 / 宿主崩溃 ⇒ finally 跑不到 ⇒ 一个能拿控制台的
+#   握手令牌长期躺在临时目录里（任何以本用户身份运行的进程都能读，备份/同步工具还会把它打包）。
+#   三层修法：① token 改走 `-e`（**完全不落盘**，这是主要修法）；② 仍然落盘的 env-file 收紧 ACL；
+#   ③ 每次启动先清掉超过 1 小时的旧残留（兜住"上次被强杀"）。
+function Remove-StaleReleaseTempFiles {
+    $temp = [System.IO.Path]::GetTempPath()
+    $cutoff = (Get-Date).AddHours(-1)
+    $removed = 0
+    foreach ($pat in @('t10-env-*.env', 't10-body-*.html')) {
+        try {
+            foreach ($f in @(Get-ChildItem -LiteralPath $temp -Filter $pat -File -ErrorAction SilentlyContinue)) {
+                if ($f.LastWriteTime -ge $cutoff) { continue }
+                try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; $removed++ } catch { }
+            }
+        } catch { }
+    }
+    if ($removed -gt 0) {
+        Write-Host ("  已清理 {0} 个上次遗留的临时文件（>1h：t10-env-*.env / t10-body-*.html）" -f $removed) -ForegroundColor DarkGray
+    }
+}
+
+function Protect-TempFileAcl([string]$Path) {
+    # 断继承 + 只给当前账户 FullControl。失败不致命，但必须说出来（不静默）。
+    $who = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & $icacls $Path '/inheritance:r' '/grant:r' ("{0}:F" -f $who) *> $null; $code = $LASTEXITCODE }
+    finally { $ErrorActionPreference = $prevEap }
+    return ($code -eq 0)
+}
+
 # HTTP 状态码探测（跟随重定向；只取状态码）
 function Get-HttpProbe {
     param([string]$Url)
@@ -279,6 +313,8 @@ if ($SourceRoot) { Write-Host ("  源码树      : " + $BuildWebDir) }
 # [1/10] 环境前置
 # ──────────────────────────────────────────────────────────────
 Write-Step '环境前置：node / npm / 目录布局'
+# ★ OPS-12：先清掉上次被强杀留下的临时残留（>1h 的 t10-env-*.env / t10-body-*.html）
+Remove-StaleReleaseTempFiles
 
 if (-not (Test-Path -LiteralPath $WebDir))  { Stop-Release "找不到 web/ 目录：$WebDir" '确认脚本位于 <仓库根>/scripts/release.ps1。' }
 if (-not (Test-Path -LiteralPath $MindDir)) { Stop-Release "找不到 mindcraft/ 目录：$MindDir" 'mindcraft 是独立的嵌套仓库，必须先 clone 到仓库根。' }
@@ -293,7 +329,7 @@ Write-Ok ("node {0} / npm {1}" -f (& node --version), (& npm --version))
 $composeGate = Join-Path $PSScriptRoot 'compose-gate.mjs'
 if (-not (Test-Path -LiteralPath $composeGate)) { Stop-Release "找不到 compose 门禁：$composeGate" 'compose-gate.mjs 应与 release.ps1 同目录。' }
 Invoke-Tool -Command @('node') -Arguments @($composeGate) -WorkDir $RepoRoot | Out-Null
-Write-Ok 'docker-compose.yml 可解析，environment 单一且预期变量完整（P1-3）'
+Write-Ok 'docker-compose.yml 可解析：每个 service 的 environment 至多一处（mindcraft 必须恰好一处）、mindcraft 变量完整（P1-3）'
 
 # ──────────────────────────────────────────────────────────────
 # [2/10] 发布组合校验：父仓提交 + 子仓提交必须与 compat.lock.json 一致
@@ -669,19 +705,28 @@ $containerName = 't10-release-' + (Get-Random -Minimum 1000 -Maximum 9999)
 # 用 --env-file 而不是一串 -e：SETTINGS_JSON 里有引号和花括号，经 Windows→WSL 传参极易被拆坏。
 # profiles 置空是必须的：容器里没有 profiles/（被 .dockerignore 排除），
 # main.js 会对每个 profile 做 readFileSync ⇒ 缺文件直接抛异常、进程退出 ⇒ 容器起不来。
+# ★ OPS-12（2026-11-15）：**token 不再落盘**。以前 MINDSERVER_TOKEN 和 SETTINGS_JSON 一起写进
+#   %TEMP%\.env，进程被强杀就残留在临时目录（明文握手令牌）。现在：
+#     · token 走 `-e MINDSERVER_TOKEN=<48 位十六进制>`（纯 hex，没有引号/花括号，传参不会被拆坏）；
+#     · env-file 只留 MIND_SERVER_HOST / SETTINGS_JSON（不含任何凭据）；
+#     · 仍要落盘的 env-file 立刻收紧 ACL 到"仅当前账户"，并在脚本启动时清理旧残留。
 $envFileWin = Join-Path ([System.IO.Path]::GetTempPath()) ('t10-env-' + [guid]::NewGuid().ToString('N') + '.env')
 $envLines = @(
-    "MINDSERVER_TOKEN=$token",
     'MIND_SERVER_HOST=0.0.0.0',
     'SETTINGS_JSON={"auto_open_ui":false,"profiles":[]}'
 )
 Set-Content -LiteralPath $envFileWin -Value $envLines -Encoding ASCII
+if (-not (Protect-TempFileAcl $envFileWin)) {
+    Write-Warn2 ("临时 env 文件 ACL 收紧失败（%TEMP%\{0}）—— 里面已不含 token，但请确认它已被 finally 删除" -f (Split-Path -Leaf $envFileWin))
+}
 $envFile = $envFileWin
 if ($dockerCmd[0] -eq 'wsl') { $envFile = Convert-ToWslPath $envFileWin }
 
 $runArgs = @(
     'run', '-d', '--name', $containerName,
     '--env-file', $envFile,
+    # ★ OPS-12：凭据走命令行，不落盘（docker inspect 里能看到是既有事实，但不再有文件残留）
+    '-e', ("MINDSERVER_TOKEN={0}" -f $token),
     '-p', ("127.0.0.1:{0}:8080" -f $HostPort),
     $ImageTag
 )

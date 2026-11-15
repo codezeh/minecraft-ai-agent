@@ -112,17 +112,23 @@ function isNoise(text: string) {
     </div>
 
     <div ref="listEl" class="list scroll" @scroll="onScroll">
-      <div
-        v-for="m in store.chat"
-        :key="m.seq"
-        class="line"
-        :class="[kindClass[m.kind], { noise: m.kind === 'her' && !showOutput && isNoise(m.text) }]"
-      >
-        <span class="t faint num">{{ time(m.t) }}</span>
-        <span class="who">{{ m.kind === 'me' ? '我' : m.kind === 'her' ? m.agent : '·' }}</span>
-        <span class="text">{{ m.text }}</span>
-        <span v-if="stateMark(m)" class="st" :class="m.state">{{ stateMark(m) }}</span>
-      </div>
+      <!--
+        ★ PERF-12：原来用 `display:none`（class="noise"）隐藏日志行 —— 这些 DOM **依然存在**，
+        依然参与 v-for 的 diff/样式计算，只是看不见。改 `v-if` 后它们**根本不渲染**
+        （200 行里日志常常占一半）。行 key 仍是 seq，切换开关不会错位。
+      -->
+      <template v-for="m in store.chat" :key="m.seq">
+        <div
+          v-if="!(m.kind === 'her' && !showOutput && isNoise(m.text))"
+          class="line"
+          :class="kindClass[m.kind]"
+        >
+          <span class="t faint num">{{ time(m.t) }}</span>
+          <span class="who">{{ m.kind === 'me' ? '我' : m.kind === 'her' ? m.agent : '·' }}</span>
+          <span class="text">{{ m.text }}</span>
+          <span v-if="stateMark(m)" class="st" :class="m.state">{{ stateMark(m) }}</span>
+        </div>
+      </template>
       <div v-if="store.chatGap" class="gap">
         — 期间可能断线过，断线窗口内的输出服务端不补发 —
       </div>
@@ -179,7 +185,7 @@ function isNoise(text: string) {
 .line.her .who { color: #7ee787; }
 .line.her .text { color: var(--fg); }
 .line.sys .who, .line.sys .text { color: var(--fg-faint); font-size: 11px; }
-.line.noise { display: none; }
+/* .line.noise 已删除：日志行现在用 v-if 不渲染（PERF-12），不再靠 display:none 藏 */
 
 /* #57：一条消息的投递状态（服务端无 ack，只能到"已发出"） */
 .line .st { flex: none; font-size: 10px; color: var(--fg-faint); }

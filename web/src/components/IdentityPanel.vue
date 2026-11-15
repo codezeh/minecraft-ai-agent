@@ -21,6 +21,12 @@ import {
 } from '../stores/agents'
 import { humanize } from '../api/humanize'
 import { createReceiptGuard, applyIfFresh } from '../stores/identity-receipt'
+import { clock, ensureClock } from '../stores/clock'
+// ★ WEB-01：行级 normalize（缺字段给显式默认值、数组兜底为空数组）
+import {
+  normalizeIdentityBindings, normalizeIdentityPeople, normalizeIdentityRecoveries,
+  normalizePendingCodes, normalizeThisBotPerson,
+} from '../stores/world'
 
 const busy = ref(false)
 /**
@@ -36,7 +42,15 @@ const codeLoading = ref(false)
 const err = ref('')
 const code = ref('')
 const expiresAt = ref(0)
-const now = ref(Date.now())
+/**
+ * ★ PERF-12（低）：**不再自建 1 Hz 定时器**，改用全站共享的 `stores/clock`。
+ *
+ * 缺陷原貌：本组件 `setInterval(…, 1000)` 自己维护 `now`，与 `agents.ts:300`、
+ *   `world.ts:470` 三份时钟并存 ⇒ 同一秒里 3 次互不相关的响应式变更 = 三批重渲染，
+ *   而且三份时钟有相位差，倒计时会互相错开。
+ *   现在读共享时钟（同一个值、同一刻变更 ⇒ Vue 合并 flush）。
+ */
+const now = computed(() => clock.now)
 const bindings = ref<IdentityBindingRow[]>([])
 // ★ t27：当前"离线 / 正版验证 + owner 策略"——用户在面板上就能看到自己处在哪种状态
 const mode = ref<IdentityMode | null>(null)
@@ -56,7 +70,6 @@ const peopleBackup = ref<string | null>(null)
 const recCode = ref('')
 const recExpiresAt = ref(0)
 
-let tick: ReturnType<typeof setInterval> | null = null
 
 /** 剩余秒数（≤0 表示已过期）。 */
 const remainSec = computed(() => {
@@ -100,7 +113,6 @@ async function generateRecovery(p: IdentityPersonRow) {
     if (r?.ok && r.code) {
       recCode.value = r.code
       recExpiresAt.value = r.expiresAt || (Date.now() + (r.ttlMs || 0))
-      now.value = Date.now()
       await refresh()
     } else {
       recCode.value = ''
@@ -163,8 +175,11 @@ async function refresh() {
     // 不写列表、不写模式、不写错误 —— 否则 B 先回 A 后回时，界面会显示 owner-A。
     applyIfFresh(identityGuard, ticket, r, (resp) => {
       if (resp?.ok) {
-        bindings.value = resp.bindings || []
-        pending.value = resp.pendingCodes || []
+        // ★ WEB-01：回执行**逐行 normalize** 后再进模板 —— 旧服务端/迁移中间态缺
+        //   `aliases/avatars/retired_avatars` 时，`p.aliases.length` 会让整个身份面板白屏。
+        //   四个数组一律兜底为 `[]`（不是 undefined），模板可以直接 `.length`/`v-for`。
+        bindings.value = normalizeIdentityBindings(resp.bindings) as IdentityBindingRow[]
+        pending.value = normalizePendingCodes(resp.pendingCodes)
         mode.value = resp.mode || null
         // 字段缺失一律当"正常"（旧服务端不发这两个字段，不能被当成损坏/异常）
         corrupt.value = resp.corrupt === true
@@ -173,9 +188,9 @@ async function refresh() {
         codesBackupPath.value = resp.codesCorrupt === true ? (resp.codesBackup ?? null) : null
         modeError.value = resp.modeError ?? null
         // 人表（旧服务端没有这些字段 ⇒ 一律当"空/正常"，不能误报损坏）
-        people.value = resp.people || []
-        recoveries.value = resp.recoveries || []
-        thisBotPerson.value = resp.thisBotPerson || null
+        people.value = normalizeIdentityPeople(resp.people) as IdentityPersonRow[]
+        recoveries.value = normalizeIdentityRecoveries(resp.recoveries) as IdentityRecoveryRow[]
+        thisBotPerson.value = normalizeThisBotPerson(resp.thisBotPerson)
         peopleCorrupt.value = resp.peopleCorrupt === true
         peopleBackup.value = resp.peopleCorrupt === true ? (resp.peopleBackup ?? null) : null
         err.value = ''
@@ -205,8 +220,7 @@ async function generate() {
       if (resp?.ok && resp.code) {
         code.value = resp.code
         expiresAt.value = resp.expiresAt || (Date.now() + (resp.ttlMs || 300000))
-        now.value = Date.now()
-      } else {
+        } else {
         code.value = ''
         expiresAt.value = 0
         err.value = humanize(resp?.reason)
@@ -284,10 +298,11 @@ watch(agentName, (name, prev) => {
 })
 
 onMounted(() => {
-  tick = setInterval(() => { now.value = Date.now() }, 1000)
+  ensureClock()   // ★ PERF-12：用共享时钟（幂等），不再自建 interval
   void refresh()
 })
-onUnmounted(() => { if (tick) clearInterval(tick) })
+// ★ PERF-12：共享时钟不需要本组件清理（没有本地定时器了）—— 保留 onUnmounted 的语义占位
+onUnmounted(() => { /* 无本地定时器需要清理（PERF-12） */ })
 </script>
 
 <template>
@@ -385,12 +400,13 @@ onUnmounted(() => { if (tick) clearInterval(tick) })
             <span class="tag" :class="p.state === 'active' ? 'owner' : 'expired'">
               {{ p.state === 'active' ? '已启用' : '已撤销' }}
             </span>
-            <span v-if="p.aliases.length" class="faint">别名 {{ p.aliases.join(' / ') }}</span>
+            <!-- ★ WEB-01：这三个数组字段一律兜底 `?? []`，缺字段不再让整块白屏 -->
+            <span v-if="(p.aliases ?? []).length" class="faint">别名 {{ (p.aliases ?? []).join(' / ') }}</span>
             <span v-if="p.invited_by" class="faint">· 邀请人 {{ p.invited_by }}</span>
           </div>
           <div class="prow faint">
-            <span>分身：{{ p.avatars.length ? p.avatars.join('、') : '（无）' }}</span>
-            <span v-if="p.retired_avatars.length">· 退役：{{ p.retired_avatars.join('、') }}</span>
+            <span>分身：{{ (p.avatars ?? []).length ? (p.avatars ?? []).join('、') : '（无）' }}</span>
+            <span v-if="(p.retired_avatars ?? []).length">· 退役：{{ (p.retired_avatars ?? []).join('、') }}</span>
           </div>
           <div class="prow">
             <button class="tiny ghost" :disabled="busy || p.state !== 'active'" @click="generateRecovery(p)">

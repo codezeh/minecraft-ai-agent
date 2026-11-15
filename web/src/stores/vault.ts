@@ -95,13 +95,58 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T
 }
 
+/**
+ * ★ WEB-15（低）：`/items` 的回执**必须校验是数组**，且每行字段要过一遍。
+ *
+ * 缺陷原貌：`vault.items = await call<VaultItem[]>('/items')` —— `as T` 断言，
+ *   服务端返回 `{error:…}` 或 `{}` 时 `vault.items` 会变成**非数组**，
+ *   模板 `v-for` 直接报错（整页白屏）。
+ *   另外 `putVaultItem` 拿回执的 `item.name/hint` 直接用，形状不对时界面显示 `undefined`。
+ *
+ * 修法：形状收敛（非数组 ⇒ `[]`；行内字段缺省给显式默认值），保存回执同口径。
+ */
+export function normalizeVaultItems(v: unknown): VaultItem[] {
+  if (!Array.isArray(v)) return []
+  return v.map((raw, i) => {
+    const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+    return {
+      name: typeof r.name === 'string' && r.name ? r.name : `（未命名条目#${i + 1}）`,
+      hint: typeof r.hint === 'string' ? r.hint : '',
+      updatedAt: Number.isFinite(Number(r.updatedAt)) ? Number(r.updatedAt) : 0,
+      updatedBy: typeof r.updatedBy === 'string' ? r.updatedBy : null,
+    }
+  })
+}
+
+/** `PUT /items/:name` 的回执：形状不对时用**请求里的名字**兜底（不是 `undefined`）。 */
+export function normalizeVaultItem(v: unknown, fallbackName: string): VaultItem {
+  const r = (v && typeof v === 'object' ? v : {}) as Record<string, unknown>
+  return {
+    name: typeof r.name === 'string' && r.name ? r.name : fallbackName,
+    hint: typeof r.hint === 'string' ? r.hint : '（服务端没有回 hint）',
+    updatedAt: Number.isFinite(Number(r.updatedAt)) ? Number(r.updatedAt) : Date.now(),
+    updatedBy: typeof r.updatedBy === 'string' ? r.updatedBy : null,
+  }
+}
+
+/** 值长度校验用**字节**（UTF-8），与对外文案一致（WEB-14 的 store 侧一半）。 */
+export function vaultValueBytes(value: string): number {
+  try {
+    return new TextEncoder().encode(value).length
+  } catch {
+    // 极老环境没有 TextEncoder：退回 UTF-16 码元数（**偏小**，但至少不会放行明显超限的值）
+    return value.length
+  }
+}
+
 /** 拉状态 + （解锁时）条目列表。 */
 export async function refreshVault(): Promise<void> {
   vault.error = ''
   try {
     vault.status = await call<VaultStatus>('/status')
     if (vault.status.initialized && !vault.status.locked) {
-      vault.items = await call<VaultItem[]>('/items')
+      // ★ WEB-15：非数组 ⇒ []
+      vault.items = normalizeVaultItems(await call<unknown>('/items'))
     } else {
       vault.items = []
     }
@@ -172,10 +217,13 @@ export async function putVaultItem(name: string, value: string): Promise<VaultIt
   vault.error = ''
   vault.notice = ''
   try {
-    const item = await call<VaultItem>(`/items/${encodeURIComponent(name)}`, {
+    // ★ WEB-15：回执形状不信（`as T` 已去掉），用 `normalizeVaultItem` 收敛；
+    //   名字兜底用**请求里的**名字，避免界面上出现 "已保存 undefined"。
+    const raw = await call<unknown>(`/items/${encodeURIComponent(name)}`, {
       method: 'PUT',
       body: JSON.stringify({ value }),
     })
+    const item = normalizeVaultItem(raw, name)
     vault.notice = `已保存 ${item.name}：${item.hint}（值不可再查看，只能替换）`
     await refreshVault()
     return item

@@ -79,6 +79,305 @@ async function readOnce<T>(event: string, payload: any = {}, timeoutMs = READ_TI
   }
 }
 
+// ── 行级 normalize（WEB-01：一条脏行不许炸整页）────────────────────────────
+/**
+ * ★ WEB-01（高）：只对**外层容器**做 `Array.isArray` 是不够的。
+ *
+ * 缺陷原貌：`teams/chests/items/containers/reservations/entries/events/grants` 每行都是
+ *   服务端原样回执；只要有一行字段缺失或类型不对，模板里
+ *   `e.kind.startsWith(...)`（EventsPanel:85）、`t.members.length`（TeamPanel:70-73）、
+ *   `a.item.localeCompare(...)`（StockPanel:36）、`p.aliases.length`（IdentityPanel:388/392/393）
+ *   就会抛 `TypeError` ⇒ Vue 卸载出错子树 ⇒ **整块面板/整页白屏**。
+ *   比"报错"更糟的是：空列表还会被读成"没有数据"。
+ *
+ * 修法：每个 loader 在**写回视图之前**过一遍行级 normalize：
+ *   · 缺字段给**显式默认值**（既不 undefined，也不静默丢行 —— 坏行留在列表里看得见）；
+ *   · 数组字段一律兜底 `[]`，模板可以直接 `.length` / `v-for`；
+ *   · 行主键缺失时用行号补一个稳定值，避免 `:key` 变 undefined 而串行渲染。
+ *   注意：这里**不隐藏**字段不全的行，也不改服务端语义 —— 只是让它"能显示"。
+ */
+type RawRow = Record<string, any> | null
+
+function rowOf(raw: unknown): RawRow {
+  return raw && typeof raw === 'object' ? (raw as Record<string, any>) : null
+}
+
+/** 文本字段：字符串原样，数字/布尔转字符串，其它（缺字段/null/对象）给显式默认值。 */
+export function normText(v: unknown, fallback = ''): string {
+  if (typeof v === 'string') return v
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v)
+  return fallback
+}
+
+export function normTextOrNull(v: unknown): string | null {
+  if (v == null) return null
+  const s = normText(v, '')
+  return s === '' ? null : s
+}
+
+/** 数字字段：只有有限数才算数，否则给默认值（`NaN` 进模板会让格式化函数全变 "NaN"）。 */
+export function normNum(v: unknown, fallback = 0): number {
+  const n = typeof v === 'number' ? v : Number(v)
+  return Number.isFinite(n) ? n : fallback
+}
+
+export function normNumOrNull(v: unknown): number | null {
+  if (v == null || v === '') return null
+  const n = Number(v)
+  return Number.isFinite(n) ? n : null
+}
+
+/** 布尔字段：容忍 1/0、"true"/"false"；都不是就按调用方给的默认值。 */
+export function normFlag(v: unknown, fallback = false): boolean {
+  if (typeof v === 'boolean') return v
+  if (v === 1 || v === '1' || v === 'true') return true
+  if (v === 0 || v === '0' || v === 'false') return false
+  return fallback
+}
+
+/** 数组字段一律兜底：非数组 ⇒ `[]`；数组里每行走 mapper（mapper 不会丢行）。 */
+function normRows<T>(v: unknown, map: (row: RawRow, i: number) => T): T[] {
+  if (!Array.isArray(v)) return []
+  return v.map((raw, i) => map(rowOf(raw), i))
+}
+
+/** `Record<string, number>`（容器内容）：非对象 ⇒ `{}`，值不是数就剔掉。 */
+function normCounts(v: unknown): Record<string, number> {
+  const src = rowOf(v)
+  if (!src) return {}
+  const out: Record<string, number> = {}
+  for (const [k, n] of Object.entries(src)) {
+    const num = Number(n)
+    if (Number.isFinite(num)) out[k] = num
+  }
+  return out
+}
+
+/** 行主键：缺 id 时用行号补，保证 `:key` 稳定且不重复到离谱。 */
+function normId(v: unknown, i: number, prefix: string): string {
+  const s = normText(v, '')
+  return s || `${prefix}-${i + 1}`
+}
+
+export function normalizeTeamMemberRow(raw: RawRow, i = 0): TeamRow['members'][number] {
+  return {
+    avatar_id: normText(raw?.avatar_id, `（未命名成员#${i + 1}）`),
+    role: normText(raw?.role, 'member'),
+    joined_at: normNum(raw?.joined_at, 0),
+  }
+}
+
+export function normalizeTeamRow(raw: RawRow, i = 0): TeamRow {
+  return {
+    id: normId(raw?.id, i, 'team'),
+    world_id: normText(raw?.world_id, ''),
+    name: normText(raw?.name, `（未命名队伍#${i + 1}）`),
+    created_by: normText(raw?.created_by, ''),
+    created_at: normNum(raw?.created_at, 0),
+    members: normRows(raw?.members, normalizeTeamMemberRow),
+    chests: normNum(raw?.chests, 0),
+  }
+}
+
+export function normalizeTeamChestRow(raw: RawRow, i = 0): TeamChestRow {
+  return {
+    x: normNum(raw?.x, 0),
+    y: normNum(raw?.y, 0),
+    z: normNum(raw?.z, 0),
+    added_by: normTextOrNull(raw?.added_by),
+    added_at: normNum(raw?.added_at, 0),
+  }
+}
+
+export function normalizeStockItemRow(raw: RawRow, i = 0): StockItemRow {
+  const known = normNum(raw?.known, 0)
+  const reserved = normNum(raw?.reserved, 0)
+  return {
+    // 物品名缺失也要能显示：模板里 `i.item.localeCompare(...)` 不允许 undefined
+    item: normText(raw?.item, `（未知物品#${i + 1}）`),
+    known,
+    reserved,
+    // available 缺失时按 known - reserved 算（与契约同一个式子），不是凭空 0
+    available: normNum(raw?.available, known - reserved),
+  }
+}
+
+export function normalizeStockContainerRow(raw: RawRow, i = 0): StockContainerRow {
+  void i
+  return {
+    x: normNum(raw?.x, 0),
+    y: normNum(raw?.y, 0),
+    z: normNum(raw?.z, 0),
+    items: normCounts(raw?.items),
+    updated_at: normNum(raw?.updated_at, 0),
+    dirty: normFlag(raw?.dirty, false),
+  }
+}
+
+export function normalizeReservationRow(raw: RawRow, i = 0): ReservationRow {
+  return {
+    id: normId(raw?.id, i, 'res'),
+    world_id: normText(raw?.world_id, ''),
+    item: normText(raw?.item, `（未知物品#${i + 1}）`),
+    qty: normNum(raw?.qty, 0),
+    holder: normText(raw?.holder, ''),
+    created_at: normNum(raw?.created_at, 0),
+    expires_at: normNum(raw?.expires_at, 0),
+    status: normText(raw?.status, 'unknown'),
+    consumed_qty: normNumOrNull(raw?.consumed_qty),
+    closed_at: normNumOrNull(raw?.closed_at),
+  }
+}
+
+export function normalizeLedgerRow(raw: RawRow, i = 0): LedgerRow {
+  return {
+    id: normId(raw?.id, i, 'ledger'),
+    world_id: normText(raw?.world_id, ''),
+    item: normText(raw?.item, `（未知物品#${i + 1}）`),
+    delta: normNum(raw?.delta, 0),
+    holder: normTextOrNull(raw?.holder),
+    reason: normText(raw?.reason, 'unknown'),
+    at: normNum(raw?.at, 0),
+  }
+}
+
+export function normalizeGlobalEventRow(raw: RawRow, i = 0): GlobalEventRow {
+  const payload = raw?.payload ?? null
+  return {
+    id: normId(raw?.id, i, 'event'),
+    worldId: normTextOrNull(raw?.worldId),
+    avatarId: normTextOrNull(raw?.avatarId),
+    // 模板里对 kind 做 startsWith：缺失也必须还是字符串
+    kind: normText(raw?.kind, 'unknown'),
+    payload,
+    // ★ WEB-07：`payloadText` **在这里算一次**（不再由模板每帧每行算两遍：title + 文本）。
+    //   注意它先过 `redactPayload`（第二道闸），所以预计算不会把凭据留在缓存里。
+    payloadText: payloadText(payload),
+    at: normNum(raw?.at, 0),
+  }
+}
+
+export function normalizeEventKindStat(raw: RawRow, i = 0) {
+  return {
+    kind: normText(raw?.kind, `unknown-${i + 1}`),
+    count: normNum(raw?.count, 0),
+    firstAt: normNum(raw?.firstAt, 0),
+    lastAt: normNum(raw?.lastAt, 0),
+  }
+}
+
+export function normalizeVisitGrantRow(raw: RawRow, i = 0): VisitGrantRow {
+  return {
+    grantId: normId(raw?.grantId, i, 'grant'),
+    hostId: normTextOrNull(raw?.hostId) ?? undefined,
+    guestId: normTextOrNull(raw?.guestId) ?? undefined,
+    issuedAt: normNumOrNull(raw?.issuedAt) ?? undefined,
+    expiresAt: normNumOrNull(raw?.expiresAt) ?? undefined,
+    maxUses: normNumOrNull(raw?.maxUses) ?? undefined,
+    usedCount: normNumOrNull(raw?.usedCount) ?? undefined,
+    usedAt: normNumOrNull(raw?.usedAt),
+    revokedAt: normNumOrNull(raw?.revokedAt),
+    note: normTextOrNull(raw?.note),
+  }
+}
+
+export function normalizeKnownPeerRow(raw: RawRow, i = 0): KnownPeerRow {
+  return {
+    peerId: normId(raw?.peerId, i, 'peer'),
+    lastAddr: normTextOrNull(raw?.lastAddr),
+    firstSeen: normNum(raw?.firstSeen, 0),
+    lastSeen: normNum(raw?.lastSeen, 0),
+    cardSeq: normNum(raw?.cardSeq, 0),
+  }
+}
+
+export function normalizeAllowedPeerRow(raw: RawRow, i = 0): AllowedPeerRow {
+  return {
+    peerId: normId(raw?.peerId, i, 'allowed'),
+    addedAt: normNum(raw?.addedAt, 0),
+    note: normTextOrNull(raw?.note),
+  }
+}
+
+/** `expired` 是**字符串 id 数组**（服务端真机形状）：非字符串的元素一律剔掉，别让它进模板。 */
+export function normalizeExpiredIds(v: unknown): string[] {
+  if (!Array.isArray(v)) return []
+  return v.map((x) => normText(x, '')).filter((x) => x !== '')
+}
+
+/**
+ * ★ WEB-01（IdentityPanel 那三处）：`IdentityPanel.vue:388/392/393` 直接读
+ *   `p.aliases.length` / `p.avatars.join()` / `p.retired_avatars.join()`。
+ *   旧服务端（或迁移中间态）没有这些数组字段时，一行 `people` 就够让整个身份面板白屏。
+ *   这三个 normalize 与上面同一条口径：缺字段 ⇒ 显式默认值（数组 ⇒ `[]`）。
+ *   类型来自 `stores/agents.ts` 的契约，这里只做形状收敛，不改语义。
+ */
+export function normalizeIdentityBindingRow(raw: RawRow, i = 0) {
+  return {
+    uuid: normTextOrNull(raw?.uuid),
+    name: normTextOrNull(raw?.name),
+    level: normText(raw?.level, 'unknown'),
+    boundAt: normNum(raw?.boundAt, 0),
+    expiresAt: normNum(raw?.expiresAt, 0),
+    expired: normFlag(raw?.expired, false),
+    weak: normFlag(raw?.weak, false),
+  }
+}
+
+export function normalizeIdentityPersonRow(raw: RawRow, i = 0) {
+  const strList = (v: unknown): string[] => {
+    if (!Array.isArray(v)) return []
+    return v.map((x) => normText(x, '')).filter((x) => x !== '')
+  }
+  return {
+    id: normId(raw?.id, i, 'person'),
+    name: normText(raw?.name, `（未命名的人#${i + 1}）`),
+    aliases: strList(raw?.aliases),
+    state: normText(raw?.state, 'unknown'),
+    avatars: strList(raw?.avatars),
+    retired_avatars: strList(raw?.retired_avatars),
+    invited_by: normTextOrNull(raw?.invited_by),
+    invited_at: normNum(raw?.invited_at, 0),
+    revoked_by: normTextOrNull(raw?.revoked_by),
+    revoked_at: normNum(raw?.revoked_at, 0),
+  }
+}
+
+export function normalizeIdentityRecoveryRow(raw: RawRow, i = 0) {
+  return {
+    id: normId(raw?.id, i, 'recovery'),
+    person_id: normText(raw?.person_id, ''),
+    created_at: normNum(raw?.created_at, 0),
+    expires_at: normNum(raw?.expires_at, 0),
+    created_by: normTextOrNull(raw?.created_by),
+  }
+}
+
+/** 待核销的码元数据（`{expiresAt, sessionId}`）：缺字段给 0/null，不丢行。 */
+export function normalizePendingCodeRow(raw: RawRow) {
+  return {
+    expiresAt: normNum(raw?.expiresAt, 0),
+    sessionId: normTextOrNull(raw?.sessionId),
+  }
+}
+
+/** 这只 bot 归谁（`thisBotPerson`）：整体形状也不可信，逐字段收敛。 */
+export function normalizeThisBotPerson(raw: unknown) {
+  const src = rowOf(raw)
+  if (!src) return null
+  return {
+    id: normText(src.id, ''),
+    name: normText(src.name, '（未命名的人）'),
+    state: normText(src.state, 'unknown'),
+  }
+}
+
+/** 身份面板四组数组：**一律返回数组**，模板可以直接 `.length` / `v-for`。 */
+export function normalizeIdentityBindings(v: unknown) { return normRows(v, normalizeIdentityBindingRow) }
+export function normalizeIdentityPeople(v: unknown) { return normRows(v, normalizeIdentityPersonRow) }
+export function normalizeIdentityRecoveries(v: unknown) { return normRows(v, normalizeIdentityRecoveryRow) }
+export function normalizePendingCodes(v: unknown) { return normRows(v, normalizePendingCodeRow) }
+
 // ── 队伍 ──────────────────────────────────────────────────────────────────
 
 export const teamView = reactive({
@@ -117,7 +416,8 @@ export async function loadTeams(botName = ''): Promise<void> {
   teamView.phase = out.phase
   teamView.message = out.message
   if (out.phase !== 'ok') { teamView.teams = []; return }
-  teamView.teams = Array.isArray(out.data?.teams) ? out.data!.teams! : []
+  teamView.teams = normRows(out.data?.teams, normalizeTeamRow) // WEB-01：行级 normalize
+
   teamView.worldId = String(out.data?.worldId ?? '')
   const name = String(botName ?? '').trim()
   teamView.botTeam = name
@@ -141,7 +441,7 @@ export async function loadTeamChests(teamId: string, botName: string, teamSeq = 
   if (seq !== chestSeq || teamSeq !== teamsSeq) return // RACE-GUARD chest：旧回执 / 上一代队伍的仓库 ⇒ 丢弃
   teamView.chestPhase = out.phase
   teamView.chestMessage = out.message
-  teamView.chests = out.phase === 'ok' && Array.isArray(out.data?.chests) ? out.data!.chests! : []
+  teamView.chests = out.phase === 'ok' ? normRows(out.data?.chests, normalizeTeamChestRow) : []
 }
 
 // ── 库存（按存档，**不按队**）──────────────────────────────────────────────
@@ -187,10 +487,10 @@ export async function loadStock(): Promise<void> {
     stockView.worldId = ''
     return
   }
-  stockView.items = Array.isArray(out.data?.items) ? out.data!.items! : []
-  stockView.containers = Array.isArray(out.data?.containers) ? out.data!.containers! : []
-  stockView.reservations = Array.isArray(out.data?.reservations) ? out.data!.reservations! : []
-  stockView.expired = Array.isArray(out.data?.expired) ? out.data!.expired! : []
+  stockView.items = normRows(out.data?.items, normalizeStockItemRow)                 // WEB-01
+  stockView.containers = normRows(out.data?.containers, normalizeStockContainerRow)  // WEB-01
+  stockView.reservations = normRows(out.data?.reservations, normalizeReservationRow) // WEB-01
+  stockView.expired = normalizeExpiredIds(out.data?.expired)
   stockView.worldId = String(out.data?.worldId ?? '')
 }
 
@@ -204,7 +504,7 @@ export async function loadLedger(limit = stockView.ledgerLimit): Promise<void> {
   if (seq !== ledgerSeq) return // RACE-GUARD ledger：旧账本回执 ⇒ 丢弃
   stockView.ledgerPhase = out.phase
   stockView.ledgerMessage = out.message
-  stockView.ledger = out.phase === 'ok' && Array.isArray(out.data?.entries) ? out.data!.entries! : []
+  stockView.ledger = out.phase === 'ok' ? normRows(out.data?.entries, normalizeLedgerRow) : [] // WEB-01
 }
 
 /** 预占中（status='held'）：服务端快照已经只回 held 行，这里再筛一次是防回执形状变化。 */
@@ -272,6 +572,8 @@ export const eventsView = reactive({
   cursor: null as { at: number; id: string } | null,
   /** 还有没有更多：回执行数 == limit 就认为可能还有（服务端不给 total，这里如实标"可能"）。 */
   mayHaveMore: false,
+  /** ★ WEB-07：视图里是否已经因为 `MAX_EVENTS_VIEW` 裁掉了更早的行（界面必须说出来）。 */
+  truncated: false,
   loadingMore: false,
   moreMessage: '',
 })
@@ -327,13 +629,35 @@ export async function loadEvents(reset = true): Promise<void> {
     return
   }
   if (out.phase !== 'ok') return
-  const rows = Array.isArray(out.data?.events) ? out.data!.events! : []
-  eventsView.events = reset ? rows : mergeEvents(eventsView.events, rows)
+  const rows = normRows(out.data?.events, normalizeGlobalEventRow) // WEB-01：kind/at/id 缺一不可
+  eventsView.events = capEvents(reset ? rows : mergeEvents(eventsView.events, rows))
   const last = eventsView.events[eventsView.events.length - 1]
   eventsView.cursor = last ? { at: Number(last.at), id: String(last.id) } : eventsView.cursor
   // 窗口用 `at >= since`（宁重不漏）：回执满一页就只能说"可能还有"，不能断言"就这些"
   eventsView.mayHaveMore = rows.length >= eventsView.limit
   eventsView.moreMessage = ''
+}
+
+/**
+ * ★ WEB-07（低）：事件列表**必须有上限**。
+ *
+ * 缺陷原貌：`eventsView.events = mergeEvents(...)` 只增不减 —— "继续往后读"点到底
+ *   就能把几万条事件全铺进响应式数组，而模板是 `v-for` 全量渲染 + 每行再算一次 payload 文本：
+ *   重库/长窗口下页面会直接卡死（不是慢，是不响应）。
+ *
+ * 口径：**留住最新的** `MAX_EVENTS_VIEW` 条（时间线是"最近的更有用"），
+ *   并在截断时把游标语义保持正确 —— 游标取"保留后的最后一条"，翻页仍可继续往后读。
+ *   截断是**可见的**（`truncated` 标记），界面上会说明"更早的已裁掉"，不假装列表完整。
+ */
+export const MAX_EVENTS_VIEW = 1000
+
+function capEvents(rows: GlobalEventRow[]): GlobalEventRow[] {
+  if (rows.length <= MAX_EVENTS_VIEW) {
+    eventsView.truncated = false
+    return rows
+  }
+  eventsView.truncated = true
+  return rows.slice(rows.length - MAX_EVENTS_VIEW)
 }
 
 function mergeEvents(a: GlobalEventRow[], b: GlobalEventRow[]): GlobalEventRow[] {
@@ -371,7 +695,7 @@ export async function loadEventStats(): Promise<void> {
   if (seq !== eventStatsSeq) return // RACE-GUARD stats：旧的 events:stats 回执 ⇒ 丢弃
   eventsStats.phase = out.phase
   eventsStats.message = out.message
-  eventsStats.kinds = out.phase === 'ok' && Array.isArray(out.data?.kinds) ? out.data!.kinds! : []
+  eventsStats.kinds = out.phase === 'ok' ? normRows(out.data?.kinds, normalizeEventKindStat) : [] // WEB-01
 }
 
 /** 过滤下拉的 kind 清单：服务端统计优先，否则静态白名单副本。 */
@@ -390,7 +714,18 @@ export const kindSourceNote = computed(() =>
  * 事件 → 可显示文本：**先剔掉 token/hash 这类字段**再序列化。
  * 服务端本来就只写"标识"，这里是第二道闸（防将来有人往 payload 里塞凭据后直接铺到屏幕上）。
  */
-const SECRET_KEY_RE = /(token|secret|passwd|password|hash|sha256|pubkey|private|signature|sig)$/i
+/**
+ * ★ WEB-13（低）：**去掉结尾锚 `$`**。
+ *
+ * 缺陷原貌：`/(token|secret|…)$/i` 只匹配"键名以这些词**结尾**"的字段。
+ *   于是 `tokenSha256`、`signatureB64`、`hashPrefix`、`privateKeyPem`、`sigValue` 这类
+ *   **前缀式/中缀式**键名全部漏过 —— 而它们恰恰是真实世界里最常见的写法。
+ *   这是"第二道闸"，漏了就等于没有。
+ *
+ * 现在的口径（与报告建议一致）：**包含即脱敏**。宁可多藏一个无害字段，
+ *   也不要漏一个凭据；第一道闸（服务端只写标识）仍然在。
+ */
+const SECRET_KEY_RE = /(token|secret|passwd|password|hash|sha256|pubkey|publickey|privatekey|private|signature|sig|cookie|api[_-]?key|credential)/i
 
 export function redactPayload(payload: any): any {
   if (payload == null) return payload
@@ -443,9 +778,10 @@ export async function loadFederation(): Promise<void> {
     return
   }
   const d = out.data!
-  federationView.grants = Array.isArray(d.grants) ? d.grants : []
-  federationView.knownPeers = Array.isArray(d.knownPeers) ? d.knownPeers : []
-  federationView.allowedPeers = Array.isArray(d.allowedPeers) ? d.allowedPeers : []
+  // WEB-01：联邦三张表同样逐行 normalize（凭证一行脏掉就会让整页 FederationPanel 消失）
+  federationView.grants = normRows(d.grants, normalizeVisitGrantRow)
+  federationView.knownPeers = normRows(d.knownPeers, normalizeKnownPeerRow)
+  federationView.allowedPeers = normRows(d.allowedPeers, normalizeAllowedPeerRow)
   federationView.visitorWired = typeof d.visitorWired === 'boolean' ? d.visitorWired : null
 }
 
@@ -462,10 +798,10 @@ export function grantState(g: VisitGrantRow, now = Date.now()): { label: string;
 
 // ── 时钟：预占到期的倒计时要自己走，不能等人按刷新 ────────────────────────
 
-export const clock = reactive({ now: Date.now() })
-let clockTimer: ReturnType<typeof setInterval> | null = null
-
-export function ensureClock(): void {
-  if (clockTimer) return
-  clockTimer = setInterval(() => { clock.now = Date.now() }, 1000)
-}
+/**
+ * ★ PERF-12：这里**不再自建 interval**。原来本文件、`agents.ts`、`IdentityPanel.vue`
+ *   各有一个 1 Hz 定时器 ⇒ 同一秒里三次互不相关的响应式变更 = 三批重渲染。
+ *   现在全站共用 `./clock` 的那一个（值相同、时刻相同 ⇒ Vue 合并成一次 flush）。
+ *   保留 `clock` / `ensureClock` 的导出名，是为了不动已有 import（ZeroView/面板都在用）。
+ */
+export { clock, ensureClock } from './clock'

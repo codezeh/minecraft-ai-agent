@@ -51,7 +51,12 @@ resource-pack=
 resource-pack-id=
 resource-pack-prompt=
 resource-pack-sha1=
-server-ip=
+# ★ SEC-02（2026-11-15）：默认只绑本机（127.0.0.1）。
+#   这一行的**唯一真源**是 config/network.json：provision.ps1 生成配置后会跑
+#   `node mindcraft/tools/server-net.mjs apply` 把它覆盖成 network.json 的值。
+#   空值 = 监听 0.0.0.0（局域网可达；离线模式下可被冒名进服）—— 所以模板默认写 127.0.0.1。
+#   要改网络请改 config/network.json 再 apply，不要手改这里。
+server-ip=127.0.0.1
 server-port=25565
 simulation-distance=6
 spawn-monsters=true

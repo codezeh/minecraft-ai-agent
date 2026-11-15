@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import {
   config, loadConfig, saveGroup, clearConfigMessages, groupMeta,
@@ -180,6 +180,58 @@ function toggleInsecure(): void {
   confirmInsecure.value = true
 }
 
+/**
+ * ★ WEB-19（低）：确认弹窗要有**对话框语义 + 焦点管理**。
+ *
+ * 缺陷原貌：`<div class="modal-mask"><div class="modal">…</div></div>` ——
+ *   · 没有 `role="dialog"`/`aria-modal`：读屏用户不知道"这是弹窗，焦点应该在这里"；
+ *   · 没有焦点捕获：Tab 会跑到背后的表单里，键盘用户可能改到看不见的控件；
+ *   · **没有 Esc 关闭**：键盘用户只能 Tab 到"取消"再回车；
+ *   · 关闭后焦点不归还 ⇒ 焦点掉回 `<body>`，接着 Tab 从页面开头重来。
+ *
+ * 修法：弹窗容器加 `role="dialog" aria-modal="true"` + `aria-labelledby` 指向标题；
+ *   打开时**聚焦"取消"**（安全默认：回车=取消，不是"我明白风险"）；
+ *   Esc ⇒ `rejectInsecure()`；Tab/Shift+Tab 在弹窗内循环（焦点捕获）；
+ *   关闭后把焦点还给打开它的那个按钮。
+ */
+const modalEl = ref<HTMLElement | null>(null)
+const cancelBtn = ref<HTMLButtonElement | null>(null)
+/** 打开弹窗前的焦点（关闭后归还）。 */
+let focusBeforeModal: HTMLElement | null = null
+
+watch(confirmInsecure, async (open) => {
+  if (open) {
+    focusBeforeModal = (document.activeElement as HTMLElement) || null
+    await nextTick()
+    cancelBtn.value?.focus()   // 安全默认：焦点在"取消"上
+    return
+  }
+  const back = focusBeforeModal
+  focusBeforeModal = null
+  await nextTick()
+  back?.focus?.()
+})
+
+/** 焦点捕获：Tab 只在弹窗内的可聚焦元素之间循环。 */
+function onModalKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') { e.preventDefault(); rejectInsecure(); return }
+  if (e.key !== 'Tab') return
+  const root = modalEl.value
+  if (!root) return
+  const focusables = Array.from(
+    root.querySelectorAll<HTMLElement>('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'),
+  ).filter((el) => !el.hasAttribute('disabled'))
+  if (!focusables.length) return
+  const first = focusables[0]
+  const last = focusables[focusables.length - 1]
+  const active = document.activeElement as HTMLElement | null
+  if (e.shiftKey && (active === first || !root.contains(active))) {
+    e.preventDefault(); last.focus()
+  } else if (!e.shiftKey && active === last) {
+    e.preventDefault(); first.focus()
+  }
+}
+
 function acceptInsecure(): void {
   form.runtime.allow_insecure_coding = true
   confirmInsecure.value = false
@@ -199,9 +251,22 @@ const impersonationRisk = computed(
   () => form.network.bind === 'all' && form.network.onlineMode === false,
 )
 
-const policy = computed(() => config.data?.meta.policy ?? null)
-const pendingNetwork = computed(() => config.data?.meta.pendingApply.network === true)
-const backupLog = computed(() => config.data?.meta.backupLogTail ?? { exists: false, lines: [] })
+/**
+ * ★ WEB-06（中）：把 `meta` 提成**一个** computed，并逐层兜底。
+ *
+ * 缺陷原貌：视图里散着 `config.data?.meta.pendingApply.network`、`config.data?.meta.backupLogTail ?? …`
+ *   这类链式取值 —— 可选链**只保护第一层**：`meta` 存在但 `pendingApply` 缺失时照样抛
+ *   `TypeError`，整个设置页渲染失败（而在 `as T` 时代，这种形状缺口编译期看不见）。
+ *   现在 `stores/config.ts` 的 `assertConfigResponse()` 已经保证 `meta/groups/pendingApply/
+ *   backupLogTail/agents/profiles` 都在；这里再把"读不到"收敛成明确的空值，
+ *   模板里只碰 `meta.*`，不再出现三层裸链。
+ */
+const meta = computed(() => config.data?.meta ?? null)
+const policy = computed(() => meta.value?.policy ?? null)
+const pendingNetwork = computed(() => meta.value?.pendingApply?.network === true)
+const backupLog = computed(() => meta.value?.backupLogTail ?? { exists: false, lines: [] })
+const metaAgents = computed(() => meta.value?.agents ?? [])
+const metaProfiles = computed(() => meta.value?.profiles ?? [])
 
 onMounted(() => {
   void reload()
@@ -213,7 +278,7 @@ onMounted(() => {
     <div class="head">
       <h2>设置中心</h2>
       <span class="faint small">
-        四个配置源统一到一页；**生效方式各不相同**，每组标题旁有标签，别改完以为立刻就生效了。
+        四个配置源统一到一页；<b>生效方式各不相同</b>，每组标题旁有标签，别改完以为立刻就生效了。
       </span>
       <div class="spacer" />
       <button :disabled="config.loading || config.saving" @click="reload">
@@ -578,13 +643,13 @@ onMounted(() => {
           <div class="thead row">
             <span class="c1">agent</span><span class="c2">profile</span><span class="c3">model</span><span class="c4">api</span>
           </div>
-          <div v-for="a in config.data?.meta.agents ?? []" :key="a.name" class="trow row">
+          <div v-for="a in metaAgents" :key="a.name" class="trow row">
             <span class="c1 mono">{{ a.name }}</span>
             <span class="c2 mono">{{ a.profile ?? '-' }}</span>
             <span class="c3 mono">{{ a.model ?? '-' }}</span>
             <span class="c4 mono">{{ a.api ?? '-' }}</span>
           </div>
-          <div v-if="!(config.data?.meta.agents ?? []).length" class="faint small pad">
+          <div v-if="!metaAgents.length" class="faint small pad">
             当前没有在线 agent（启动一个后这里会显示它实际在用的 profile 与 model）。
           </div>
         </div>
@@ -593,13 +658,13 @@ onMounted(() => {
           <div class="thead row">
             <span class="c1">配置里的 profile</span><span class="c2">name</span><span class="c3">model</span><span class="c4">api</span>
           </div>
-          <div v-for="p in config.data?.meta.profiles ?? []" :key="p.file" class="trow row">
+          <div v-for="p in metaProfiles" :key="p.file" class="trow row">
             <span class="c1 mono">{{ p.file }}</span>
             <span class="c2 mono">{{ p.ok ? (p.name ?? '-') : '读取失败' }}</span>
             <span class="c3 mono">{{ p.model ?? '-' }}</span>
             <span class="c4 mono">{{ p.api ?? '-' }}</span>
           </div>
-          <div v-if="!(config.data?.meta.profiles ?? []).length" class="faint small pad">
+          <div v-if="!metaProfiles.length" class="faint small pad">
             配置里没有声明 profiles（settings.js 的 profiles 为空）。
           </div>
         </div>
@@ -607,10 +672,22 @@ onMounted(() => {
     </section>
 
     <!-- allow_insecure_coding 的二次确认 -->
-    <div v-if="confirmInsecure" class="modal-mask">
-      <div class="modal">
-        <h3>⚠ 确认开启「允许模型写并执行代码」？</h3>
-        <p>
+    <!-- ★ WEB-19：dialog 语义 + 焦点捕获 + Esc 关闭（见 script 里的 onModalKeydown/watch） -->
+    <div
+      v-if="confirmInsecure"
+      class="modal-mask"
+      @keydown="onModalKeydown"
+    >
+      <div
+        ref="modalEl"
+        class="modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="insecure-modal-title"
+        aria-describedby="insecure-modal-desc"
+      >
+        <h3 id="insecure-modal-title">⚠ 确认开启「允许模型写并执行代码」？</h3>
+        <p id="insecure-modal-desc">
           开启后，模型可以在<strong>你这台电脑上写文件并执行代码</strong> ——
           这等于把<strong>本机 root</strong> 交出去（不是受限沙箱：SES Compartment 挡不住宿主 realm，
           历史审计已实测）。
@@ -620,7 +697,7 @@ onMounted(() => {
         </p>
         <div class="row">
           <button class="danger" @click="acceptInsecure">我明白风险，开启</button>
-          <button @click="rejectInsecure">取消</button>
+          <button ref="cancelBtn" @click="rejectInsecure">取消</button>
         </div>
       </div>
     </div>

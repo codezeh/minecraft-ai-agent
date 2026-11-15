@@ -242,13 +242,27 @@ function Write-Report {
 
     $passed = @($script:results | Where-Object { $_.status -eq 'PASS' }).Count
     $failed = @($script:results | Where-Object { $_.status -eq 'FAIL' }).Count
+    # ★ OPS-14（2026-11-15）：verdict 有**两个**条件（0 失败 **且** 断言条数正好等于期望），
+    #   而退出码以前只看 $failed。两者会分叉：将来若新增/条件跳过断言，就会得到
+    #   report.json 里 verdict=FAIL 但进程 exit 0 —— "证据文件"与"退出码"互相矛盾，
+    #   事后无法判断该信哪个。现在退出码**由 verdict 单一决定**（见文件末尾），
+    #   并且报告里显式写出「期望 N 条 / 实际 M 条」，让缺口一眼可见。
+    $expectedN = [int]$script:expectedAssertions
+    $actualN = [int]$script:results.Count
     $report = [ordered]@{
         createdAt   = (Get-Date).ToString('o')
         backupDir   = $script:resolvedBackup
         drillDir    = $drillRoot
         ports       = [ordered]@{ server = $Port; rcon = $RconPort }
-        summary     = [ordered]@{ pass = $passed; fail = $failed; total = $script:results.Count }
-        verdict     = $(if ($failed -eq 0 -and $script:results.Count -eq $script:expectedAssertions) { 'PASS' } else { 'FAIL' })
+        summary     = [ordered]@{
+            pass              = $passed
+            fail              = $failed
+            total             = $actualN
+            expected          = $expectedN
+            actual            = $actualN
+            assertionsMatched = ($actualN -eq $expectedN)
+        }
+        verdict     = $(if ($failed -eq 0 -and $actualN -eq $expectedN) { 'PASS' } else { 'FAIL' })
         assertions  = $script:results.ToArray()
         ignoredNetworkErrors = $script:ignored.ToArray()
         evidence    = [ordered]@{
@@ -265,7 +279,12 @@ function Write-Report {
     $lines.Add("- 备份：``$($script:resolvedBackup)``")
     $lines.Add("- 演练目录：``$drillRoot``")
     $lines.Add("- 端口：server=$Port rcon=$RconPort")
-    $lines.Add("- 结论：**$($report.verdict)**（PASS $passed / FAIL $failed，共 $($script:results.Count) 条）")
+    # ★ OPS-14：报告里显式写「期望 N 条 / 实际 M 条」。用 -f 拼装（Windows PowerShell 5.1
+    #   不接受"双引号串里嵌 $( ) 再嵌单引号串"的写法，那会报 "string is missing the terminator"）。
+    $mismatchNote = ''
+    if ($actualN -ne $expectedN) { $mismatchNote = ' ← 条数不符，这就是 FAIL 的原因' }
+    $lines.Add(("- 结论：**{0}**（PASS {1} / FAIL {2}；断言 **期望 {3} 条 / 实际 {4} 条**{5}）" -f `
+                $report.verdict, $passed, $failed, $expectedN, $actualN, $mismatchNote))
     $lines.Add('')
     $lines.Add('| # | 断言 | 结果 | 证据 |')
     $lines.Add('|---|---|---|---|')
@@ -280,7 +299,7 @@ function Write-Report {
     }
     $mdPath = Join-Path $drillRoot 'report.md'
     [System.IO.File]::WriteAllText($mdPath, (($lines -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
-    return @{ json = $jsonPath; md = $mdPath; pass = $passed; fail = $failed }
+    return @{ json = $jsonPath; md = $mdPath; pass = $passed; fail = $failed; verdict = [string]$report.verdict; expected = $expectedN; actual = $actualN }
 }
 
 # ════════════════════════════════════════════════════════════════════
@@ -765,8 +784,10 @@ try {
     Add-Result 15 'server-config.zip 按包内契约剥离 Leaf 前缀并落位（内容=备份）' $contractOk $contractDetail
 
     $rep = Write-Report
+    # ★ OPS-14：退出码由 verdict **单一决定**（不再只看 $rep.fail）。
+    #   verdict=PASS 需要同时满足"0 失败"与"断言条数=期望"，任何一个不满足都必须 exit 1。
     $exitCode = 0
-    if ($rep.fail -gt 0) { $exitCode = 1 }
+    if ($rep.verdict -ne 'PASS') { $exitCode = 1 }
 } catch {
     Write-Host "演练中断：$($_.Exception.Message)" -ForegroundColor Red
     # 不是一条断言，而是"演练被中断"的显式记录：报告里必须能看出为什么没跑完
@@ -795,12 +816,19 @@ if (-not $KeepArtefacts) {
 
 $passed = @($script:results | Where-Object { $_.status -eq 'PASS' }).Count
 $failed = @($script:results | Where-Object { $_.status -eq 'FAIL' }).Count
+$expectedN = [int]$script:expectedAssertions
+$actualN = [int]$script:results.Count
+$verdict = $(if ($failed -eq 0 -and $actualN -eq $expectedN) { 'PASS' } else { 'FAIL' })
 Write-Host ''
 Write-Host '────────────────────────────────────────────'
-if ($failed -eq 0) {
-    Write-Host "恢复演练 PASS：$passed/$($script:results.Count) 条断言通过" -ForegroundColor Green
+# ★ OPS-14：控制台结论与 report.json / 退出码同源（三处不许各说各话）
+if ($verdict -eq 'PASS') {
+    Write-Host ("恢复演练 PASS：{0}/{1} 条断言通过（期望 {2} 条 / 实际 {3} 条）" -f $passed, $actualN, $expectedN, $actualN) -ForegroundColor Green
 } else {
-    Write-Host "恢复演练 FAIL：$passed 通过 / $failed 失败" -ForegroundColor Red
+    Write-Host ("恢复演练 FAIL：{0} 通过 / {1} 失败（期望 {2} 条 / 实际 {3} 条）" -f $passed, $failed, $expectedN, $actualN) -ForegroundColor Red
+    if ($actualN -ne $expectedN) {
+        Write-Host ("   ✗ 断言条数不符：期望 {0} 条、实际只落了 {1} 条 —— 有断言没跑（verdict 因此为 FAIL）" -f $expectedN, $actualN) -ForegroundColor Red
+    }
     foreach ($r in @($script:results | Where-Object { $_.status -eq 'FAIL' })) {
         Write-Host "   ✗ #$($r.id) $($r.name) — $($r.detail)" -ForegroundColor Red
     }

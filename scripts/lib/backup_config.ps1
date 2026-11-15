@@ -52,6 +52,9 @@ function Get-BackupConfig {
     $cfg = Get-BackupConfigDefaults
     $warnings = New-Object System.Collections.Generic.List[string]
     $fromFile = $false
+    # ★ SEC-04：配置里出现"放宽口令脱敏"的请求（excludeSecrets=false）时置位。
+    #   调用方（backup-world.ps1）据此**显式失败**，绝不静默按放宽执行。
+    $relaxRequested = $false
 
     if (-not (Test-Path -LiteralPath $ConfigPath)) {
         $warnings.Add("配置文件不存在：$ConfigPath（按默认值：enabled=true, onServerStop=true, dailyAt=04:30, keep=7）")
@@ -73,13 +76,37 @@ function Get-BackupConfig {
                 if ($s -match '^([01]\d|2[0-3]):[0-5]\d$') { $cfg.dailyAt = $s }
                 else { $warnings.Add("dailyAt 格式非法（$s，应为 HH:mm）→ 用默认 04:30") }
             }
+            # ★ OPS-05（2026-11-15）：`keep: 0` 以前**校验通过**（`-ge 0`），而 backup-world.ps1 的
+            #   保留策略写的是 `if ($Keep -gt 0)` ⇒ 0 的真实效果是「**永不清理**」，与用户写下 0 时
+            #   的心理预期（"不保留旧的"）正好相反。两者必须选一个并写死：
+            #     方案 A（本实现）：0 判为**非法**，1-365 才是合法区间，明确告知"0 不代表不保留"；
+            #     方案 B：保留 0 但语义改成"只留本次"——它要显式排除刚建的那份，
+            #             一次写漏就会把唯一的回滚材料删掉（fail-open 的风险太大）。
+            #   选 A：留着 0 只会继续制造"配置里写着 0、实际永不清理"的假证据；
+            #   想只留少份就写 1（语义无歧义、且最坏情况是保留一份而不是删光）。
             if ($null -ne $raw.keep) {
                 $k = 0
-                if ([int]::TryParse([string]$raw.keep, [ref]$k) -and $k -ge 0 -and $k -le 365) { $cfg.keep = $k }
-                else { $warnings.Add("keep 非法（$($raw.keep)，应为 0-365）→ 用默认 7") }
+                if ([int]::TryParse([string]$raw.keep, [ref]$k) -and $k -ge 1 -and $k -le 365) { $cfg.keep = $k }
+                elseif ([int]::TryParse([string]$raw.keep, [ref]$k) -and $k -eq 0) {
+                    $warnings.Add("keep=0 不被接受（0 **不代表**「不保留旧备份」；旧版本还把它当「永不清理」）→ 用默认 7。想只留最新 1 份请写 keep=1")
+                }
+                else { $warnings.Add("keep 非法（$($raw.keep)，应为 1-365）→ 用默认 7") }
             }
             if ($null -ne $raw.excludeSecrets) {
-                if ($raw.excludeSecrets -is [bool]) { $cfg.excludeSecrets = $raw.excludeSecrets }
+                if ($raw.excludeSecrets -is [bool]) {
+                    if ($raw.excludeSecrets) {
+                        $cfg.excludeSecrets = $true
+                    } else {
+                        # ★ SEC-04（2026-11-15）：配置文件**只准更严**。
+                        #   以前 `excludeSecrets:false` 会被原样接受 ⇒ 任何能写 config/backup.json 的
+                        #   本机用户改一行 JSON，下一次自动备份就把**明文 RCON 口令**打进 backups/。
+                        #   现在配置里的 false 不生效（按 true 处理），并置位 secretsRelaxRequested，
+                        #   让 backup-world.ps1 显式失败 —— "配置想放宽"必须被看见，不能被静默忽略。
+                        $cfg.excludeSecrets = $true
+                        $relaxRequested = $true
+                        $warnings.Add('配置里的 excludeSecrets=false 不被接受（配置文件只允许"更严"的方向：要带明文口令必须命令行显式 -IncludeSecrets）→ 按 true 处理，本次备份会拒绝执行')
+                    }
+                }
                 else { $warnings.Add("excludeSecrets 不是布尔值 → 用默认 true") }
             }
         } catch {
@@ -88,14 +115,16 @@ function Get-BackupConfig {
     }
 
     return [pscustomobject]@{
-        enabled        = [bool]$cfg.enabled
-        onServerStop   = [bool]$cfg.onServerStop
-        dailyAt        = [string]$cfg.dailyAt
-        keep           = [int]$cfg.keep
-        excludeSecrets = [bool]$cfg.excludeSecrets
-        configPath     = $ConfigPath
-        fromFile       = $fromFile
-        warnings       = $warnings
+        enabled               = [bool]$cfg.enabled
+        onServerStop          = [bool]$cfg.onServerStop
+        dailyAt               = [string]$cfg.dailyAt
+        keep                  = [int]$cfg.keep
+        excludeSecrets        = [bool]$cfg.excludeSecrets
+        # ★ SEC-04：true ⇒ 配置文件请求过"明文口令"，调用方必须拒绝执行（只认命令行 -IncludeSecrets）
+        secretsRelaxRequested = [bool]$relaxRequested
+        configPath            = $ConfigPath
+        fromFile              = $fromFile
+        warnings              = $warnings
     }
 }
 
@@ -116,6 +145,20 @@ function Write-BackupAutoLog {
     $dir = Split-Path -Parent $path
     try {
         if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        # ★ OPS-17（2026-11-15）：这个文件只追加、**没有上限** —— 每日计划任务 + 每次停服都写一行，
+        #   而它是"到底备没备"的唯一证据源；Get-ConsecutiveSkipCount / install-backup-task 的冒烟
+        #   都要全量读它（`@(Get-Content).Count`），文件越大这些判据越慢。
+        #   策略：追加前若已超过 1MB ⇒ 轮转成 `backup-auto.log.1`（只留 1 份），再写新行。
+        #   单文件因此封顶约 1MB（含本次写入），历史不会丢，只是一次只留最近两段。
+        if (Test-Path -LiteralPath $path) {
+            $len = [int64]0
+            try { $len = [int64](Get-Item -LiteralPath $path -ErrorAction Stop).Length } catch { $len = 0 }
+            if ($len -gt 1MB) {
+                $rotated = "$path.1"
+                if (Test-Path -LiteralPath $rotated) { Remove-Item -LiteralPath $rotated -Force -ErrorAction SilentlyContinue }
+                Move-Item -LiteralPath $path -Destination $rotated -Force -ErrorAction Stop
+            }
+        }
         $line = ('[{0}] {1,-5} {2}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $Level, $Message)
         Add-Content -LiteralPath $path -Value $line -Encoding UTF8
     } catch {

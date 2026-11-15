@@ -44,7 +44,8 @@ function onImgError(e: Event) {
 <template>
   <div class="inv">
     <div class="eq">
-      <div v-for="slot in equipment" :key="slot.key" class="slot" :title="slot.item || '空'">
+      <div v-for="slot in equipment" :key="slot.key" class="slot" :title="slot.item || '空'"
+             role="img" :aria-label="`装备槽 ${slot.label}：${slot.item || '空'}`">
         <img v-if="slot.item" :src="iconUrl(slot.item)" alt="" @error="onImgError" />
         <span v-if="slot.item" class="fb">{{ slot.item[0].toUpperCase() }}</span>
         <span v-else class="empty">·</span>
@@ -53,7 +54,7 @@ function onImgError(e: Event) {
     </div>
 
     <div class="meta faint">
-      占用 {{ currentState?.inventory.stacksUsed ?? '-' }} / {{ currentState?.inventory.totalSlots ?? '-' }} 格
+      占用 {{ currentState?.inventory?.stacksUsed ?? '-' }} / {{ currentState?.inventory?.totalSlots ?? '-' }} 格
       · {{ items.length }} 种
     </div>
 

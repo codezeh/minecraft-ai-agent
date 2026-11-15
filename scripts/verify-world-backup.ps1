@@ -12,7 +12,7 @@
 
       1. 目录本身不是半成品（`.partial` 一律 FAIL —— 那说明 backup-world.ps1 没走完 rename）；
       2. manifest.json 存在、可解析，且 **schemaVersion >= 2**（旧 manifest 没有计数，无法证明完整性 → FAIL）；
-      3. 每个条目：文件存在、字节数相等、SHA256 相等；
+      3. 每个条目：文件存在、字节数相等；**默认只比抽样条目的 SHA256**（见下），`-Deep` 才比整包 SHA256；
       4. 每个 zip：条目数 == manifest.fileCount、解压总字节 == manifest.totalUncompressedBytes、
          **清单摘要（排序后的 `路径<TAB>字节数` 的 SHA256）逐字节相等** —— 少一个文件/大小变了都会 FAIL；
       5. 计数逐项相等：region 数、playerdata 数、memory.json 数、bot 数、mca 总数、level.dat 字节数；
@@ -28,12 +28,25 @@
 .PARAMETER BackupDir
     备份目录（backup-world.ps1 生成的 backups/world-<时间戳>）。
 
+.PARAMETER Deep
+    ★ PERF-11（2026-11-15）：**全量**校验（逐字节）。默认是"抽样"校验：
+      · 整包 SHA256 是"把整个 zip 再读一遍"，一个 5GB 的备份要多花几分钟 I/O；
+      · 默认改为比对 manifest 里的 `sampleHashes`（备份时**写 zip 那一趟顺手算的**，
+        因此不多读一遍源数据），外加清单摘要/条目数/解压总字节/region 头部/库 integrity_check；
+      · 加 -Deep 就回到"整包 SHA256 + 每个库副本 SHA256"的逐字节口径。
+      库副本的 SHA256 无论哪种模式都照算 —— 它本来就要解压出来跑 integrity_check，不多读一遍。
+
 .EXAMPLE
     powershell -File scripts\verify-world-backup.ps1 -BackupDir backups\world-20261106-183000
+
+.EXAMPLE
+    # 逐字节全量校验（发版/长期归档前跑这个）
+    powershell -File scripts\verify-world-backup.ps1 -BackupDir backups\world-20261106-183000 -Deep
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)][string]$BackupDir
+    [Parameter(Mandatory = $true)][string]$BackupDir,
+    [switch]$Deep
 )
 
 $ErrorActionPreference = 'Stop'
@@ -172,11 +185,43 @@ function Test-McaHeader([System.IO.Compression.ZipArchiveEntry]$Entry) {
 }
 
 function Expand-ZipEntry([System.IO.Compression.ZipArchiveEntry]$Entry, [string]$DestPath) {
-    $s = $Entry.Open()
+    # ★ PERF-11：解压与哈希同一趟（解压本来就要读这些字节，别再读一遍）
+    $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
-        $out = [System.IO.File]::Create($DestPath)
-        try { $s.CopyTo($out) } finally { $out.Dispose() }
-    } finally { $s.Dispose() }
+        $s = $Entry.Open()
+        try {
+            $out = [System.IO.File]::Create($DestPath)
+            try {
+                $buf = New-Object byte[] (64 * 1024)
+                while ($true) {
+                    $n = $s.Read($buf, 0, $buf.Length)
+                    if ($n -le 0) { break }
+                    [void]$sha.TransformBlock($buf, 0, $n, $null, 0)
+                    $out.Write($buf, 0, $n)
+                }
+            } finally { $out.Dispose() }
+        } finally { $s.Dispose() }
+        [void]$sha.TransformFinalBlock((New-Object byte[] 0), 0, 0)
+        return (($sha.Hash | ForEach-Object { $_.ToString('x2') }) -join '')
+    } finally { $sha.Dispose() }
+}
+
+function Get-ZipEntrySha256([System.IO.Compression.ZipArchiveEntry]$Entry) {
+    # 只算哈希、不落盘（抽样校验用）
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $s = $Entry.Open()
+        try {
+            $buf = New-Object byte[] (64 * 1024)
+            while ($true) {
+                $n = $s.Read($buf, 0, $buf.Length)
+                if ($n -le 0) { break }
+                [void]$sha.TransformBlock($buf, 0, $n, $null, 0)
+            }
+        } finally { $s.Dispose() }
+        [void]$sha.TransformFinalBlock((New-Object byte[] 0), 0, 0)
+        return (($sha.Hash | ForEach-Object { $_.ToString('x2') }) -join '')
+    } finally { $sha.Dispose() }
 }
 
 Add-Type -AssemblyName System.IO.Compression -ErrorAction SilentlyContinue
@@ -261,9 +306,16 @@ try {
         elseif ($size -ne [int64]$e.bytes) { Bad "$($e.name) 大小一致" "manifest=$($e.bytes) 实际=$size" }
         else { Ok "$($e.name) 大小一致" "$size 字节" }
 
+        # ★ PERF-11：整包 SHA256 = 把整个 zip 再读一遍。默认（抽样模式）跳过它，
+        #   改由下面"抽样条目 SHA256 + 清单摘要 + 条目数/总字节"共同证明完整性；
+        #   -Deep 才做逐字节的整包比对。
         if ($null -eq $e.sha256) {
             Bad "$($e.name) 有 SHA256 记录" 'manifest 缺 sha256'
-        } else {
+        }
+        elseif (-not $Deep) {
+            Info ("{0} 整包 SHA256：抽样模式跳过（加 -Deep 逐字节比对；manifest={1}…）" -f $e.name, ([string]$e.sha256).Substring(0, 12))
+        }
+        else {
             $h = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash
             if ($h -ne $e.sha256) { Bad "$($e.name) SHA256 一致" "manifest=$($e.sha256) 实际=$h" }
             else { Ok "$($e.name) SHA256 一致" }
@@ -358,6 +410,34 @@ try {
                 }
             }
 
+            # —— 抽样条目 SHA256（默认模式的逐字节证据；PERF-11）——
+            #   这些哈希是备份时**写 zip 那一趟**算出来的（不算额外读），所以这里只需读这几条。
+            $samples = @($e.sampleHashes)
+            if ($samples.Count -gt 0) {
+                $sampleBad = New-Object System.Collections.Generic.List[string]
+                foreach ($smp in $samples) {
+                    if (-not $smp -or -not $smp.name) { continue }
+                    $se = $zip.GetEntry([string]$smp.name)
+                    if (-not $se) { $sampleBad.Add("$($smp.name)：包里没有这个条目"); continue }
+                    if ($null -ne $smp.bytes -and [int64]$smp.bytes -ne [int64]$se.Length) {
+                        $sampleBad.Add("$($smp.name)：大小不符（manifest=$($smp.bytes)，实际=$($se.Length)）"); continue
+                    }
+                    $sh = Get-ZipEntrySha256 $se
+                    if ($sh -ne [string]$smp.sha256) { $sampleBad.Add("$($smp.name)：sha256 不符（manifest=$($smp.sha256)，实际=$sh）") }
+                }
+                if ($sampleBad.Count -eq 0) {
+                    Ok "$($e.name) 抽样条目 SHA256 一致" ("{0} 条：{1}" -f $samples.Count, (($samples | ForEach-Object { $_.name }) -join ', '))
+                } else {
+                    Bad "$($e.name) 抽样条目 SHA256 一致" (($sampleBad | Select-Object -First 3) -join ' / ')
+                }
+            } elseif (-not $Deep -and $e.sha256) {
+                # 旧备份（本次改动前生成）没有 sampleHashes ⇒ 回退到整包 SHA256，行为与以前一致
+                Info "$($e.name) manifest 没有 sampleHashes（旧备份）→ 回退到整包 SHA256 校验"
+                $hOld = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash
+                if ($hOld -ne $e.sha256) { Bad "$($e.name) SHA256 一致" "manifest=$($e.sha256) 实际=$hOld" }
+                else { Ok "$($e.name) SHA256 一致" '（旧备份回退：整包）' }
+            }
+
             # —— 世界：level.dat 真解压 + 每个 region 头部可解析 ——
             if ($e.kind -eq 'world') {
                 $levelEntry = $zip.GetEntry("$leaf/level.dat")
@@ -441,11 +521,11 @@ try {
                     $work = Join-Path $tmpRoot ($leaf + '-' + ($dbPath -replace '[^A-Za-z0-9]', '_'))
                     New-Item -ItemType Directory -Force -Path $work | Out-Null
                     $dbCopy = Join-Path $work 'db.sqlite'
-                    Expand-ZipEntry -Entry $dbEntry -DestPath $dbCopy
+                    # ★ PERF-11：解压这一趟同时算 sha256（不再为哈希再读一遍这个库副本）
+                    $dbSha = Expand-ZipEntry -Entry $dbEntry -DestPath $dbCopy
 
                     if ($meta.sha256) {
-                        $h2 = (Get-FileHash -LiteralPath $dbCopy -Algorithm SHA256).Hash
-                        if ($h2 -ne $meta.sha256) { Bad "$dbPath SHA256 一致" "manifest=$($meta.sha256) 实际=$h2" }
+                        if ($dbSha -ne $meta.sha256) { Bad "$dbPath SHA256 一致" "manifest=$($meta.sha256) 实际=$dbSha" }
                         else { Ok "$dbPath SHA256 一致" }
                     } else { Bad "$dbPath 有 SHA256" 'manifest 缺 sha256' }
 
@@ -529,6 +609,7 @@ try {
 
 # ── 4) 结论 ─────────────────────────────────────────────────────────
 Write-Host ''
+Write-Host ("校验模式：{0}" -f $(if ($Deep) { 'Deep —— 整包 SHA256 + 库副本 SHA256（逐字节）' } else { '抽样 —— 抽样条目 SHA256 + 清单摘要 + 库 integrity_check；整包 SHA256 已跳过（逐字节请加 -Deep）' })) -ForegroundColor DarkGray
 if ($script:fail -eq 0) {
     Write-Host "ALL PASS: $script:pass 项通过，0 失败（$($script:warn) 项警告）" -ForegroundColor Green
     Write-Host ''

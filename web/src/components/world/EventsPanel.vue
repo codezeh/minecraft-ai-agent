@@ -8,10 +8,10 @@
 import { computed, onMounted } from 'vue'
 import { store } from '../../stores/agents'
 import {
-  eventsView, kindOptions, kindSourceNote, EVENT_WINDOWS,
-  loadEvents, loadMoreEvents, loadEventStats, payloadText, ensureClock, clock,
+  eventsView, kindOptions, kindSourceNote, EVENT_WINDOWS, MAX_EVENTS_VIEW,
+  loadEvents, loadMoreEvents, loadEventStats, ensureClock,
 } from '../../stores/world'
-import { fmtTime, fmtAgo } from '../../api/time'
+import EventTime from './EventTime.vue'
 
 onMounted(() => {
   ensureClock()
@@ -51,6 +51,7 @@ const total = computed(() => eventsView.events.length)
       <h3>事件</h3>
       <span class="faint small">
         `_global` 只读时间线 · 已载入 {{ total }} 条{{ eventsView.mayHaveMore ? '+' : '' }}
+        <template v-if="eventsView.truncated"> · <b class="warn">更早的已裁掉（视图上限 {{ MAX_EVENTS_VIEW }} 条）</b></template>
         <template v-if="eventsView.kind"> · 只看 <b>{{ eventsView.kind }}</b></template>
         <template v-if="!store.connected"> · <b class="bad">未连接 mindserver</b></template>
       </span>
@@ -81,11 +82,12 @@ const total = computed(() => eventsView.events.length)
           <span class="c-payload">payload</span>
         </div>
         <div v-for="e in rows" :key="e.id" class="trow">
-          <span class="c-at" :title="e.id">{{ fmtTime(e.at) }}<i class="faint"> · {{ fmtAgo(e.at, clock.now) }}</i></span>
+          <!-- ★ WEB-07：时间列是叶子组件（只订阅 1 Hz 时钟），不再让整表每秒重算 -->
+          <span class="c-at"><EventTime :at="e.at" :id="e.id" /></span>
           <span class="c-kind"><span class="tag" :class="e.kind.startsWith('inventory.') ? 'warn' : (e.kind.startsWith('team.') ? 'ok' : 'plain')">{{ e.kind }}</span></span>
           <span class="c-who mono">{{ e.avatarId || '-' }}</span>
           <span class="c-world mono faint">{{ e.worldId || '-' }}</span>
-          <span class="c-payload mono" :title="payloadText(e.payload)">{{ payloadText(e.payload) }}</span>
+          <span class="c-payload mono" :title="e.payloadText || ''">{{ e.payloadText || '' }}</span>
         </div>
         <div v-if="!rows.length" class="empty faint">{{ emptyText }}</div>
       </div>
@@ -104,7 +106,7 @@ const total = computed(() => eventsView.events.length)
 
     <p class="hint faint">
       只读时间线：本页不写事件、不删事件（`events` 表在库层就是追加写，任何 UPDATE/DELETE 会被 ABORT）。
-      这里**不显示任何 token / token 哈希 / 公钥**：服务端写事件时就只落标识，
+      这里<b>不显示任何 token / token 哈希 / 公钥</b>：服务端写事件时就只落标识，
       面板再按字段名（token/secret/hash/pubkey/sig…）剥一层，两层都不给。
     </p>
   </div>

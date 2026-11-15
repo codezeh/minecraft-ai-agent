@@ -204,6 +204,12 @@ export interface GlobalEventRow {
   kind: string
   payload: any
   at: number
+  /**
+   * ★ WEB-07：`payloadText(payload)` 的**客户端预计算**结果（不是服务端字段）。
+   *   原来模板每行每帧算两遍（`title` 与文本各一次），几千行时是纯浪费；
+   *   现在在 `normalizeGlobalEventRow` 里算一次并挂在这里（仍先过 `redactPayload`）。
+   */
+  payloadText?: string
 }
 
 export const TYPE_META: Record<number, { name: string; color: string }> = {

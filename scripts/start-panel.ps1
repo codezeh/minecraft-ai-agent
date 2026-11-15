@@ -19,14 +19,52 @@ param(
     [switch]$DryRun,
     # ★ R7 第 1 项：显式逃生门。默认**不放行** —— 门禁结论为 block 时脚本 exit 1；
     #   只有显式带上本参数，才会打印红字风险声明后继续（见下方「RCON 暴露」门禁段）。
-    [switch]$AllowUnprotectedRcon
+    [switch]$AllowUnprotectedRcon,
+    # ★ SEC-03/OPS-08：ACL 门禁的对称逃生门。与 -AllowUnprotectedRcon 同款语义：
+    #   默认不放行（体检非 0 一律 exit 1），只有显式带上才打印红字风险声明后继续。
+    [switch]$AllowUnprotectedAcl
 )
 
 # 演练判定：参数优先，其次环境变量（任一成立即演练）
 $dryRun = [bool]$DryRun -or ($env:MC_PANEL_NO_SPAWN -eq '1')
 
-$ErrorActionPreference = 'Continue'
+# ★ OPS-19 返工（t20，2026-11-15）：`Continue` → `Stop`。
+#   以前这里是 **Continue**：`scripts/lib/*.ps1` 全部**不设** $ErrorActionPreference（dot-source，
+#   随调用方），于是 lib 与内联逻辑里的任何**非终止**错误都被吞掉继续执行 —— "中间失败了还一路
+#   跑到底、最后打印已启动完成"正是这类脚本最危险的假象（stop-panel 上一轮已按同一口径改成 Stop，
+#   本脚本是最后一个例外）。
+#   口径：默认 Stop（fail fast），**确实允许失败继续的点**逐个显式标注（-ErrorAction SilentlyContinue
+#   或 try/catch），下面每处都写了理由 —— 不做"全局放宽"。
+$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+# ★ OPS-19 返工（t20）：交互式"按回车"只有这一个实现。
+#   为什么必须收口：Read-Host 在非交互环境（计划任务、CI、把 .bat 挂到别的调度器、stdin 被重定向、
+#   远程/无控制台会话）会**永久阻塞**或读到空串。本脚本原来有 6 处裸 Read-Host，等于每次失败路径
+#   都可能在没人看的窗口上挂死 —— 卡死比报错难查得多。
+#   判据三条（与 scripts/stop-panel.ps1 的 Wait-EnterIfInteractive 完全一致）：演练不问；stdin 被
+#   重定向不问；不是交互会话不问。任一条成立 ⇒ 跳过，并留一行说明（不静默消失）。
+function Wait-EnterIfInteractive {
+    param([string]$Prompt = '按回车关闭')
+    if ($dryRun) {
+        Write-Host ('      [跳过等待] 演练模式（-DryRun / MC_PANEL_NO_SPAWN=1），不阻塞：' + $Prompt) -ForegroundColor DarkGray
+        return
+    }
+    try {
+        if ([Console]::IsInputRedirected) {
+            Write-Host ('      [跳过等待] stdin 被重定向（非交互调用），不阻塞：' + $Prompt) -ForegroundColor DarkGray
+            return
+        }
+        if (-not [Environment]::UserInteractive) {
+            Write-Host ('      [跳过等待] 当前不是交互式会话，不阻塞：' + $Prompt) -ForegroundColor DarkGray
+            return
+        }
+    } catch {
+        Write-Host ('      [跳过等待] 无法判定是否交互式（' + $_.Exception.Message + '），不阻塞：' + $Prompt) -ForegroundColor DarkGray
+        return
+    }
+    try { Read-Host $Prompt | Out-Null } catch { }
+}
 
 $root  = Split-Path -Parent $PSScriptRoot
 # ★ R7 第 5 项：这行原来是 $node = 'D:\Node\node.exe' —— 把一台开发机的路径硬编码进仓库，
@@ -35,7 +73,19 @@ $root  = Split-Path -Parent $PSScriptRoot
 #   要求 major >= 22。下方 $node 是**解析结果**，不再是常量。
 $panel = 'http://localhost:8080/console'
 $logDir = Join-Path $root 'logs'
-if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
+if (-not (Test-Path $logDir)) {
+    # ★ t20：EAP=Stop 之后这里会真的抛 —— 日志目录建不出来就别假装能启动（"日志全部重定向到
+    #   文件"是本脚本的设计前提，建不出来等于后面所有诊断信息都没有）。给出人能照做的修法再退。
+    try {
+        New-Item -ItemType Directory -Path $logDir -Force -ErrorAction Stop | Out-Null
+    } catch {
+        Write-Host ("  [错误] 无法创建日志目录：$logDir") -ForegroundColor Red
+        Write-Host ('         原因：' + $_.Exception.Message) -ForegroundColor Yellow
+        Write-Host '         修法：给当前账户该目录的写权限，或删掉同名文件后重跑。' -ForegroundColor Yellow
+        Wait-EnterIfInteractive
+        exit 1
+    }
+}
 $srvOut = Join-Path $logDir 'server-console.log'
 $mcOut  = Join-Path $logDir 'mindcraft-console.log'
 
@@ -54,8 +104,14 @@ function Write-SpawnContext([string]$what, [string]$workDir) {
     Write-Host ("      [ctx] 启动者=" + $env:USERNAME + "   时间=" + (Get-Date).ToString("o")) -ForegroundColor DarkGray
     $latestLog = Join-Path $workDir "logs\latest.log"
     if (Test-Path -LiteralPath $latestLog) {
-        $fi = Get-Item -LiteralPath $latestLog
-        Write-Host ("      [ctx] 该目录 logs\latest.log 上次写入=" + $fi.LastWriteTime.ToString("o") + "  (" + $fi.Length + " B)") -ForegroundColor DarkGray
+        # ★ t20：EAP=Stop 之后，Test-Path 与 Get-Item 之间的竞态（日志被轮转/删除）会变成
+        #   终止错误。这里只是"打印上下文"，绝不能因为它而拒绝启动 ⇒ 显式容错。
+        try {
+            $fi = Get-Item -LiteralPath $latestLog -ErrorAction Stop
+            Write-Host ("      [ctx] 该目录 logs\latest.log 上次写入=" + $fi.LastWriteTime.ToString("o") + "  (" + $fi.Length + " B)") -ForegroundColor DarkGray
+        } catch {
+            Write-Host ('      [ctx] 读不到 logs\latest.log（' + $_.Exception.Message + '）') -ForegroundColor DarkGray
+        }
     }
 }
 
@@ -138,8 +194,11 @@ function Wait-ServerReady([datetime]$launchedAt, [int]$seconds) {
             return $false
         }
         if (Test-Path $log) {
-            $f = Get-Item $log
-            if ($f.LastWriteTime -gt $launchedAt) {
+            # ★ t20：EAP=Stop 之后 Test-Path → Get-Item 之间的竞态（Paper 轮转 latest.log）
+            #   会抛终止错误。这里是**等待循环**，单次读不到应当继续轮询（continue），不是启动失败。
+            $f = $null
+            try { $f = Get-Item $log -ErrorAction Stop } catch { $f = $null }
+            if ($f -and $f.LastWriteTime -gt $launchedAt) {
                 $tail = Get-Content $log -Tail 300 -ErrorAction SilentlyContinue
                 if ($tail -match 'Done \([\d.]+s\)!') {
                     Write-Ok "服务器已完全加载（${elapsed}s）"
@@ -317,13 +376,75 @@ if ($rconGate.Action -eq 'ok') {
     }
 }
 
-# ---------- 前置自检：凭据 ACL 覆盖面（R6 #55）----------
+# ---------- 前置门禁：凭据/配置/提权目录的 ACL 覆盖面（R6 #55 → SEC-03 / OPS-08）----------
+# R6 #55 只做到"体检后提醒"，而且**只认退出码 3** —— 4（复验后仍有过宽 ACE）、5（加固把应用
+# 自己锁在外面）、1（体检根本没跑完/解析失败/未知）全部静默放过，于是"体检红→警告→照常启动"
+# 变成稳态。OPS-08 点名的就是它。现在与上面的 RCON 门禁同款 fail closed：
+#   · 非 0 一律阻断启动（exit 1），按退出码分类说明判据与修法；
+#   · 体检的**原始输出**直接回放到控制台（去掉原来的 `| Out-Null`：吞掉输出等于让用户
+#     在"起不来"的时候看不到为什么）；
+#   · 对称逃生门 -AllowUnprotectedAcl（默认不放行，行为与 -AllowUnprotectedRcon 一致）。
 $aclScript = Join-Path $PSScriptRoot 'harden-credentials-acl.ps1'
-if (Test-Path -LiteralPath $aclScript) {
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $aclScript | Out-Null
-    if ($LASTEXITCODE -eq 3) {
-        Write-Warn2 '[警告] 有凭据类文件仍是"本机所有用户可读"（体检 exit 3）。'
-        Write-Warn2 '        修法：powershell -NoProfile -File scripts\harden-credentials-acl.ps1 -Apply'
+Write-Host '--- 前置门禁：凭据/配置 ACL 体检（只读，不改 ACL）---' -ForegroundColor DarkCyan
+if (-not (Test-Path -LiteralPath $aclScript)) {
+    # 脚本缺失 = 无法体检。这里不阻断（缺文件属仓库完整性问题，另有检出/发布链负责），
+    # 但必须说清"这次没验证"，绝不静默当成"已收口"。
+    Write-Warn2 '[注意] 找不到 ACL 体检脚本，本次**没有**验证凭据/配置的收口状态：'
+    Write-Warn2 ('        ' + $aclScript)
+    Write-Warn2 '        修法：从仓库重新检出 scripts\harden-credentials-acl.ps1。'
+} else {
+    $aclCode = -1
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $aclScript
+    $aclCode = $LASTEXITCODE
+    if ($aclCode -eq 0) {
+        Write-Ok 'ACL 门禁：凭据/配置/提权目录都已收口（体检 exit 0）'
+    } else {
+        Write-Host ''
+        switch ($aclCode) {
+            3 {
+                Write-Bad '[门禁] 有凭据/配置仍对"本机其他账户"可读可写，或提权目录仍可写（体检 exit 3）。'
+                Write-Bad '        这一类里最危险的是 server\plugins 可写 —— 往里投一个 jar 就能以你的身份执行任意代码。'
+            }
+            4 {
+                Write-Bad '[门禁] 加固跑过但**没修干净**：复验后仍有过宽 ACE（体检 exit 4）。'
+            }
+            5 {
+                Write-Bad '[门禁] 加固把**应用自己**锁在外面了：当前账户丢了读或写权限（体检 exit 5）。'
+            }
+            1 {
+                Write-Bad '[门禁] ACL 体检**没能完成**（exit 1）：可读性未知，不能当作"已收口"。'
+                Write-Bad '        常见原因：脚本解析失败、PowerShell 版本不符、或 Get-Acl 抛异常。'
+            }
+            default {
+                Write-Bad ('[门禁] ACL 体检返回未知退出码 ' + $aclCode + '：同样按"未收口／无法判定"处理。')
+            }
+        }
+        Write-Bad '        上面是体检的原始输出 —— 它列出的每个目标就是本脚本认定需要收口的范围。'
+        Write-Host ''
+        Write-Warn2 '        修法：'
+        Write-Warn2 '          1) powershell -NoProfile -File scripts\harden-credentials-acl.ps1          # 先看清单与判据'
+        Write-Warn2 '          2) powershell -NoProfile -File scripts\harden-credentials-acl.ps1 -Apply   # 真的收口（由你本人执行）'
+        Write-Warn2 '          3) 之后**新增**的目标（新配置 / 新目录 / 每次重建的 token）都要重跑一次 -Apply'
+        Write-Warn2 '          4) 回滚必须两条都做（只做第一条会**更宽**）：'
+        Write-Warn2 '             icacls <目标> /inheritance:e'
+        Write-Warn2 '             icacls <目标> /remove:g "<当前账户>" "NT AUTHORITY\SYSTEM" "BUILTIN\Administrators" "NT AUTHORITY\Authenticated Users"'
+        Write-Warn2 '             或一条命令：powershell -NoProfile -File scripts\harden-credentials-acl.ps1 -Rollback'
+        if (-not $AllowUnprotectedAcl) {
+            Write-Host ''
+            Write-Bad '        拒绝启动：不把"没体检过 / 没修干净"当成"已收口"。'
+            if ($dryRun) {
+                Write-Bad '        [DRYRUN] 这是门禁的真实结论（与是否 spawn 无关），因此演练同样以 exit 1 结束。'
+            }
+            exit 1
+        }
+        Write-Host ''
+        Write-Host '  ============================================================' -ForegroundColor Red
+        Write-Host '  [风险] -AllowUnprotectedAcl 已生效：正在明确接受"凭据/配置/提权目录未收口"。' -ForegroundColor Red
+        Write-Host '         等于承认：同机的其他 Windows 账户可能读到控制台令牌 / API Key / RCON 口令，' -ForegroundColor Red
+        Write-Host '         也可能往 server\plugins 投 jar，从而以你的身份执行任意代码。仅供排障时短暂使用。' -ForegroundColor Red
+        Write-Host '         正路：跑一次 scripts\harden-credentials-acl.ps1 -Apply，再不带本参数重跑。' -ForegroundColor Red
+        Write-Host '  ============================================================' -ForegroundColor Red
+        Write-Host ''
     }
 }
 
@@ -470,7 +591,7 @@ if ($panelState -eq 'ours') {
                 Write-Bad ('        MC_NODE_EXE：' + $(if ($env:MC_NODE_EXE) { $env:MC_NODE_EXE } else { '未设置' }))
                 Write-Bad '        修法：装 Node 22+ 时勾选 npm（自带）；或把 MC_NODE_EXE 指向带 npm 的 node.exe。'
                 Write-Bad '        请到 mindcraft 目录手动执行：npm ci（不要加 --ignore-scripts，会静默丢掉 patches/）'
-                Read-Host '按回车退出'
+                Wait-EnterIfInteractive
                 exit 1
             }
             Write-Ok '检测到 package-lock.json，正在 npm ci（严格按 lock，可能需要几分钟）...'
@@ -481,14 +602,14 @@ if ($panelState -eq 'ours') {
             if ($ciCode -ne 0) {
                 Write-Bad '[错误] npm ci 失败。请到 mindcraft 目录手动执行：npm ci'
                 Write-Bad '        然后重跑本脚本。不要用 --ignore-scripts，它会静默丢掉 patches/。'
-                Read-Host '按回车退出'
+                Wait-EnterIfInteractive
                 exit 1
             }
             Write-Ok 'npm ci 完成'
         } else {
             Write-Bad '[错误] mindcraft\node_modules 缺失，且没有 package-lock.json，无法按 lock 严格安装。'
             Write-Bad '        请到 mindcraft 目录手动执行 npm install，并确认 patches/ 已套用后再重跑。'
-            Read-Host '按回车退出'
+            Wait-EnterIfInteractive
             exit 1
         }
     }
@@ -522,7 +643,7 @@ if ($dryRun) {
     Write-Bad '                  ③ 服务器是否真的加载完（logs\server-console.log 有 Done 吗）'
     Write-Host '  [重要] Minecraft 服务端与 Mindserver 已在后台运行（本脚本已启动它们）。' -ForegroundColor Yellow
     Write-Host '         不要重复双击本脚本（会撞端口）。要停止请双击 停止面板.bat。' -ForegroundColor Yellow
-    Read-Host '按回车退出'
+    Wait-EnterIfInteractive
     exit 1
 }
 
@@ -551,12 +672,36 @@ $tokenFile = Join-Path $root 'mindcraft/.mindserver-token'
 $tok = $null
 for ($i = 0; $i -lt 20 -and -not $tok; $i++) {
     if (Test-Path $tokenFile) {
-        $raw = (Get-Content $tokenFile -Raw)
+        # ★ t20：EAP=Stop 之后，Test-Path → Get-Content 之间文件被重建/占用会抛终止错误。
+        #   这是**重试循环**：单次读不到就该重试，不能把整个启动流程打断。
+        $raw = $null
+        try { $raw = (Get-Content $tokenFile -Raw -ErrorAction Stop) } catch { $raw = $null }
         # writeFileSync 不是原子的，可能读到半截 —— 用定长做硬判据
         # （crypto.randomUUID() 恒为 36 字符，零成本的决定性判断）
         if ($raw) { $t = $raw.Trim(); if ($t.Length -eq 36) { $tok = $t } }
     }
     if (-not $tok) { Start-Sleep -Milliseconds 500 }
+}
+# ★ OPS-07：token 是**每次启动重建**的运行时产物 —— mindserver 用 writeFileSync 重新写它，
+#   新文件按父目录 ACE 继承（mindcraft\ 对 Authenticated Users 是只读可遍历，而"只读"就足够
+#   读走 token 并接管控制台）。也就是说 harden 脚本的加固对它是**时点快照**。
+#   所以拿到 token 后立刻把它的 DACL 收到与 harden 脚本一致的三条：
+#     当前账户 / SYSTEM / Administrators（FullControl）。
+#   失败不阻断启动（token 已读到、面板马上要用），但必须说出来 —— 静默失败 = 以为收紧了其实没有。
+if ($tok) {
+    $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    try {
+        & icacls $tokenFile /inheritance:r | Out-Null
+        & icacls $tokenFile /grant:r ($me + ':F') 'NT AUTHORITY\SYSTEM:F' 'BUILTIN\Administrators:F' | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Ok '握手 token 的 DACL 已收紧（新生成的 token 不再继承目录 ACE）'
+        } else {
+            Write-Warn2 ('[注意] 收紧 token 的 DACL 失败（icacls 退出码 ' + $LASTEXITCODE + '）—— token 可能仍对本机其他账户可读')
+            Write-Warn2 '        修法：跑一次 scripts\harden-credentials-acl.ps1 -Apply，之后本脚本每次启动都会重收紧一次。'
+        }
+    } catch {
+        Write-Warn2 ('[注意] 收紧 token 的 DACL 失败：' + $_.Exception.Message)
+    }
 }
 if (-not $tok) {
     Write-Host ''
@@ -570,7 +715,7 @@ if (-not $tok) {
     #   第二次 java 撞 25565、第二次 node 撞 8080 ⇒ 双开。必须明确告知"服务已在跑、别重复启动"。
     Write-Host '  [重要] Minecraft 服务端与 Mindserver 已在后台运行（本脚本已启动它们）。' -ForegroundColor Yellow
     Write-Host '         不要重复双击本脚本（会撞端口）。要停止请双击 停止面板.bat（RCON 优雅关服，不会损坏存档）。' -ForegroundColor Yellow
-    Read-Host '按回车退出'
+    Wait-EnterIfInteractive
     exit 1
 }
 # ★ OPS-001（2026-11-06 深度检查）：这里原来用的是不带花括号的 $panel 紧跟 ?token。
@@ -589,4 +734,4 @@ Write-Host '  · 停止：双击 停止面板.bat（RCON 优雅关服，不会�
 Write-Host "  · 日志：$logDir"
 Write-Host '------------------------------------------------------------' -ForegroundColor DarkGray
 Write-Host ''
-Read-Host '按回车关闭这个窗口（不影响后台运行）' | Out-Null
+Wait-EnterIfInteractive '按回车关闭这个窗口（不影响后台运行）'
