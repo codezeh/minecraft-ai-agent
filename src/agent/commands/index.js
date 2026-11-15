@@ -457,6 +457,32 @@ export function offlineOwnerNote(mode, windowMinutes) {
 }
 
 /**
+ * ★★★ R11 CORE-01（2026-11-15）：把一次命令失败压成**一行**可读结果。
+ *
+ * 为什么要有这个格式：`executeCommand` 的返回值会原样进 `handleMessage` 的对话流
+ * （模型下一轮看到的就是它）。所以
+ *   · 必须是**单行**（换行在提示词里会把一条结果变成多条，模型容易误读成新指令）；
+ *   · 必须说清"失败了/哪个命令"，否则模型会以为命令成功了、接着按错状态往下做；
+ *   · 必须**点名失败原因的首句**（栈留在 console 里，模型只要方向）。
+ *
+ * 单独导出的原因：离线用例要直接断言"多行/超长/空错误对象都能压成一行"，
+ * 而走完整 `executeCommand` 需要真的注册一条会抛的命令。除用例之外无其它调用者。
+ *
+ * @param {string} commandName 命令名（含 `!`）
+ * @param {unknown} err 抛出来的东西（Error / string / undefined 都可能）
+ * @returns {string} 单行结果
+ */
+export function commandFailureLine(commandName, err) {
+    const raw = (err && typeof err === 'object' && 'message' in err)
+        ? String(err.message ?? '')
+        : String(err ?? '');
+    // \s+ 连换行一起压掉；再截断，避免一整段栈/HTML 塞进上下文
+    const oneLine = raw.replace(/\s+/g, ' ').trim().slice(0, 200);
+    return `Command ${commandName} failed: ${oneLine || 'unknown error'}`
+        + ` — the bot is still running; fix the arguments or try another command.`;
+}
+
+/**
  * 执行一条命令。
  *
  * ★ 2026-11-01 M1 安全改造（08 §5）：加了 `{ author }`。
@@ -534,7 +560,23 @@ export async function executeCommand(agent, message, perm = {}) {
             try {
                 const result = await command.perform(agent, ...parsed.args);
                 return result;
+            } catch (e) {
+                // ★★★ R11 CORE-01（2026-11-15）：这里原来是 **try/finally，没有 catch**。
+                //
+                // 后果是一条链：命令内部抛 → 本函数 reject → `handleMessage` reject →
+                // `agent.js` 的裸调用（CORE-02）→ unhandled rejection → **agent 进程被 Node 带走**。
+                // 典型触发点就是 `!stfu` 里的 `endAllConversations()`（见 conversation.js 的
+                // CORE-01 注释）：一个 TypeError 就能让整只 bot 掉线。
+                //
+                // 现在的口径：命令内部错误**不外抛**，转成**一行**可读结果返回给模型 ——
+                //   · 模型看得懂、能自己换条路（比进程死掉强得多）；
+                //   · 玩家/日志里有一行可检索的失败记录（带命令名）。
+                // 只做"接住"不做"告知"的话，模型会一直重试同一个坏命令（症状从崩溃变成空转）。
+                const line = commandFailureLine(parsed.commandName, e);
+                console.error(`[命令] ${line}`);
+                return line;
             } finally {
+                // 发言人一律还原（await 期间 agent.command_author 不能被这条命令占着）
                 agent.command_author = prev_author;
             }
         }

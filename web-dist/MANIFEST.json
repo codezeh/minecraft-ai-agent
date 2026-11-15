@@ -1,11 +1,11 @@
 {
   "schemaVersion": 2,
   "generatedFrom": "web/dist (Vue3 + Vite console)",
-  "generatedAt": "2026-11-14T13:15:41Z",
+  "generatedAt": "2026-11-15T14:49:46Z",
   "source": {
     "root": "web/",
-    "files": 43,
-    "hash": "sha256:e6ed4489d4212e94d5b4829ebdd90856622d3889aaa01a00022d367ce7a44db3",
+    "files": 47,
+    "hash": "sha256:6e327cc431103e2a821b61f464464a9764304ed505d03528f98e8e333453818d",
     "inputs": [
       "src",
       "index.html",
@@ -17,30 +17,30 @@
   },
   "artifact": {
     "files": 17,
-    "hash": "sha256:03997a5a5733e860683e93490bf5d94b4ca578c8f559a65bcc40f8f8153653a6"
+    "hash": "sha256:430f7a976d10b555f45cfec0f301db21b6ae3c35494403c07cd34549c7b05971"
   },
   "entryAssets": [
-    "assets/index-BFJZqSOY.css",
-    "assets/index-CgkmBwav.js"
+    "assets/index-BM0GJk5J.css",
+    "assets/index-Dmm8aOHf.js"
   ],
   "note": "镜像用的固化产物。改过 web/ 之后必须重新生成；本清单供 web_dist_manifest_unit 做漂移检测。",
   "files": {
     "assets/BoardView-BbQGd-9e.css": "513c1aae0e6cd1a8fa137e3ab0422d627568db0db461dbb7ab0c39c845b42a0c",
-    "assets/BoardView-C4maT0gb.js": "08791dcc6eecd79364f8d76f8fde941cb5f2196c9dc3a5599edee2ba1c80151d",
-    "assets/DebugView-5E-Mocg-.css": "42c9adf3a3a2740b0f76b7d9e9813f224406ff4ba2d6509ae1c9d6bce791edf0",
-    "assets/DebugView-CuAJrk4A.js": "bfd3524aaac81e6210311a70f7b3d71cd159f990472bd6ab4621274142c5a9bf",
-    "assets/index-BFJZqSOY.css": "818b3971854dc8e1efa3c283367a9256ad81c8e346f30ee19a5ba68485f087b1",
-    "assets/index-CgkmBwav.js": "0b435d16db69e8bf9733feec5a7ed1013988505584bb5aa341266c6e5eaa51a4",
-    "assets/SettingsView-DBaS3Gze.js": "0540eebcc089ac74fced1806b379fe02b5f7f97600beb5513d51f0700a9d8d79",
-    "assets/SettingsView-DO-CnJz4.css": "2f9f814bb37c04c1980c6caa014a685423de9f885781a929caa038e3ff8e495a",
-    "assets/SetupView-CiNNjDBB.js": "125109bb9e25f833662f856f73e99fef370aaa9e748ca12c6919c35061d3a694",
-    "assets/SetupView-DcQ1WLrd.css": "f41d33b83a046d8a8d86f4665c1309b5d241ddadce5945458cab46d9cee5277b",
-    "assets/TerrainView-Bfx3UY9s.css": "0ba48197c99864a9ec71d6353f0e0f64d8114067250ab83c08c1cf11d414a042",
-    "assets/TerrainView-C1_Puki4.js": "892924df57437cca38c4e4dd966c4bb2fc2e5f9179dd98ff1920066b1dd700e7",
-    "assets/VaultView-D1JOuBUr.css": "05d86be00b38e7e6813bd4a8afb5dd2db31210d8f2eb970abf4b64ed0e67bc24",
-    "assets/VaultView-Dzmy9M_f.js": "398826e283020ae753b3f893c5a2b5571b6dda817f601ab2a86343fc16f5d852",
-    "assets/WorldView-B70n_nU7.js": "d49291f968fb8e468d5cd65483d66d3c56c025ecef496dffe5a21bb3cb905022",
-    "assets/WorldView-CjMMknmr.css": "60a8606477ad9877ddf95fb4898d256c0148f3af0efceaf891e511c53f2488ae",
-    "index.html": "91010f6f7fa64b15fafada5d77f32e47dffd8939efb7a82d8bd70eec8bba7166"
+    "assets/BoardView-gGo2qnJC.js": "2e186eb225105d1d254dc46a0c3a0db68dfe3eaca1208bdf2cfc619b6f897087",
+    "assets/DebugView-BCrsMnpK.css": "584ec09f0c6f0400209180ca668a029448adb99405c3c0757c31956b3f345b3f",
+    "assets/DebugView-bq4vzoRV.js": "51742da6b6e26d2810a8d16b90aa3574c8b532c828140f72c3bbc49aa99c6e85",
+    "assets/index-BM0GJk5J.css": "cc203bfd4cdc27ada219af7e442941c00ea5554f2185b9f57a93051c6ed04f7a",
+    "assets/index-Dmm8aOHf.js": "6b763e0fd1684ded8764b236296de0d065aa78a54274eb7b66fb360b50604f64",
+    "assets/SettingsView-DEUDKg6-.css": "b69036a71ba8981c5bc7460ddbf69f68696a8456a743eae5ea59511f80dfb96b",
+    "assets/SettingsView-DOk1RO8E.js": "264242dbbeb511f33a79122e8cd05796497c39d78bfe9363a354c04e442ccb37",
+    "assets/SetupView-BqKzODKg.css": "0f0589a38ca37ab4614996ad04f01046af2d6ccd2c0d9b58083be9e9c9da7e70",
+    "assets/SetupView-DCUwnLhG.js": "d50737d946ec66a7d856664052aa2ccb9e60ca45ffaa8638476af4a9d3f4bcfa",
+    "assets/TerrainView-BQnAFgbc.css": "cdc64c2a4876bfeefb4b8a0ab5d20dfb9d10581d1f8c2387f64cdbd854e98888",
+    "assets/TerrainView-KKlwzk9A.js": "d27e2b3b46e97648abe10b2bbd6d1ede8d5565720a5c4ea27a955d1ccc334317",
+    "assets/VaultView-CmFM5aqv.js": "17ace087464a5ed06487282d80755b4318d5e6e6cf52f921bba5fd87a7387285",
+    "assets/VaultView-Q2fX6J0G.css": "1c866b707a6493d09c159e260229c0097de32a2507fad3ef451775e29caf6a64",
+    "assets/WorldView-BAUQOoif.js": "eddec030b459611e41895b442c6d8637716759e31576520456566267ccbd9d19",
+    "assets/WorldView-DaAOR01q.css": "680f3eea8ade8cfe56fd884fc36b404650fc6f4e5980cdfa21ff9744c391ea36",
+    "index.html": "40362609fb5d544a38a7510972c3964d0b2c2206ac9be952a3c2c008c6024fd3"
   }
 }

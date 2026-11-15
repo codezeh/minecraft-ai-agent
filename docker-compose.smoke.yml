@@ -1,0 +1,56 @@
+# ══════════════════════════════════════════════════════════════════════════════
+# docker-compose.smoke.yml —— **烟测专用覆盖文件**（审计 OPS-01 修复）
+#
+# 它只做一件事：把基础文件里的两个「生产」bind mount 换成一次性副本目录。
+#   · 基础文件的第 34 行（生产存档 → /app/world）        → ./tmp/smoke-<id>/world
+#   · 基础文件的第 32 行（生产 bots → /app/bots）        → ./tmp/smoke-<id>/bots
+#     （bots 里含 _worlds/<id>/_board/board.sqlite，即**生产任务板库**）
+# 其它一切（env / MC_WORLD_DIR / ports / build / extra_hosts）**沿用基础文件**，
+# 本文件不重复声明 —— 重复声明会让「基础文件改了、这里忘同步」变成一个静默分叉。
+#
+# 用法（两份一起给，**顺序不能反**：基础文件必须在前，覆盖文件在后）：
+#   export SMOKE_ID=<8位十六进制>            # 由 scripts/compose-smoke.ps1 自动设置
+#   export MINDSERVER_TOKEN=<令牌>
+#   docker compose -f docker-compose.yml -f docker-compose.smoke.yml config
+#   docker compose -p mindcraft-smoke-<id> -f docker-compose.yml -f docker-compose.smoke.yml up -d
+# 正常情况请直接跑脚本：powershell -NoProfile -ExecutionPolicy Bypass -File scripts/compose-smoke.ps1
+#
+# 为什么需要它（OPS-01）：
+#   修前烟测直接只用生产 compose 文件启动容器，容器内 mindserver 对生产存档目录与生产 bots
+#   目录有**写权限**，而脚本只在 restart 前后比对 world_id / 板计数 —— 那是「写坏了才发现」，
+#   属事后检测；一旦容器内逻辑在启动期写坏存档，唯一一份存档就没有第二份。
+#   现在烟测只写 tmp 副本，生产目录**根本不进容器**，发现问题时生产数据毫发无损。
+#
+# 合并语义（为什么两行就够）：
+#   compose 对 `volumes` 按**容器内 target 路径**合并（v2/compose-go 与 v1 都是这个口径），
+#   target 相同的条目由后面的文件覆盖，target 不同的条目保留基础文件的。
+#   所以这里只写 /app/world 与 /app/bots 两条即可，settings.js / keys.json / profiles 仍在。
+#   ★ 但「按 target 覆盖」不能只靠注释保证 —— scripts/compose-smoke.ps1 会用
+#     `docker compose config` 解析后的**实际挂载表**做硬门禁：/app/world 与 /app/bots
+#     各必须**恰好一条**，且源必须是 tmp/smoke-<id>/ 下、**不得**是生产路径。
+#     解析结果不满足 ⇒ 脚本以退出码 1 失败（不是 SKIP），不会启动任何容器。
+#   本机实测（compose v2 2.40.3）：合并后 /app/world 与 /app/bots 各一条，源均为副本，
+#   另三条（settings.js/keys.json/profiles）原样保留。
+#
+# 路径口径：
+#   `./tmp/smoke-<id>/…` 是**相对路径**，按 compose 的 project directory 解析
+#   （= 基础文件所在目录 mindcraft/，`-f` 第一份的位置决定）⇒ 实际落在
+#   `mindcraft/tmp/smoke-<id>/`。用相对路径是为了同一份文件在
+#   「Windows 原生 docker」与「WSL 里的 docker（/mnt/e/…）」两种跑法下都成立：
+#   写死绝对路径会在一侧必然失败（这正是基础文件用 ./ 与 ../ 的原因）。
+#   ★ 必须写 `./`：compose 短语法的 source 若不以 `.` `/` `~` 开头，会被当成**命名卷**
+#     （实测报 `refers to undefined volume tmp/smoke-…/bots`），不是 bind mount。
+#   mindcraft/tmp/ 已被 mindcraft/.gitignore 的 `tmp/` 与 .dockerignore 的 `tmp` 双排除
+#   ⇒ 副本既不入库、也不进镜像构建上下文。
+#
+# 注意：`${SMOKE_ID:?…}` 的变量要出现在 **docker CLI 进程自己**的环境里
+#   （docker 在 WSL 里时还要过 wsl.exe 的 WSLENV 与 sudo -E 两道墙，脚本已替你做）。
+# ══════════════════════════════════════════════════════════════════════════════
+
+services:
+  mindcraft:
+    volumes:
+      # ★ 覆盖基础文件的 bots 挂载（生产 bots 与生产任务板库）→ 一次性副本
+      - ./tmp/smoke-${SMOKE_ID:?smoke id not set, run scripts/compose-smoke.ps1}/bots:/app/bots
+      # ★ 覆盖基础文件的存档挂载（唯一生产存档）→ 一次性副本
+      - ./tmp/smoke-${SMOKE_ID:?smoke id not set, run scripts/compose-smoke.ps1}/world:/app/world

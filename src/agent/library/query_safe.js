@@ -23,7 +23,8 @@ import { ok, fail } from './contract.js';
 import { blockAt } from './query_perceive.js';
 import * as worldModel from './world_model.js';
 // 坠落反射要用地形库的列查询与类型常量（2026-11-02）
-import { columnSurfaces, T } from './terrain3d.js';
+// ★ R11 PERF-04：走**列缓存**（同一步的落点判据已经查过同一列时，这里直接复用）
+import { columnSurfacesCached, T } from './terrain3d.js';
 // 危险方块白名单（用注册表名，不写死数字 id）
 const HAZARD_BLOCK_NAMES = [
     'lava', 'fire', 'soul_fire', 'magma_block', 'campfire', 'soul_campfire',
@@ -232,7 +233,12 @@ export function fallRisk(bot, mapDir, cell, opts = {}) {
     const x = Math.floor(cell.x), y = Math.floor(cell.y), z = Math.floor(cell.z);
     let surfaces;
     try {
-        surfaces = columnSurfaces(mapDir, x, z);
+        // ★★ R11 PERF-04：调用方（executor.execStep）同一步里已经为**同一列**查过落点判据，
+        //   把那份数组经 `opts.column` 传进来就省掉一次同步 SQLite 查询。
+        //   没传则走列缓存（1.5s TTL）—— 语义与直接查库一致，只是不再每步两次。
+        surfaces = Array.isArray(opts.column)
+            ? opts.column
+            : columnSurfacesCached(mapDir, x, z);
     } catch (e) {
         // 查不到就不拦（与落点检查的既有口径一致），但要留痕
         return ok({ safe: true, drop: null, voidBelow: false, reason: '地形库读不到，跳过坠落判断', unknown: true });

@@ -585,8 +585,22 @@ export async function execute(mode, agent, func, timeout=-1) {
         const in_convo = convoManager.inConversation();
         let role = in_convo ? agent.last_sender : 'system';
         let logs = agent.bot.modes.flushBehaviorLog();
-        agent.handleMessage(role, `(AUTO MESSAGE)Your previous action '${interrupted_action}' was interrupted by ${mode.name}.
+        // ★★★ 返工 R1（t13 复核发现的第 8 处裸 async 调用，2026-11-15）：
+        //   `agent.handleMessage(...)` 是 async，原来这里**裸调用**。agent.js 的 process 级
+        //   兜底（CORE-02）会把 rejection 网住、进程不会死，**但兜底没有上下文标签** ——
+        //   出问题时分不清是"玩家聊天 / 死亡提示 / 模式中断提示"哪条路径抛的。
+        //   这里按前 7 处的范式显式接住，并带上 mode 名做场景标签。
+        try {
+            const turn = agent.handleMessage(role, `(AUTO MESSAGE)Your previous action '${interrupted_action}' was interrupted by ${mode.name}.
         Your behavior log: ${logs}\nRespond accordingly.`, null, in_convo ? {} : { internal: true });
+            if (turn && typeof turn.catch === 'function') {
+                void turn.catch((e) => console.warn(
+                    `[mode] 中断提示回合失败（mode=${mode.name}，已兜住、进程继续）：${e?.stack ?? e}`));
+            }
+        } catch (e) {
+            // 极端情况：调用本身同步抛（不是 async 函数、或 agent 桩没有 handleMessage）
+            console.warn(`[mode] 中断提示回合同步抛错（mode=${mode.name}，已兜住）：${e?.stack ?? e}`);
+        }
     }
 }
 

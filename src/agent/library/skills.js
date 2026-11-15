@@ -4399,7 +4399,7 @@ import { sampleTerrain, renderTerrain, summarizeTerrain, compassOf, relativeDire
 import { facingOf as wmFacingOf, collectHazards as wmCollectHazards,
          mergeHazardBlobs as wmMergeHazardBlobs, isPlayerBuiltBlock as wmIsPlayerBuilt,
          NOT_GROUND as WM_NOT_GROUND } from './world_model.js';
-import { plan3D } from './path_3d.js';
+import { plan3D, DEFAULT_PLAN_MAX_MS } from './path_3d.js';
 import * as worldModel from './world_model.js';
 import { logLine } from './outcome.js';
 
@@ -5862,6 +5862,11 @@ export function planRoute(bot, x, z, opts = {}) {
      *
      * 注意：这个函数只回答"下一段往哪走"，不承诺全程 ——
      * 导航本来就是走 16 格重算一次，给一条 200 格外的假路线反而误导她。
+     *
+     * ★ r12 / t28：`opts.planMaxMs` = 本次 `plan3D` 的时间预算（ms），
+     *   默认 `DEFAULT_PLAN_MAX_MS`（200，与 walkTo 同口径）；`Infinity` = 关掉预算。
+     *   预算用尽时返回 `ok:false` 但带 `reasonCode:'BUDGET'` / `budgetExhausted:true` /
+     *   `planBudget`，与"确实没路"（无这些字段）**可程序化区分**。
      * @returns {Object} { ok, reason, waypoints, actions, stats, ... }
      * @example
      * const p = skills.planRoute(bot, 100, -200);
@@ -5888,9 +5893,24 @@ export function planRoute(bot, x, z, opts = {}) {
     };
 
     let plan = null;
+    /**
+     * ★★ r12 / t28：这条预览路径**曾经漏传 `maxMs`**（吃 `plan3D` 的默认 200ms），
+     * 而且把"预算用尽"和"确实没路"归成同一句「这一段走不通」—— 等于把 executor 侧
+     * 辛苦做出来的**可区分性**在这一条路径上抵消掉了：用户在预览里看到"走不通"，
+     * 实际可能只是这轮没算完。
+     *
+     * 预算取值：**沿用 `DEFAULT_PLAN_MAX_MS`（200ms）**，不额外放宽。依据：
+     *   · 预览和 walkTo 跑在**同一个 agent 主线程**上，心跳同样 300ms 一拍 ——
+     *     "预览是用户主动触发、可以慢一点"不成立：慢的是主线程，心跳照样发不出去；
+     *   · 预览只规划视距内 16 格（`LOOK=16`、`margin=20`），实测正常规划 ≈22ms，
+     *     200ms 已有约 9 倍余量；
+     *   · 真要更深的搜索，调用方显式传 `planMaxMs`（本函数支持 `opts.planMaxMs`），
+     *     而不是把默认值抬高去影响所有人。
+     */
+    const planMaxMs = opts.planMaxMs ?? DEFAULT_PLAN_MAX_MS;
     try {
         plan = plan3D(mapDir, { x: from.x, y: from.y, z: from.z },
-            { x: aim.x, y: from.y, z: aim.z }, { maxNodes: 40000, margin: 20 });
+            { x: aim.x, y: from.y, z: aim.z }, { maxNodes: 40000, margin: 20, maxMs: planMaxMs });
     } catch (e) {
         return {
             ok: false, reason: `规划失败：${e.message}`,
@@ -5901,11 +5921,36 @@ export function planRoute(bot, x, z, opts = {}) {
     }
 
     if (!plan || !plan.ok) {
+        /**
+         * ★★ r12 / t28：**「预算用尽」必须与「确实没路」分开说**。
+         *
+         * 判据是 `plan.budget`（`plan3D` 只在预算用尽时才带这个字段，
+         * 与 executor 侧同一套口径），而不是看 `code`：
+         *   · 预算用尽：`code === 'BUDGET'` + `budget{kind,nodes,ms,maxMs,maxNodes}`；
+         *   · 确实没路：`code === 'NO_PATH'`，**没有** `budget`。
+         *
+         * 文案为什么要带那三个数：现场只有「已扩展 X 节点 / 用时 Y ms / 预算 Z」能判断
+         * 到底是地形复杂还是预算太紧 —— 只写"走不通"会让人去查地图，其实是白查。
+         *
+         * 注意 `reason` 会被 `!plan` 直接拼进「去 (x,z) 没有可行路线：${reason}」
+         * （`commands/queries.js:526`，不在本单写域），所以这句话要**自己把话说全**：
+         * 开头就点明"这一轮没算完、不代表没有路"，避免读者被前半句带偏。
+         */
+        const pb = plan?.budget ?? null;
+        const budgetReason = pb
+            ? `这一轮**没算完**（${pb.kind === 'time' ? '时间' : '节点'}预算用尽：已扩展 ${pb.nodes} 节点`
+                + ` / 用时 ${pb.ms}ms / 预算 ${pb.kind === 'time' ? `${pb.maxMs}ms` : `${pb.maxNodes} 节点`}）`
+                + ' —— **不代表没有路**，只是这次搜索没走完。可以稍后重试，或把目标改近一些再预览；'
+                + '真要更深的搜索就显式放宽预算。'
+            : null;
         return {
             ok: false,
-            reason: plan?.code === 'NO_DATA' ? '这一带还没有 3D 数据（先用 !survey 扫一下）'
-                : plan?.code === 'NO_START' ? '脚下没有可站立面记录'
-                    : '这一段走不通',
+            reason: budgetReason
+                ?? (plan?.code === 'NO_DATA' ? '这一带还没有 3D 数据（先用 !survey 扫一下）'
+                    : plan?.code === 'NO_START' ? '脚下没有可站立面记录'
+                        : '这一段走不通'),
+            // ★ r12：让调用方能**程序化区分**（而不是只能读中文文案）
+            ...(pb ? { reasonCode: 'BUDGET', budgetExhausted: true, planBudget: pb } : {}),
             waypoints: [], actions: {}, usedFallback: false,
             direction: compassOf(from, { x, z }), startDirection: null, why: '',
             hazardHits: 0, stats: { dist: Math.round(dist), nodes: plan?.nodes ?? 0 },

@@ -17,7 +17,7 @@ import { allowLocalOnly } from './local_only.js';
 // R6 #2：再加「凭据 → 角色」（面板 / agent）。角色由**出示的是哪一份凭据**决定。
 import {
     makeToken, makeHandshakeGate, authCookieHeader, hasAuthCookie,
-    sanitizeAgentSettings, registerCredential, credentialAgent, tokenFromHandshake, tokenEquals,
+    sanitizeAgentSettings, isUsableMinecraftVersion, registerCredential, credentialAgent, tokenFromHandshake, tokenEquals,
     revokeCredential, ROLE_AGENT, ROLE_PANEL,
 } from './auth_gate.js';
 // 第2条：create-agent 的 profile 名复用 agent 侧同一份校验（规则只能有一个真相）
@@ -146,6 +146,79 @@ let handshakeToken = null;
 let agentToken = null;
 const agent_connections = {};
 const agent_listeners = [];
+
+// ════════════════════════════════════════════════════════════════════
+// ★ R11 PERF-15：1 Hz `state-update` 广播的"仅在变化时推送"
+//
+// 缺陷原貌：每秒把**所有** agent 的**全量**状态 `emit` 给**每一个**面板订阅者 ——
+//   即使 10 只 bot 一动不动、面板也最小化在后台。10 只 × 每份 ~2KB × 1Hz × N 个面板，
+//   是无意义的结构化克隆 + WS 帧（而且浏览器端还要为每帧做一次 diff/渲染调度）。
+//
+// 现在：整轮结果做**内容指纹**（去掉 `sampledAt` / `sampleStale` 两个"每轮都会变"的时间戳），
+//   指纹不变就**不推**。
+//
+// ★ 为什么必须配一条**心跳**（不能纯 dedupe）：`sampledAt` 是"最后一次真采样时刻"，
+//   前端拿它算"数据年龄"。如果一只 bot 真的 30 秒没变化而我们 30 秒不推，
+//   前端会一边显示同一份帧、一边把年龄算到 30 秒 ⇒ 界面谎报"数据陈旧"（其实刚刚才确认过）。
+//   所以每 `STATE_BROADCAST_HEARTBEAT_MS` 至少推一次，让"我刚确认过、它没变"这件事可见。
+// ════════════════════════════════════════════════════════════════════
+const STATE_BROADCAST_HEARTBEAT_MS = 10 * 1000;
+let lastStateFingerprint = null;
+let lastStateEmittedAt = 0;
+/** 诊断计数（供离线/真机探针断言"真的去重了"）。 */
+export const stateBroadcastStats = { emitted: 0, skipped: 0, heartbeat: 0 };
+
+/** 整轮状态的内容指纹：只保留"内容"，丢掉每轮都会变的时间戳与派生标志。 */
+function stateFingerprintOf(states) {
+    const parts = [];
+    for (const name of Object.keys(states).sort()) {
+        const s = states[name];
+        if (!s || typeof s !== 'object') { parts.push(`${name}:${String(s)}`); continue; }
+        // sampledAt / sampleStale 单独处理（它们的变化不影响"内容是否变化"的判断，
+        // 但 sampleStale 从 false→true 意味着"这帧变旧了"，必须算进指纹）
+        const content = { ...s };
+        delete content.sampledAt;
+        const stale = s.sampleStale === true;
+        let body;
+        try { body = JSON.stringify(content); } catch { body = '{}'; }
+        parts.push(`${name}:${stale ? 'S' : 'F'}:${body}`);
+    }
+    return parts.join('\u0001');
+}
+
+/**
+ * 把一轮状态推给所有面板订阅者（内容没变就跳过，除非心跳到点）。
+ * @param {object} states
+ * @returns {boolean} 这次是否真的推了
+ */
+function broadcastStates(states) {
+    const now = Date.now();
+    const fingerprint = stateFingerprintOf(states);
+    const heartbeatDue = now - lastStateEmittedAt >= STATE_BROADCAST_HEARTBEAT_MS;
+    if (fingerprint === lastStateFingerprint && !heartbeatDue) {
+        stateBroadcastStats.skipped += 1;
+        return false;
+    }
+    if (fingerprint === lastStateFingerprint) stateBroadcastStats.heartbeat += 1;
+    lastStateFingerprint = fingerprint;
+    lastStateEmittedAt = now;
+    stateBroadcastStats.emitted += 1;
+    for (const listener of agent_listeners) {
+        try {
+            listener.emit('state-update', states);
+        } catch (e) {
+            // ★ 原来这里没有 try：**一个**面板 socket 处于半断开状态就会把这轮广播打断，
+            //   后面的订阅者全都收不到（"为什么我的面板不刷新了"）。
+            console.warn(`[mindserver] state-update 推送失败（忽略该订阅者）：${e?.message ?? e}`);
+        }
+    }
+    return true;
+}
+
+/** 订阅者变化时强制下一次推送（新面板不该等 1 秒/心跳才看到数据）。 */
+function forceNextStateBroadcast() {
+    lastStateFingerprint = null;
+}
 
 // 每个 agent 的 bot-output 环形缓冲：有界 500 条 + 自增 seq，供 get-output 按 since 补拉。
 // 必须有界：输出是无上限的流，只增不减会把控制面进程吃满。
@@ -596,6 +669,21 @@ export function registerAgent(settings, viewer_port) {
     agent_connections[settings.profile.name] = agentConnection;
 }
 
+/**
+ * 仅供测试/诊断：取某只 agent 的注册项（没有则 undefined）。
+ *
+ * 为什么需要：离线用例要能验证 1 Hz 轮询的行为（PERF-15 去重 / CORE-16 兜底计时器不泄漏），
+ * 而这两件事都只能在"真的有一只 agent 在册"时跑到。只暴露**读**，不提供写入口 ——
+ * 生产代码没有任何地方需要从外部改 `agent_connections`（注册/登出各有自己的函数）。
+ * @param {string} agentName
+ * @returns {object|undefined}
+ */
+export const agentConnectionOf = (agentName) => (
+    Object.prototype.hasOwnProperty.call(agent_connections, agentName)
+        ? agent_connections[agentName]
+        : undefined
+);
+
 export function logoutAgent(agentName) {
     // ★ R6 #25：原型链键（`constructor`）也是真值 —— 只认自有键。
     if (Object.prototype.hasOwnProperty.call(agent_connections, agentName)) {
@@ -792,6 +880,259 @@ function takeToken(socket, label, capacity, windowMs) {
     }
     rl.tokens -= 1;
     return true;
+}
+
+// ════════════════════════════════════════════════════════════════════
+// SEC-07（服务端一半）：破坏性控制事件的 requestId 幂等表
+//
+// 为什么需要（`docs/audit-r11/security.md` SEC-07 / `fix-web-rest.md` §3）：
+//   面板点「重启」后**结果未知**（超时/断线/面板刷新）时，用户只能再点一次；
+//   而 restart/stop/start/destroy 都是**破坏性且有成本**的动作（杀进程、删注册表、限流桶）。
+//   "重试"必须与"重复执行"区分开 —— 唯一手段是让客户端带一个**幂等键**，
+//   服务端记住"这个 id 我已经做过、结果是这个"，重试时**只回放、不再执行**。
+//
+// 契约（与 `web/src/api/socket.ts` + `ack-core.mjs` 逐字段对齐，见 fix-web-rest.md §3.1）：
+//   emit(event, ...args, { requestId }, ackCallback)
+//                              ^^^^^^^^^^^^ 倒数第二个参数；ack 回调**永远最后一位**
+//   · 只对**幂等白名单**的 4 个事件生效：start-agent / stop-agent / restart-agent / destroy-agent
+//     （send-message / create-agent **有意不接**：前者重复代价小，后者参数形状被多处引用）
+//   · requestId 当**不透明字符串**键，不校验格式（客户端是 UUIDv4，回退 `rid-<ts36>-…`）
+//   · 没有 meta ⇒ 走**老逻辑**（向后兼容：旧面板不带这个参数，回调位次也不变）
+// ════════════════════════════════════════════════════════════════════
+
+/** 幂等回执的存活时间：5 分钟（与 web-app 台账 §3.2 一致）。 */
+export const IDEMPOTENT_ACK_TTL_MS = 5 * 60 * 1000;
+/** 幂等表的容量上限：超过就淘汰**最旧**的一条（Map 迭代顺序 = 插入顺序）。 */
+export const IDEMPOTENT_ACK_MAX = 1000;
+/** 清扫间隔：懒启动的 unref 定时器（"清理函数"必须真的被调，别重演 PERF-05）。 */
+const IDEMPOTENT_SWEEP_EVERY_MS = 60 * 1000;
+
+/**
+ * `Map<requestId, {payload, at}>`。
+ *
+ * ★ 为什么这条**必须**有真实调用点（PERF-05 的教训）：
+ *   "写了清理函数但生产零接线"正是本轮审计里 fail 表膨胀的根因。
+ *   所以这里除了"插入时顺手清过期"，还起了一个 `unref()` 的周期清扫定时器
+ *   （`ensureIdempotentSweeper()`），并且容量上限在插入路径上**真的**会淘汰。
+ */
+const IDEMPOTENT_ACKS = new Map();
+let idempotentSweeperTimer = null;
+
+/** 清掉过期的回执；返回删掉的条数（导出供离线用例直接驱动）。 */
+export function sweepIdempotentAcks(now = Date.now()) {
+    let removed = 0;
+    for (const [id, rec] of IDEMPOTENT_ACKS) {
+        if (now - rec.at > IDEMPOTENT_ACK_TTL_MS) { IDEMPOTENT_ACKS.delete(id); removed += 1; }
+    }
+    return removed;
+}
+
+/** 懒启动周期清扫（unref：绝不让这个定时器把进程吊住）。 */
+function ensureIdempotentSweeper() {
+    if (idempotentSweeperTimer) return;
+    idempotentSweeperTimer = setInterval(() => {
+        try { sweepIdempotentAcks(); } catch { /* 清扫失败不影响主链路 */ }
+    }, IDEMPOTENT_SWEEP_EVERY_MS);
+    try { idempotentSweeperTimer.unref?.(); } catch { /* 没有 unref 就算了 */ }
+}
+
+/** 测试/诊断：停掉清扫定时器 + 清空表。 */
+export function resetIdempotentAcks() {
+    IDEMPOTENT_ACKS.clear();
+    if (idempotentSweeperTimer) {
+        try { clearInterval(idempotentSweeperTimer); } catch { /* 已停 */ }
+        idempotentSweeperTimer = null;
+    }
+}
+
+/** 测试/诊断：当前表内容快照（只读）。 */
+export function idempotentAckStats() {
+    return { size: IDEMPOTENT_ACKS.size, ids: [...IDEMPOTENT_ACKS.keys()], max: IDEMPOTENT_ACK_MAX, ttlMs: IDEMPOTENT_ACK_TTL_MS };
+}
+
+/**
+ * 记一条"副作用已落地"的回执。
+ *
+ * 只缓存的判据见 `cacheableControlAck()`：参数非法 / 限流 / 未命中这类
+ * **副作用没发生**的结果不缓存 —— 重试应该重新校验、重新尝试。
+ */
+function rememberIdempotentAck(requestId, payload) {
+    if (!requestId || typeof requestId !== 'string') return;
+    const now = Date.now();
+    // 插入前顺手清过期（容量压力下先清再淘汰）
+    if (IDEMPOTENT_ACKS.size >= IDEMPOTENT_ACK_MAX) {
+        sweepIdempotentAcks(now);
+        while (IDEMPOTENT_ACKS.size >= IDEMPOTENT_ACK_MAX) {
+            const oldest = IDEMPOTENT_ACKS.keys().next().value;
+            if (oldest === undefined) break;
+            IDEMPOTENT_ACKS.delete(oldest);
+        }
+    }
+    // 删除再插入：让 Map 的插入顺序 = 最近一次使用（LRU-ish，与 RATE_BUCKETS 同口径）
+    IDEMPOTENT_ACKS.delete(requestId);
+    IDEMPOTENT_ACKS.set(requestId, { payload, at: now });
+    ensureIdempotentSweeper();
+}
+
+/**
+ * 这条回执能不能进幂等表？
+ *
+ * 判据：**副作用已发生**才缓存。
+ *   · `ok:true` ⇒ 一定缓存；
+ *   · `ok:false` + `NO_SIDE_EFFECT_CODES` ⇒ **不缓存**（这些都是"没动手"的拒绝，重试应当重新走一遍）；
+ *   · 其余 `ok:false`（例如 destroy 没能确认退出、注册项被迫保留）⇒ 缓存：
+ *     那是"副作用发生过但结果不理想"，重试不该再杀一次。
+ */
+const NO_SIDE_EFFECT_CODES = new Set([
+    CONTROL_CODE.RATE_LIMITED, CONTROL_CODE.PANEL_ONLY, CONTROL_CODE.UNKNOWN_AGENT,
+    CONTROL_CODE.ALREADY_RUNNING, CONTROL_CODE.NOT_RUNNING, CONTROL_CODE.BAD_REQUEST,
+]);
+
+function cacheableControlAck(ack) {
+    if (!ack || typeof ack !== 'object') return false;
+    if (ack.ok === true) return true;
+    return !NO_SIDE_EFFECT_CODES.has(ack.code);
+}
+
+/**
+ * 解析控制事件的参数：`(agentName, {requestId}, ack)` / `(agentName, ack)`（老形状）。
+ *
+ * ★ 向后兼容的判据就在这一条：**只有"倒数第二个参数是对象且带非空字符串 requestId"才认幂等**，
+ *   否则 `requestId = null` ⇒ 调用方走老逻辑、回调位次也按老形状取。
+ *   这样"旧面板不带 meta"与"新面板带 meta"两种 emit 都能正确落到各自分支，
+ *   不会出现"回调收到一个对象、服务端调用它时 TypeError"。
+ *
+ * @param {any[]} args socket.io 传来的参数数组
+ * @returns {{agentName:any, requestId:(string|null), ack:(payload:any)=>void, meta:(any|null)}}
+ */
+export function parseControlArgs(args) {
+    const list = Array.isArray(args) ? [...args] : [];
+    let ack = () => {};
+    if (list.length && typeof list[list.length - 1] === 'function') ack = list.pop();
+    let meta = null;
+    let requestId = null;
+    if (list.length >= 2) {
+        const maybe = list[list.length - 1];
+        if (maybe && typeof maybe === 'object' && !Array.isArray(maybe)
+            && typeof maybe.requestId === 'string' && maybe.requestId.trim() !== '') {
+            meta = maybe;
+            requestId = maybe.requestId;
+            list.pop();
+        }
+    }
+    const agentName = list.length ? list[0] : undefined;
+    return { agentName, requestId, ack, meta };
+}
+
+/**
+ * 生成一个**幂等**控制事件的监听函数（供 `socket.on(event, idempotentHandler(...))` 用）。
+ *
+ * 行为：
+ *   1. 解析参数（见 `parseControlArgs`）；
+ *   2. 无 requestId ⇒ 原样调 handler（**老逻辑**，零行为变化）；
+ *   3. 有 requestId 且命中 ⇒ **只回放上次回执**（含 `ok:false`），**绝不重复执行副作用**；
+ *   4. 有 requestId 未命中 ⇒ 执行 handler，回执里补 `requestId`，按 `cacheableControlAck` 决定是否记表。
+ *
+ * 为什么回执用 `ackOnce` 包一层：handler 里有多条 return 分支（限流/权限/未知 agent/成功），
+ * 这样"记表"只发生一次，而且**在真正回给客户端之前**完成 —— 客户端收到回执时，
+ * 幂等表里已经有它了（网络乱序重发也不会漏）。
+ *
+ * ★ 为什么返回监听函数而不是自己 `socket.on`：本仓多组守卫用例是按
+ *   `socket.on('<event>'` 这个**字面锚点**抽查 handler 体内的安全断言
+ *   （限流 / knownAgent 收口 / await destroyAgent …）。把注册改写成
+ *   `registerXxx(socket, event, …)` 会让那些锚点失配 —— 那不是"用例过时"，
+ *   是**抽查点被藏起来了**。所以这里保留 `socket.on('event', …)` 原样写在调用点。
+ *
+ * @param {import('socket.io').Socket} socket
+ * @param {string} event
+ * @param {(agentName:any, ack:(p:any)=>void, meta:any)=>any} handler
+ * @returns {(...args:any[])=>void} socket 监听函数
+ */
+export function idempotentHandler(socket, event, handler) {
+    return (...args) => {
+        const { agentName, requestId, ack, meta } = parseControlArgs(args);
+        // ── 向后兼容：没有 meta ⇒ 老逻辑（这一步就是"哪一行判断没有 meta 就走老路"）
+        if (!requestId) { handler(agentName, ack, null); return; }
+
+        const hit = IDEMPOTENT_ACKS.get(requestId);
+        if (hit && Date.now() - hit.at <= IDEMPOTENT_ACK_TTL_MS) {
+            // 命中：**回放**，不执行副作用。异步回放，保持与正常 ack 相同的时序（不在 emit 栈里重入）
+            console.log(`[mindserver] ${event} 命中幂等键 ${requestId}：回放上次回执，不再执行`);
+            setTimeout(() => { try { ack(hit.payload); } catch { /* 客户端已断开 */ } }, 0);
+            return;
+        }
+        if (hit) IDEMPOTENT_ACKS.delete(requestId);   // 过期项：当未命中处理
+
+        let replied = false;
+        const ackOnce = (payload) => {
+            if (replied) return;                       // 一次执行只允许一条回执
+            replied = true;
+            let out = payload;
+            if (payload && typeof payload === 'object') out = { ...payload, requestId };
+            if (cacheableControlAck(payload)) rememberIdempotentAck(requestId, out);
+            try { ack(out); } catch (e) {
+                console.warn(`[mindserver] ${event} 回执失败（客户端可能已断开）：${e?.message ?? e}`);
+            }
+        };
+        try {
+            const r = handler(agentName, ackOnce, meta);
+            // async handler（start-agent / destroy-agent）：拒绝不许变成 unhandledRejection
+            if (r && typeof r.then === 'function') {
+                r.then(undefined, (e) => {
+                    console.error(`[mindserver] ${event} 处理失败（已隔离）：${e?.stack ?? e}`);
+                    ackOnce({ ok: false, code: CONTROL_CODE.BAD_REQUEST, message: `内部错误：${e?.message ?? e}` });
+                });
+            }
+        } catch (e) {
+            console.error(`[mindserver] ${event} 同步抛错（已隔离）：${e?.stack ?? e}`);
+            ackOnce({ ok: false, code: CONTROL_CODE.BAD_REQUEST, message: `内部错误：${e?.message ?? e}` });
+        }
+    };
+}
+
+/** `socket.on(event, idempotentHandler(...))` 的一行写法（等价，供测试/新代码用）。 */
+export function registerIdempotentControl(socket, event, handler) {
+    socket.on(event, idempotentHandler(socket, event, handler));
+}
+
+// ════════════════════════════════════════════════════════════════════
+// SEC-06（服务端一半）：bot 间消息转发的**白名单拷贝**
+//
+// 缺陷原貌（`docs/audit-r11/security.md` SEC-06 / `core.md`）：
+//   `chat-message` 把发送方 agent 构造的**整份 payload** 原样转进目标 bot 的会话队列，
+//   而同一类路径 `send-message` 是逐字段白名单的 —— 两条口径不一致。
+//   下游（`conversation.receiveFromBot` / `_compileInMessages`）目前只读
+//   `message` / `start` / `end` 三个键，但"现在只读三个键"不是安全边界：
+//   任何将来顺手读 `received.xxx` 的代码都会直接吃到发送方控制的内容。
+//
+// 白名单判据 = 发送方**真正会构造**的键（`conversation.js:233-237` 的 `sendToBot`）：
+//   `{ message, start, end }`。其余一律丢弃并**告警**（不静默）。
+//
+// ★ 为什么这就是"下游对未知键显式忽略"：白名单在**入口**做，未知键根本到不了下游。
+//   所以本单**没有**动 `conversation.js`（那是 core-agent 的写域）—— 边界写进台账。
+// ════════════════════════════════════════════════════════════════════
+
+/** `chat-message` 转发白名单（顺序无关，仅用于文档/错误消息）。 */
+export const CHAT_RELAY_FIELDS = Object.freeze(['message', 'start', 'end']);
+
+/**
+ * 把 bot 间消息的 payload 收成白名单形状。
+ *
+ * `message` 由调用方先做形状校验（非空字符串、≤2000）—— 这里只负责**字段投影**：
+ *   - `message`：字符串原样；
+ *   - `start` / `end`：只在**布尔**时保留（发送方没给就不补，保持"未声明"语义）；
+ *   - 其它键：丢弃，并在 `dropped` 里报名字（调用方打告警）。
+ *
+ * @param {any} json 发送方发来的 payload
+ * @returns {{payload:{message:string,start?:boolean,end?:boolean}, dropped:string[]}}
+ */
+export function sanitizeChatRelayPayload(json) {
+    const src = (json && typeof json === 'object' && !Array.isArray(json)) ? json : {};
+    const payload = { message: typeof src.message === 'string' ? src.message : '' };
+    if (typeof src.start === 'boolean') payload.start = src.start;
+    if (typeof src.end === 'boolean') payload.end = src.end;
+    const dropped = Object.keys(src).filter((k) => !CHAT_RELAY_FIELDS.includes(k));
+    return { payload, dropped };
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -1981,7 +2322,17 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
             const conn = agent_connections[agentName];
             const preferred = conn?.settings?.minecraft_version;
             const candidates = [];
-            if (preferred && preferred !== 'auto') candidates.push(preferred);
+            // ★ R11 SEC-08：`minecraft_version` 是**面板运行期可改**的值，它的去向是第三方库
+            //   `minecraft-assets` 的版本解析。没格式闸时，面板输入的任意字符串会直接进那个库的
+            //   内部路径/数据查找（异常又被下面的 catch 吞掉 ⇒ 静默失败）。
+            //   闸门与 `auth_gate.sanitizeAgentSettings` 共用**同一份**正则（唯一天真值：isUsableMinecraftVersion）。
+            if (preferred && preferred !== 'auto') {
+                if (isUsableMinecraftVersion(preferred)) {
+                    candidates.push(preferred);
+                } else {
+                    console.warn(`[mindserver] 忽略非法 minecraft_version ${JSON.stringify(preferred)}（agent=${agentName}），回退默认版本`);
+                }
+            }
             candidates.push('1.21.8');
 
             let buf;
@@ -2712,8 +3063,24 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
                     + `${typeof message === 'string' ? `，长度 ${message.length}` : ''}）`);
                 return;
             }
+            // ★ R11 SEC-06：**白名单拷贝**，不再把整份 payload 原样转给目标 bot 的会话队列。
+            //
+            // 缺陷原貌：原来 `target.socket.emit('chat-message', curAgentName, json)` —— json 是
+            // 发送方 agent 进程构造的**任意对象**，整份进了目标 bot 的会话队列（`convo.queue(received)`）。
+            // 这与 `send-message` 那条路径的白名单口径**不一致**（那边明确只拷字段）：
+            // 一个被投毒的 agent（或它的模型输出）可以在 payload 里塞任意键，
+            // 下游任何"顺手读一下 received.xxx"的代码就会读到发送方控制的内容。
+            //
+            // 白名单 = 发送方 `sendToBot()` 实际会构造的三个键（`conversation.js:233-237`）：
+            //   message / start / end。**未知键显式忽略并告警**（不静默）。
+            // 因为这里已经把未知键挡在外面，`conversation.receiveFromBot` 不需要再改
+            // （它归 core-agent；本单**没有**动 `conversation.js` 一行 —— 边界见台账）。
+            const { payload: clean, dropped } = sanitizeChatRelayPayload(json);
+            if (dropped.length) {
+                console.warn(`[mindserver] chat-message 丢弃未知字段（${curAgentName} → ${targetName}）: ${dropped.slice(0, 8).join(', ')}`);
+            }
             console.log(`${curAgentName} sending message to ${targetName}: ${message}`);
-            target.socket.emit('chat-message', curAgentName, json);
+            target.socket.emit('chat-message', curAgentName, clean);
         });
 
         // 第1条 ②：运行期设置只走白名单。allow_insecure_coding（= 远程开代码执行 = 本机 root）、
@@ -2735,7 +3102,9 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
             if (!agent) return;
             const { settings: safe, dropped } = sanitizeAgentSettings(settings);
             if (dropped.length) {
-                console.warn(`[mindserver] set-agent-settings 丢弃非白名单字段（${agentName}）: ${dropped.join(', ')}`);
+                // SEC-08：`minecraft_version` 的值非法时也走这条 dropped（与白名单外的键同一路径），
+                // 所以文案要同时覆盖"键不在白名单"和"值格式不合法"两种情形。
+                console.warn(`[mindserver] set-agent-settings 丢弃字段（${agentName}，非白名单或值不合法）: ${dropped.join(', ')}`);
             }
             if (Object.keys(safe).length === 0) return;
             // 保留已有字段，只覆盖白名单里给到的键（原来整份替换会把没发的字段抹成 undefined）
@@ -2744,7 +3113,8 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
             agent.socket?.emit('restart-agent');
         });
 
-        socket.on('restart-agent', (agentName, callback) => {
+        // ★ R11 SEC-07：破坏性控制事件接幂等（requestId 见 parseControlArgs / registerIdempotentControl）
+        socket.on('restart-agent', idempotentHandler(socket, 'restart-agent', (agentName, callback) => {
             const ack = ackFn(callback);
             console.log(`Restarting agent: ${agentName}`);
             // ★ F-WEB-203：`restart-agent` 循环比"刷消息"更伤可用性 —— 每点一次就杀一个 bot 进程
@@ -2771,9 +3141,9 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
             }
             conn.socket.emit('restart-agent');
             ack({ ok: true });
-        });
+        }));
 
-        socket.on('stop-agent', (agentName, callback) => {
+        socket.on('stop-agent', idempotentHandler(socket, 'stop-agent', (agentName, callback) => {
             const ack = ackFn(callback);
             // ★ R6 #2：停一只是管理面动作（原来完全无限流、也不区分主体）。
             if (!takeToken(socket, 'stop-agent', 10, 60000)) {
@@ -2791,9 +3161,9 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
             mindcraft.stopAgent(stopName);
             agentsStatusUpdate();
             ack({ ok: true });
-        });
+        }));
 
-        socket.on('start-agent', async (agentName, callback) => {
+        socket.on('start-agent', idempotentHandler(socket, 'start-agent', async (agentName, callback) => {
             const ack = ackFn(callback);
             // ★★ R4 S1#3：`start-agent` 原来**完全无限流**，而它会走 forceRestart（= spawn 进程）。
             //   按来源限 6 次/60 秒（正常使用远低于此：点一次启动/重启算一次）。
@@ -2822,9 +3192,9 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
             }
             agentsStatusUpdate();
             ack({ ok: true, started: true });
-        });
+        }));
 
-        socket.on('destroy-agent', async (agentName, callback) => {
+        socket.on('destroy-agent', idempotentHandler(socket, 'destroy-agent', async (agentName, callback) => {
             const ack = ackFn(callback);
             // ★★ R4 S1#4：`destroy-agent` 原来 fire-and-forget：`stop()` 发个 SIGINT 就 `delete` 表项。
             //   忽略 SIGINT 的子进程仍然活着（孤儿）⇒ 继续领单/续租，而控制面**再也管不到它**。
@@ -2855,7 +3225,7 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
             console.log(`[mindserver] destroy-agent ${agentName}：已确认退出（${r.reason}${r.escalated ? '，强杀' : ''}），注册项已删除`);
             agentsStatusUpdate();
             ack({ ok: true, destroyed: true });
-        });
+        }));
 
         socket.on('stop-all-agents', () => {
             // ★★★ R6 #2：这是「一键杀光全部 bot」—— 原来**既不判角色也不限流**，
@@ -3230,13 +3600,33 @@ export function addListener(listener_socket) {
     if (!listener_socket) return false;
     if (agent_listeners.includes(listener_socket)) return false;   // 幂等
     agent_listeners.push(listener_socket);
+    // ★ R11 PERF-15：新订阅者必须**立刻**能拿到一帧，不能等指纹变化/心跳（最多 10s 空白）
+    forceNextStateBroadcast();
     if (agent_listeners.length === 1) startStatePolling();
     return true;
 }
 
+/**
+ * ★ R11 CORE-06：一条 `get-full-state` 的 ack 是否算"**真**状态"。
+ *
+ * 为什么单独成函数（而不是就地写 `hit?.ok`）：
+ *   `ok` 只表示"ack 回来了"。agent 侧 `getFullState` 抛错时原来 `callback(null)`，
+ *   上游照样 resolve 成 `{ok:true, state:null}` ⇒ 缓存帧被 null 覆盖、还标"新鲜"，
+ *   下一轮超时的降级分支（沿用上一帧）也再没有帧可回放。一次失败把两轮都变成空。
+ *
+ * 判据：**有 ok、有 state 对象，且不是"失败 ack"形状**（`{ok:false}` / `{error}`）。
+ * 任何不满足的都走"沿用上一帧 + sampleStale:true"。
+ *
+ * @param {{ok?:boolean, state?:any, reason?:string}|null|undefined} hit
+ * @returns {boolean}
+ */
+export function isFreshStateHit(hit) {
+    const s = hit?.state;
+    return !!(hit?.ok && s && typeof s === 'object' && s.ok !== false && s.error === undefined);
+}
+
 /** 起 1 Hz 状态轮询（已启动则不动；集合归零时由 stopStatePolling 停掉）。 */
-function startStatePolling() {
-    if (listenerInterval) return false;
+function startStatePolling() {    if (listenerInterval) return false;
     // 第一轮审查：原来没有超时 —— 一个 agent 卡住（等模型 API / 跑大段同步代码），
     // 所有面板的状态一起停，而且每秒再叠一个永远不 resolve 的 Promise。
     // 现在：单个 agent 5 秒没回就沿用它上一次的状态（新面板 StatusCard 读 `s?.gameplay.health`，
@@ -3245,6 +3635,11 @@ function startStatePolling() {
     listenerInterval = setInterval(async () => {
         if (polling) return;
         polling = true;
+        // ★ R11 CORE-16：整轮兜底计时器必须能 clear。
+        //   原来 `Promise.race([round, new Promise(r => { const t = setTimeout(() => r(null), 6000); t.unref?.(); })])`
+        //   里的 `t` **没有任何人持有**，race 由 `round` 先赢时它也不会被清 ⇒ 常态下**每秒泄漏一个 6s 定时器**。
+        //   现在把句柄提到外层，finally 里一定清（正常/超时/抛错三条路都清）。
+        let roundFallbackTimer = null;
         try {
             const states = {};
             // ★ R6 #31：并发拉取（Promise.all + 每只独立 5s 超时 + 整轮 6s 兜底），
@@ -3270,16 +3665,22 @@ function startStatePolling() {
             const settled = await Promise.race([
                 round,
                 new Promise((resolve) => {
-                    const t = setTimeout(() => resolve(null), 6000);
+                    roundFallbackTimer = setTimeout(() => resolve(null), 6000);
                     // 不因为这个兜底计时器让进程退不掉
-                    try { t.unref?.(); } catch { /* ignore */ }
+                    try { roundFallbackTimer.unref?.(); } catch { /* ignore */ }
                 }),
             ]);
 
             const now = Date.now();
             for (const [name, agent] of targets) {
                 const hit = Array.isArray(settled) ? settled.find((r) => r.name === name) : null;
-                if (hit?.ok) {
+                // ★ R11 CORE-06：判据从 `hit?.ok` 改成"**有 ok 且有 state 对象**"。
+                //   原来 `ok` 只表示"ack 回来了"——agent 侧失败时 `callback(null)` 也算 ok，
+                //   于是 `agent.last_state` 被 null 覆盖、缓存帧被清，还标 `sampleStale:false`
+                //   （面板所有字段显示 `-` 却标"新鲜"），而下一轮超时的降级分支
+                //   （`else if (agent.last_state)`）也再没有上一帧可回放。
+                const fresh = isFreshStateHit(hit);
+                if (fresh) {
                     agent.last_state = hit.state;
                     // ★ R8 P2-10：记录**最后一次成功采样**的时刻。前端用它算数据年龄；
                     //   只看"包到没到"会把缓存回放显示成实时（同一份状态回放 100 秒 = 永远"刚刚"）。
@@ -3287,20 +3688,26 @@ function startStatePolling() {
                     agent.last_state_stale = false;
                     states[name] = { ...hit.state, sampledAt: now, sampleStale: false };
                 } else if (agent.last_state) {
-                    // 采样超时：沿用上一帧（好过让面板渲染 {error}），但必须**如实标注**它是旧的。
+                    // 采样失败/超时/空状态：沿用上一帧（好过让面板渲染 {error}），
+                    // 但必须**如实标注**它是旧的。
                     states[name] = {
                         ...agent.last_state,
                         sampledAt: agent.last_state_at ?? 0,
                         sampleStale: true,
                     };
                 } else {
-                    states[name] = { error: String(hit?.reason ?? 'state timeout') };
+                    states[name] = { error: String(hit?.reason ?? hit?.error ?? 'state timeout') };
                 }
             }
-            for (const listener of agent_listeners) {
-                listener.emit('state-update', states);
-            }
+            // ★ R11 PERF-15：内容没变就不推（每 10s 有一次心跳），见 broadcastStates 的注释
+            broadcastStates(states);
         } finally {
+            // ★ R11 CORE-16：无论这轮怎么结束（正常 / 兜底超时 / 中途抛错），兜底计时器都清掉。
+            //   不清就是"每秒泄漏一个 6 秒定时器"——进程活得越久，活跃 timer 越多。
+            if (roundFallbackTimer) {
+                try { clearTimeout(roundFallbackTimer); } catch { /* ignore */ }
+                roundFallbackTimer = null;
+            }
             polling = false;
         }
     }, 1000);
@@ -3414,7 +3821,7 @@ export function removeListener(listener_socket) {
     const i = agent_listeners.indexOf(listener_socket);
     if (i === -1) return false;
     agent_listeners.splice(i, 1);
-    if (agent_listeners.length === 0) stopStatePolling();
+    if (agent_listeners.length === 0) { stopStatePolling(); forceNextStateBroadcast(); }
     return true;
 }
 

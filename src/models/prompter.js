@@ -147,12 +147,26 @@ export class Prompter {
         // 第2条：路径先解析再断言（botDirOf），不写 `./bots/${name}` 裸拼
         const botDir = botDirOf(name);
         mkdirSync(botDir, { recursive: true });
-        writeFileSync(path.join(botDir, 'last_profile.json'), JSON.stringify(this.profile, null, 4), (err) => {
-            if (err) {
-                throw new Error('Failed to save profile:', err);
-            }
-            console.log("Copy profile saved.");
-        });
+        // ★★★ R11 CORE-09（2026-11-15）：`writeFileSync` 的第三参是 **options**，不是回调。
+        //
+        //   缺陷原貌（下面这段的历史形态）：
+        //   ```js
+        //   writeFileSync(fp, json, (err) => { if (err) throw new Error('Failed to save profile:', err); ... });
+        //   ```
+        //   ① 回调**永不执行**（函数对象被当作 options 展开）⇒ 成功日志不出现、失败也没有定制处理；
+        //   ② 「写盘失败」的真因被吞掉：磁盘满/目录只读时同步抛 EACCES/ENOSPC，
+        //      一路冒到 `init_agent.js` 的 catch ⇒ `process.exit(1)`，日志里看不出
+        //      "是写 last_profile.json 失败"；
+        //   ③ `new Error(msg, err)` 的第二参在 `Error` 构造器里被忽略 ⇒ 即便回调跑了也丢 err。
+        //
+        //   现在与 `history.js` 落盘同口径：**写失败不带走进程**（last_profile.json 只是
+        //   排障用的副本，不是运行必需的），但要留下一条**点名文件**的 warn。
+        try {
+            writeFileSync(path.join(botDir, 'last_profile.json'), JSON.stringify(this.profile, null, 4));
+            console.log('Copy profile saved.');
+        } catch (e) {
+            console.warn(`[profile] 写 last_profile.json 失败（不影响启动）: ${e?.message ?? e}`);
+        }
     }
 
     getName() {
@@ -768,7 +782,10 @@ export class Prompter {
             return;
         const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
         let logEntry;
-        let task_id = this.agent.task.task_id;
+        // ★ R11 CORE-11：`task` / `task_id` 都可能不存在（离线用例、早期启动阶段）。
+        //   原来直接链式取属性 ⇒ 一旦 `agent.task` 还是 undefined 就是 TypeError，
+        //   而这里是**写日志**路径，不该因为"还没建 Task"把回合打断。
+        let task_id = this.agent?.task?.task_id ?? null;
         if (task_id == null) {
             logEntry = `[${timestamp}] \nPrompt:\n${prompt}\n\nConversation:\n${JSON.stringify(messages, null, 2)}\n\nResponse:\n${generation}\n\n`;
         } else {
@@ -779,7 +796,10 @@ export class Prompter {
     }
 
     async _saveToFile(logFile, logEntry) {
-        let task_id = this.agent.task.task_id;
+        // ★ R11 CORE-11：`task` / `task_id` 都可能不存在（离线用例、早期启动阶段）。
+        //   原来直接链式取属性 ⇒ 一旦 `agent.task` 还是 undefined 就是 TypeError，
+        //   而这里是**写日志**路径，不该因为"还没建 Task"把回合打断。
+        let task_id = this.agent?.task?.task_id ?? null;
         // 同一根因的第二个写入点（原来是 `path.join(__dirname, '../../bots/${name}/logs')`）：
         // 走 botDirOf 断言，越界的名字在这里同样拦下。
         const logDir = task_id == null

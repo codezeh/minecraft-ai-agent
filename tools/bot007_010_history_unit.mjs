@@ -32,7 +32,10 @@ const check = (name, cond, detail = '') => {
     else { fail++; console.log(`FAIL ${name} ${detail}`); }
 };
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-const bytesOf = (obj) => Buffer.byteLength(JSON.stringify(obj, null, 2), 'utf8');
+// ★ R11 PERF-08：落盘已改成**紧凑 JSON**（去掉 indent=2），所以"20KB 上限"的口径
+//   必须与真正写进文件的字节对齐（capSize 内部也用紧凑口径量）——
+//   原来这里按 `null, 2` 量，会把"文件 20KB 内、缩进后超一点"误判成失败。
+const bytesOf = (obj) => Buffer.byteLength(JSON.stringify(obj), 'utf8');
 
 /** 造一个只实现 History 会碰到的接口的假 agent。 */
 function makeAgent({ memoryDelayMs = 0, responded = [] } = {}) {

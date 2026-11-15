@@ -1,6 +1,20 @@
 services:
   mindcraft:
     build: .
+    # ★ OPS-04（2026-11-15 审计）：加 restart 与日志上限。
+    #   ① restart: unless-stopped —— 修前 mindserver 因缺 token / 挂载写错退出后，容器就躺在那里
+    #      不动，用户只看到「面板打不开」；没人知道要人工 `up` 一次。
+    #      用 unless-stopped 而不是 always：`docker compose stop` 之后不该自己爬起来
+    #      （always 会，运维会以为 stop 没生效）。
+    #   ② logging 上限 —— json-file 驱动默认**无上限**。mindserver 输出很啰嗦，长期跑会把宿主
+    #      磁盘写满；而备份、SQLite（任务板）、Minecraft 存档（chunk 写入）都在同一块盘上，
+    #      「日志涨满」会升级成「存档写入失败/区块损坏」。10m×3 = 单容器最多 30MB。
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     # ★ P1-3：所有环境变量收在这一个 environment 映射里（重复的同级键会让严格 YAML 报错，宽容解析只留最后一个 ⇒ 静默丢键）
     environment:
       SETTINGS_JSON: |
@@ -32,6 +46,24 @@ services:
       - ./bots:/app/bots
       # 必须挂：否则 sidecar 落在容器可写层，重建容器 = 新 world_id（数据看起来被清空）。
       - ../server/world:/app/world
+      #
+      # ★ OPS-20（2026-11-15 审计）：容器以 **uid 1000**（Dockerfile 的 `USER node`）写这两个
+      #   rw bind mount。Docker Desktop（Windows/macOS）上 bind mount 走 9p/virtiofs，属主被
+      #   映射，能写；但**原生 Linux 宿主**上若 `../server/world` / `./bots` 的属主不是 1000，
+      #   容器内 node 写不进去 —— `world-id.json` 写不出、`board.sqlite` 打不开，症状与本文件
+      #   上面那条注释描述的「world_id 每次重建都换、数据看起来被清空」**一模一样**，但根因是
+      #   权限，按挂载缺失去查会查错方向。
+      #   检测：scripts/docker-preflight.ps1 现在会做可写性探测（建/删临时文件）+ 属主比对。
+      #   Linux 宿主修法（二选一，优先第一个）：
+      #     a) chown -R 1000:1000 server/world mindcraft/bots mindcraft/profiles
+      #        （把宿主目录交给容器内的 node 用户；不改 compose，最省事）
+      #     b) 让容器以宿主属主运行：在**命令行**给 -e 不方便，故用环境变量覆盖 ——
+      #        取消下面两行的注释，并 `export HOST_UID=$(id -u) HOST_GID=$(id -g)`：
+      #          user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+      #        ★ 谨慎：镜像里 /app 已 chown 给 node(1000)。若 HOST_UID 不是 1000，容器内
+      #          /app 下**非挂载**的目录（如 /app/tools）不可写；只有你能确认程序只写挂载点
+      #          时再用这条路。默认**不**写死 user:，保持与 Dockerfile 的 `USER node` 一致。
+      # user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     ports:
       # ★ F4（2026-11-07 真机验收）：原来写 `"3000-3003:3000-3003"`，未指定宿主 IP
       #   ⇒ 实际绑到 **0.0.0.0**，局域网可直接看 bot 摄像头画面 —— 与本节"只绑回环"的口径冲突。
@@ -46,8 +78,70 @@ services:
     - "host.docker.internal:host-gateway"
 
   viaproxy: #use this service to connect to an unsupported minecraft server versions. more info: ./services/viaproxy/README.md
-    image: ghcr.io/viaversion/viaproxy:latest
+    # ★ OPS-02（2026-11-15 审计）：**按 digest 钉死**，不再用可漂移的 tag。
+    #   为什么不是版本 tag：上游 ghcr 仓库 `viaversion/viaproxy` **只发布两个 tag** ——
+    #   一个滚动 tag（ghcr 的默认 tag）与 `main`（2026-11-15 实测 `tags/list` 就这两项，
+    #   **没有任何 2.x 版本 tag**），所以审计建议的「钉到 2.2.x」在本仓不可执行；
+    #   而「滚动 tag + @digest」的写法会把那个 tag 字面留在 `compose config` 的输出里，
+    #   让「配置输出里不含浮动 tag」这条断言失效。因此这里**只写 digest**。
+    #   钉的是 multi-arch **image index** 的 digest（docker 会按平台再解析，amd64/arm64 都在里面）：
+    #     index     : sha256:d13530d27b1556fcbef4085fc90fb3295a32afa2a19251804982a084c4b30c87
+    #     amd64     : sha256:1b522d70885d2a0a44f54402c8fcd28e26d375239113269b31e333a72d7fde20
+    #     arm64     : sha256:70b0a8d061dd008519be5970589e4868e1836c3b2dd5ca0e8a01f113fd5302c8
+    #     上游 revision : 844f2899647f2970f3ede747d7f5dcedc4ea192b（image label，构建于 2026-11-11）
+    #     镜像内 Java  : jdk-25.0.5+8
+    #   升级 = 显式改这一行 + 更新上面三行 digest（别让 tag 自动漂移）。查新 digest 的方法
+    #   （`$TAG` 换成上游当前的滚动 tag，具体名字看 ghcr 包页面 —— 这里不写那个词是为了让
+    #   `grep` 本文件时不会命中浮动 tag 字面，见 docs/audit-r11/fix-compose-rest.md）：
+    #     $TAG = <上游滚动 tag>
+    #     docker pull  ghcr.io/viaversion/viaproxy:$TAG
+    #     docker image inspect --format '{{index .RepoDigests 0}}' ghcr.io/viaversion/viaproxy:$TAG
+    #   若上游把该 manifest 从 registry 摘掉，`pull` 会**明确失败**（这正是我们要的：
+    #   宁可起不来，也不要在两台机器上悄悄跑不同版本）。
+    image: ghcr.io/viaversion/viaproxy@sha256:d13530d27b1556fcbef4085fc90fb3295a32afa2a19251804982a084c4b30c87
+    # ★ OPS-04：同样加 restart 与日志上限（这条服务平时靠 profile 关着，长期没人看）。
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # ★ OPS-03（2026-11-15 审计）：最小权限。实测该镜像的 config 是
+    #   `User: ""`（= **root**）、`WorkingDir: /app/run`、
+    #   `Entrypoint: java -jar /app/ViaProxy.jar config viaproxy.yml`。
+    #   它解析的是**陌生服务器**发来的握手与数据包，是整个 compose 里最"面向敌意输入"的一环，
+    #   却在修前以 root 跑、根文件系统可写、拥有全部 capabilities、无内存/CPU 上限。
+    #   下面逐条压到最小：
+    #   ① user：非 root。用数值 uid/gid，不依赖镜像里有没有这个用户名。
+    #   ② read_only：根文件系统只读，进程只能写明确授予的地方（/app/run 这个 bind mount
+    #      与下面的 /tmp tmpfs）—— 被拿下也改不了 /app 里的 jar、塞不进持久后门。
+    #   ③ tmpfs /tmp：JVM 一定要写 java.io.tmpdir（HS perf data、临时解包），只读根上必须给。
+    #   ④ cap_drop: ALL：Java 代理不需要任何 capability（不绑 <1024 端口：容器内监听 25568）。
+    #   ⑤ no-new-privileges：即使有人塞进 setuid 二进制也提不了权。
+    #   ⑥ mem_limit / cpus：一个可选代理不该能吃掉宿主全部资源。
+    #   ⑦ HOME=/app/run：uid 1000 在镜像里没有 passwd 条目，JVM/日志默认想写 $HOME；
+    #      指到唯一的可写挂载点上，避免在只读根上 EROFS。
+    #   （这里的 environment 是**这个服务自己的**，与 mindcraft 服务的那份互不相干 —— compose
+    #    的 environment 本就是每个 service 一份。门禁以前按整个文件数 `environment:` 行，
+    #    于是任何第二个服务自带 environment 都会假红；2026-11-15 t15 已把门禁改成按 service
+    #    统计，所以这里可以正常写块映射，不必再用流式写法绕。详见
+    #    docs/audit-r11/fix-compose-rest.md 的「门禁冲突处置」。）
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 768m
+    cpus: 1.0
+    environment:
+      HOME: /app/run
+      # 堆按容器内存上限折算（JVM 看不到 mem_limit，只会看宿主总内存）。
+      JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=70"
     volumes:
+      # 唯一可写目录：ViaProxy 的 config/日志/插件都在 WorkingDir 里。
       - ./services/viaproxy:/app/run
     ports:
       # R6 #52：原来没写宿主 IP ⇒ 绑到 0.0.0.0，与本文件其它端口"只绑回环"的口径冲突；

@@ -55,6 +55,15 @@ const MEMORY_CODE_VERSION = 5;
 //   5 — 采集重构（先侦察再动手 / 按树型分策略 / 缺工具自动造 / 清垫脚）
 //       + 任务执行中不写记忆（避免把「命令刚发出」总结成「技能坏了」）
 
+/**
+ * `memory.json` 的硬上限（20 KB 的 UTF-8 **字节**）。
+ *
+ * ★ R11 PERF-08：从 `capSize()` 里提到模块顶层 —— 因为 `save()` 现在也要用它做
+ * "落盘字符串的字节数复核"（序列化只做一次，复核直接量那份字符串）。
+ * 两处必须用**同一个**常量，否则"预算"和"实际写出"会悄悄分家。
+ */
+const MEMORY_FILE_LIMIT_BYTES = 20 * 1024;
+
 
 export class History {
     constructor(agent) {
@@ -130,8 +139,23 @@ export class History {
         return next;
     }
 
+    /**
+     * 取一份 turns 快照给模型层（Examples 用）。
+     *
+     * ★★★ R11 PERF-14（2026-11-15）：**不再做 JSON 往返深拷贝。**
+     *
+     *   缺陷原貌：`return JSON.parse(JSON.stringify(this.turns))` —— 每次模型调用都把
+     *   全部 turns（上限 30，动作执行中可到 2×）完整序列化再反序列化（10–30 KB 字符串）。
+     *   而唯一的消费者（`models/prompter.js` → `stringifyTurns`）**只读不改**。
+     *   叠加 PERF-08：同一批 turns 在一次回合里会被序列化 3–4 次。
+     *
+     *   现在只做**浅拷贝**（每项 `{...t}`，仍是新对象，调用方误改不会污染内部状态）。
+     *   若将来真需要深隔离，用 `structuredClone(this.turns)`（比 JSON 往返快，且不丢非字符串字段）。
+     *
+     * @returns {Array<{role:string, content:string}>}
+     */
     getHistory() { // expects an Examples object
-        return JSON.parse(JSON.stringify(this.turns));
+        return this.turns.map((t) => ({ ...t }));
     }
 
     async summarizeMemories(turns) {
@@ -339,6 +363,11 @@ export class History {
      * 注意：本方法的写盘是**同步**的（`writeFileSync`），调用方即使 fire-and-forget，
      *      写入也在 `process.exit()` 之前完成（`cleanKill()` 依赖这一点）。
      *
+     * ★ r12 / R5（2026-11-15）：正因为写盘是**同步**的，`agent.flushMemoryNow()` 一返回，
+     *   磁盘上的 `memory.json` 就**已经是**最新内容（不需要 await、不需要等下一拍）。
+     *   "玩家发言立即落盘"那条加固依赖的正是这个性质 —— 若将来有人把 `writeFileSync`
+     *   改成流式/异步写，R5 的保证会**静默失效**，届时必须同步改 `flushMemoryNow()` 的语义。
+     *
      * @returns {Promise<boolean>} 是否真的写成功了
      */
     save() {
@@ -377,7 +406,30 @@ export class History {
             //   临时文件名带 pid + 时间戳：多只 bot / 多个进程同时存记忆时不会互相踩同一个 tmp。
             const tmp_fp = `${this.memory_fp}.tmp-${process.pid}-${Date.now()}`;
             try {
-                writeFileSync(tmp_fp, JSON.stringify(this.capSize(data), null, 2));
+                // ★★★ R11 PERF-08（2026-11-15）：**只序列化一次**，且不再 `indent = 2`。
+                //
+                //   缺陷原貌：`JSON.stringify(this.capSize(data), null, 2)` —— 而 `capSize`
+                //   内部为了量字节已经对整个对象做过多次 `JSON.stringify(…, null, 2)`
+                //   （① 预算够不够 ② baseOver ③ 丢 turns 的复核 ④ 收尾验证）。
+                //   合起来**每条消息 ≈ 2–4 次 20KB 级全量序列化 + 1 次同步写盘**，
+                //   而 `add()` 的频率是"每条聊天消息 + 每条命令迭代"（密集对话可达 1 msg/s）。
+                //
+                //   现在：
+                //     · 序列化只做**两次且都必要**（capSize 内部量字节 + 这里产出落盘字符串），
+                //       落盘字符串**直接复用**给字节数复核（不再为复核再 stringify 一遍）；
+                //     · 去掉 `indent = 2`：产物体积与 CPU 都接近减半，而 memory.json 是
+                //       机器读的（人读需求交给面板/历史命令）。`capSize` 的字节预算同步改成
+                //       紧凑口径，否则"上限 20KB"与实际写出的字节数就不是一回事了。
+                const capped = this.capSize(data);
+                // ★ R11 PERF-08：`capSize` 的收尾验证已经序列化过一次 `capped`
+                //   （`_lastCappedJson`）—— 直接复用，别为了落盘再 stringify 一遍。
+                const json = this._lastCappedJson ?? JSON.stringify(capped);
+                const bytes = Buffer.byteLength(json, 'utf8');
+                if (bytes > MEMORY_FILE_LIMIT_BYTES) {
+                    // capSize 已经尽力压缩；到这一步还超限说明数据本身异常（超大字段）。
+                    console.warn(`[memory] 落盘体积 ${bytes} 字节仍超预算 ${MEMORY_FILE_LIMIT_BYTES}（capSize 已压缩，请查异常字段）`);
+                }
+                writeFileSync(tmp_fp, json);
                 renameSync(tmp_fp, this.memory_fp);   // 同分区 rename 原子替换
             } catch (e) {
                 // 失败路径必须清理临时文件：否则 bots/<name>/ 下会堆一地半截 tmp，
@@ -422,9 +474,27 @@ export class History {
      *    必要时清空可再生的文本），并把结果打日志。不允许"算完就假设它合格"。
      */
     capSize(data) {
-        const LIMIT = 20 * 1024;
-        /** 与落盘同一口径：UTF-8 字节数。 */
-        const byteLen = (obj) => Buffer.byteLength(JSON.stringify(obj, null, 2), 'utf8');
+        const LIMIT = MEMORY_FILE_LIMIT_BYTES;
+        /**
+         * 与落盘同一口径：UTF-8 字节数。
+         *
+         * ★ R11 PERF-08：这里也必须用**紧凑** JSON —— 落盘已改成 `JSON.stringify(x)`（无缩进），
+         * 若这里仍按 `null, 2` 量，就会出现"预算说 20KB、实际写出 12KB"两套口径，
+         * 白白多丢 turns。缩进只影响可读性，与"文件多大"无关。
+         */
+        /** 见下面的 `byteLen`（★ R11 PERF-08：复用最后一次序列化结果） */
+        let lastObj = null;
+        let lastJson = null;
+        this._lastCappedJson = null;
+        const byteLen = (obj) => {
+            const j = JSON.stringify(obj);
+            // ★ R11 PERF-08：把「最后一次量过的对象 + 它的字符串」记下来。
+            //   `capSize` 结束前一定会再量一次 `out`（收尾验证），那次的结果**就是**
+            //   落盘要写的内容 —— `save()` 直接复用它，省掉一次 20KB 级全量序列化。
+            lastObj = obj;
+            lastJson = j;
+            return Buffer.byteLength(j, 'utf8');
+        };
         const out = { ...data };
 
         // ── 1) 各可变字段的独立预算（先各自收口，再谈总量）──────────────
@@ -451,7 +521,11 @@ export class History {
                 console.warn(`[memory] memory_bank 有 ${keys.length} 条，已保留最新 ${MAX_BANK} 条（旧的先淘汰）`);
             }
         }
-        if (byteLen(out) <= LIMIT) return out;
+        if (byteLen(out) <= LIMIT) {
+            // ★ R11 PERF-08：这次测量就是最终内容，把字符串带出去给 save() 复用
+            this._lastCappedJson = (lastObj === out) ? lastJson : null;
+            return out;
+        }
 
         // ── 2) turns 从最旧的开始丢，直到进入预算（至少留 6 条，保证上下文连贯）──
         const turns = [...(out.turns || [])];
@@ -518,6 +592,9 @@ export class History {
             console.error(`[memory] 无法压到 ${LIMIT} 字节以内：当前 ${finalBytes} 字节；`
                 + '请检查 memory_bank / turns 里是否有异常大的字段。');
         }
+        // ★ R11 PERF-08：`finalBytes = byteLen(out)` 是最后一次全量序列化，
+        //   它量到的就是落盘内容 —— 原样交给 save()，省掉一次重复序列化。
+        this._lastCappedJson = (lastObj === out) ? lastJson : null;
         return out;
     }
 

@@ -10,6 +10,30 @@ let agent_count = 0;
 let mindserver_port = 8080;
 
 /**
+ * ★★★ R11 CORE-03（2026-11-15）：`createAgent` 的**同步占位锁**。
+ *
+ * 缺陷原貌（r11 校准行号 `mindcraft.js:63-110`）：
+ * 「同名进程还在跑」的检查（`:63`）读的是 `agent_processes[name]`，而这个值要到
+ * `:110`（`spawn` 之后）才写进去。两者之间隔着**两个 await**（`getServer()`、
+ * 以及 `AgentProcess` 的构造/启动路径）—— 于是两条并发的 `create-agent` 都能穿过检查，
+ * 各自 spawn 一个进程：得到**两个同名 bot + 一个控制面管不到的孤儿**。
+ * `AgentProcess.start()` 里那道闸（`agent_process.js:132-135`）也救不了：
+ * 它判的是**实例**自己的状态，两个不同实例各判各的。
+ *
+ * 修法（core.md §3 的建议）：**先进函数就同步占坑**，`finally` 释放。
+ * 判据必须与 await 无关 —— 一个 `Set` 的 `add` 是同步的，所以在任何 await 之前
+ * 第二条同名创建就会被挡下。
+ *
+ * 为什么**不复用** `agent_processes` 当锁：那张表是"已存在的进程"的所有权表
+ * （`destroyAgent` 要在确认退出后才删它、`getAgentProcess` 要把它交给控制面），
+ * 语义是"有进程"而不是"正在创建"。混用会出现两种错：
+ *   · 创建失败/抛错时一行半成品占住表 ⇒ 面板认为这个 bot 存在，实际没有进程；
+ *   · 反过来，占位期间被 `destroyAgent` 当成"真进程"去 stopAndWait ⇒ 卡 5 秒以上。
+ * 所以两张表分开，占位表只在本文件里活着（不进 `__test` 之外的任何出口）。
+ */
+const pending_creates = new Set();
+
+/**
  * 起整套控制面（mindserver + agent 进程表的所有者）。
  *
  * 注意它**不是** async 的：这里没有异步步骤（createMindServer 是同步建好 http/socket/任务板，
@@ -56,70 +80,119 @@ export async function createAgent(settings) {
             error: 'Agent name is required in profile'
         };
     }
+    const requested_name = settings.profile.name;
+
+    // ★★★ R11 CORE-03：**同步占坑**（在任何 await 之前）。
+    //   判据只有一条：同名创建是否正在进行中。`Set.add` 是同步的 ⇒ 并发调用里
+    //   第二条一定看到第一条的坑，不管中间有几个 await、await 多久。
+    if (pending_creates.has(requested_name)) {
+        console.error(`[create] ${requested_name} 正在创建中（已有一次创建在进行），拒绝重复创建（会双开）`);
+        return {
+            success: false,
+            error: `agent "${requested_name}" 正在创建中；请等这一次创建有结果（成功或失败）后再重试`
+        };
+    }
     // ★ R4 S1#3：同名 agent 的**旧进程还活着**时不许再创建一个。
     //   原来这里只看 agent_connections（面板侧的表），而 destroyAgent 未确认退出时会留下
     //   agent_processes 条目 —— 于是"删了再建"能造出两个同名进程（双开）。
     //   现在把"进程表里还有人"当成硬拒绝，并说清该做什么。
-    if (agent_processes[settings.profile.name]?.running && agent_processes[settings.profile.name]?.process) {
-        console.error(`[create] ${settings.profile.name} 的进程仍在运行，拒绝重复创建（会双开）`);
+    if (agent_processes[requested_name]?.running && agent_processes[requested_name]?.process) {
+        console.error(`[create] ${requested_name} 的进程仍在运行，拒绝重复创建（会双开）`);
         return {
             success: false,
-            error: `agent "${settings.profile.name}" 的进程仍在运行；请先 destroy-agent 并确认它已退出`
+            error: `agent "${requested_name}" 的进程仍在运行；请先 destroy-agent 并确认它已退出`
         };
     }
-    settings = JSON.parse(JSON.stringify(settings));
-    let agent_name = settings.profile.name;
-    const agentIndex = agent_count++;
-    const viewer_port = 3000 + agentIndex;
-    registerAgent(settings, viewer_port);
-    let load_memory = settings.load_memory || false;
-    let init_message = settings.init_message || null;
 
+    // ── 占坑（同步，无 await）──
+    pending_creates.add(requested_name);
+    // ★ 注意：`agent_name` 在后面会被覆盖成 name 副本，但 finally 里必须用**占坑时**的键释放；
+    //   万一上面的 JSON 深拷贝抛错，agent_name 甚至还没赋值 ⇒ 只用 requested_name 释放。
+    let agent_name = requested_name;
     try {
-        try {
-            const server = await getServer(settings.host, settings.port, settings.minecraft_version);
-            settings.host = server.host;
-            settings.port = server.port;
-            settings.minecraft_version = server.version;
-        } catch (error) {
-            console.warn(`Error getting server:`, error);
-            if (settings.minecraft_version === "auto") {
-                settings.minecraft_version = null;
-            }
-            console.warn(`Attempting to connect anyway...`);
-        }
+        settings = JSON.parse(JSON.stringify(settings));
+        agent_name = settings.profile.name;
+        const agentIndex = agent_count++;
+        const viewer_port = 3000 + agentIndex;
+        registerAgent(settings, viewer_port);
+        let load_memory = settings.load_memory || false;
+        let init_message = settings.init_message || null;
 
-        // ★ ADR 阶段 1（2026-11-11）：每只 bot 一条**独立凭据**，随 spawn 的 env 传下去。
-        //   原来所有子进程共用一条 agentToken ⇒ 持它的进程能 login-agent 抢任意名字。
-        //   发不出来（名字非法等）就退回共享凭据并在日志里点名，不让 bot 起不来。
-        const agentToken = issueAgentToken(agent_name);
-        if (!agentToken) {
-            console.warn(`[agent:${agent_name}] 未能签发独立凭据，退回共享 agent 凭据（该进程仍可抢名字，见 ADR 阶段 1 残留）`);
+        try {
+            try {
+                const server = await getServer(settings.host, settings.port, settings.minecraft_version);
+                settings.host = server.host;
+                settings.port = server.port;
+                settings.minecraft_version = server.version;
+            } catch (error) {
+                // ★★★ R11 CORE-12（2026-11-15）：**必须区分两种失败**，不能一律"继续连"。
+                //
+                //   缺陷原貌：这里 catch 一切，只在 auto 时把版本置 null，然后
+                //   `Attempting to connect anyway...` 一路连下去。于是 getServer 里真实的
+                //   `TypeError: ...reading 'startsWith'`（MOTD 没有数字版本号）被伪装成
+                //   "连接警告"，bot 以 `minecraft_version = null` 去猜协议版本，
+                //   失败点被推到 mineflayer 更晦涩的地方（或连上错误版本）。
+                //
+                //   现在的口径（`getServer` 用 `error.code` 给出机器可读原因）：
+                //     · 用户**显式**写了 minecraft_version（不是 auto）⇒ 用户的版本号就是答案，
+                //       探测失败只降级成警告，继续连（离线服/代理层探不到版本很常见）；
+                //     · `auto`（或没写）且探测失败 ⇒ **必须拒绝**：协议版本猜不出来，
+                //       "继续连"只会把错误推后，且让用户以为"只是网络问题"。
+                const explicitVersion = !!settings.minecraft_version
+                    && settings.minecraft_version !== 'auto';
+                console.warn(`[create] 探测服务器失败（${error?.code ?? 'no-code'}）：${error?.message ?? error}`);
+                if (explicitVersion) {
+                    console.warn(`[create] settings.minecraft_version=${settings.minecraft_version} 是显式指定 ⇒ `
+                        + '按该版本继续尝试连接（探测失败不致命）');
+                } else {
+                    // 走外层 catch 的统一收场（destroyAgent + 返回可读错误），别在这里自己 return：
+                    // 那样会漏掉"确认子进程退出"的清理口径。
+                    throw Object.assign(
+                        new Error(`无法探测服务器（${settings.host}:${settings.port}）的协议版本：`
+                            + `${error?.message ?? error}。请在 settings 里显式写 minecraft_version`
+                            + '（不要用 auto），或确认服务器已在运行。'),
+                        { code: 'VERSION_PROBE_REQUIRED', cause: error },
+                    );
+                }
+            }
+
+            // ★ ADR 阶段 1（2026-11-11）：每只 bot 一条**独立凭据**，随 spawn 的 env 传下去。
+            //   原来所有子进程共用一条 agentToken ⇒ 持它的进程能 login-agent 抢任意名字。
+            //   发不出来（名字非法等）就退回共享凭据并在日志里点名，不让 bot 起不来。
+            const agentToken = issueAgentToken(agent_name);
+            if (!agentToken) {
+                console.warn(`[agent:${agent_name}] 未能签发独立凭据，退回共享 agent 凭据（该进程仍可抢名字，见 ADR 阶段 1 残留）`);
+            }
+            const agentProcess = new AgentProcess(agent_name, mindserver_port, { agentToken });
+            // ★ 第19条：让 AgentProcess 在"该摘掉自己"时（退出码>1 / 连续起不来）
+            //   **只摘掉这个 agent**，而不是 process.exit 掉整个 mindserver。
+            //   用注入而不是让 agent_process.js 反向 import 本文件：那会形成
+            //   mindcraft → agent_process → mindcraft 的循环依赖。
+            //   ★ R4 S1#4：destroyAgent 现在是异步的（要等子进程确认退出）⇒ 注入的函数
+            //   必须自己接住拒绝，不能让一个未处理的 Promise 把控制面带走。
+            agentProcess.unregister = () => {
+                destroyAgent(agent_name).catch((e) => console.error(`[agent:${agent_name}] 摘除失败：`, e));
+            };
+            agentProcess.start(load_memory, init_message, agentIndex);
+            agent_processes[settings.profile.name] = agentProcess;
+        } catch (error) {
+            console.error(`Error creating agent ${agent_name}:`, error);
+            await destroyAgent(agent_name);   // ★ R4 S1#4：等它确认退出，别留下半个进程
+            return {
+                success: false,
+                error: error.message
+            };
         }
-        const agentProcess = new AgentProcess(agent_name, mindserver_port, { agentToken });
-        // ★ 第19条：让 AgentProcess 在"该摘掉自己"时（退出码>1 / 连续起不来）
-        //   **只摘掉这个 agent**，而不是 process.exit 掉整个 mindserver。
-        //   用注入而不是让 agent_process.js 反向 import 本文件：那会形成
-        //   mindcraft → agent_process → mindcraft 的循环依赖。
-        //   ★ R4 S1#4：destroyAgent 现在是异步的（要等子进程确认退出）⇒ 注入的函数
-        //   必须自己接住拒绝，不能让一个未处理的 Promise 把控制面带走。
-        agentProcess.unregister = () => {
-            destroyAgent(agent_name).catch((e) => console.error(`[agent:${agent_name}] 摘除失败：`, e));
-        };
-        agentProcess.start(load_memory, init_message, agentIndex);
-        agent_processes[settings.profile.name] = agentProcess;
-    } catch (error) {
-        console.error(`Error creating agent ${agent_name}:`, error);
-        await destroyAgent(agent_name);   // ★ R4 S1#4：等它确认退出，别留下半个进程
         return {
-            success: false,
-            error: error.message
+            success: true,
+            error: null
         };
+    } finally {
+        // ★ R11 CORE-03：**一定要释放**（含成功、失败、以及上面 JSON 深拷贝抛错这三条路）。
+        //   漏掉这一次释放 = 这个名字**永久**建不出来（每次都被自己的占位拦住），
+        //   而日志里只有一句"正在创建中"，排查成本极高。
+        pending_creates.delete(requested_name);
     }
-    return {
-        success: true,
-        error: null
-    };
 }
 
 export function getAgentProcess(agentName) {
@@ -258,4 +331,9 @@ export const __test = {
     get: (agentName) => agent_processes[agentName],
     set: (agentName, ap) => { agent_processes[agentName] = ap; },
     remove: (agentName) => { delete agent_processes[agentName]; },
+    /**
+     * ★ R11 CORE-03：占位集合的只读快照（离线竞态用例要断言"占完坑就放"）。
+     * 同样只给用例用 —— 生产代码不许读写它（所有权只属于 createAgent 的 try/finally）。
+     */
+    pending: () => [...pending_creates],
 };

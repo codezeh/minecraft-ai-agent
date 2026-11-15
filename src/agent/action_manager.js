@@ -1,4 +1,5 @@
 import { push as trace } from './library/trace_bus.js';
+import { truncateHeadTail } from './library/outcome.js';
 import {
     STOP_REASONS, DEFAULT_STOP_REASON, normalizeStopReason, applyStop,
     isJobLabel, pendingJobBlocked, pausePendingJob,
@@ -523,10 +524,15 @@ export class ActionManager {
         // 再带一点其它 log 就超了，而超过之后是"前 250 + 后 250"腰斩 ——
         // 中间的地图整块消失，模型却以为自己看到了（实测踩过：她完全没提地图）。
         // 1500 足够容纳结构化结果；循环打印几千行的情况依然被兜底截断。
+        //
+        // ★ R11 PERF-10：这里保留为**第二道**（第一道在 `outcome.logLine` 的写入侧：
+        //   `bot.output` 本身有 64KB 硬上限）。截断口径统一成"头 1/4 + 尾 3/4"：
+        //   原来是 1/2 + 1/2，而日志的尾部（最新、最接近失败现场）比中段有用得多。
+        //   实现复用 `outcome.truncateHeadTail`，两处不会再各写一套。
         const MAX_OUT = 1500;
         if (output.length > MAX_OUT) {
-            output = `Action output is very long (${output.length} chars) and has been shortened.\n
-          First outputs:\n${output.substring(0, MAX_OUT / 2)}\n...skipping many lines.\nFinal outputs:\n ${output.substring(output.length - MAX_OUT / 2)}`;
+            output = `Action output is very long (${output.length} chars) and has been shortened.\n`
+                + `First outputs:\n${truncateHeadTail(output, MAX_OUT)}`;
         }
         else {
             output = 'Action output:\n' + output.toString();

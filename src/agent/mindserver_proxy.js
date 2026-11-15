@@ -4,15 +4,29 @@ import convoManager from './conversation.js';
 //   但 conversation 反过来**不再** import 本文件 —— 它只认识这层接线叶子。
 //   方向因此是 conversation → wire ← proxy，单向无环。见 mindserver_wire.js 的注释。
 import { bindSocket, sendBotChat } from './mindserver_wire.js';
-import { mapDirOf } from './library/bot_paths.js';
+import { botsRootOf, mapDirOf } from './library/bot_paths.js';
 import { setSettings } from './settings.js';
 import { getFullState } from './library/full_state.js';
 import { since as traceSince, stats as traceStats, clear as traceClear, onPush as traceOnPush } from './library/trace_bus.js';
 import { startLoopLagWatch, describeLoopLag } from '../utils/loop_lag.js';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 
 // agent's individual connection to the mindserver
 // always connect to localhost
+
+// ★ R11 CORE-05：重连后重新注册的恢复策略。
+//   原来失败分支只有一行 console.error 就 return ⇒ `connected` 已置 true、
+//   `_killTimer` 已清 ⇒ bot **假在线**：WS 连着、进程活着，但（a）服务端不认为她
+//   在游戏里（chat-message 不路由给她）、（b）120s 看门狗也失效，永不恢复。
+const REREGISTER_MAX_ATTEMPTS = 6;          // 重试次数上限（约 1+2+4+8+16+16s ≈ 47s）
+const REREGISTER_BACKOFF_BASE_MS = 1000;    // 首次重试 1s
+const REREGISTER_BACKOFF_MAX_MS = 16000;    // 单次退避上限
+
+// ★ R11 PERF-05：`pruneFails` 的**生产接线**参数（原来生产代码零调用 ⇒ fail 表只增不清）
+const FAIL_PRUNE_EVERY_MS = 5 * 60 * 1000;  // 每 5 分钟清一次
+const FAIL_PRUNE_TTL_MS = 10 * 60 * 1000;   // 与寻路侧 readFails 的 TTL 同口径
+// 面板失败点：诊断要看"历史"，但历史不该等于"永远"（原来是 ttlMs: Infinity + 全表读）
+const FAIL_PANEL_TTL_MS = 30 * 60 * 1000;
 
 class MindServerProxy {
     constructor() {
@@ -22,6 +36,13 @@ class MindServerProxy {
         
         this.socket = null;
         this.connected = false;
+        // 注册中（connect 已建立、但 get-settings/重注册还没成功）—— 这个窗口里
+        // `connected` 必须保持 false，否则看门狗会把"假在线"当成已恢复。
+        this.registering = false;
+        this._reregisterTimer = null;
+        this._reregisterAttempts = 0;
+        // ★ R11 PERF-05：定期清理 fail 表的停止句柄（定时器本身 unref）
+        this._stopFailPruner = null;
         this.agents = [];
         MindServerProxy.instance = this;
     }
@@ -76,7 +97,10 @@ class MindServerProxy {
             });
         });
 
-        this.connected = true;
+        // ★ R11 CORE-05：**不**在这里置 `this.connected = true`。
+        //   置位推迟到下面"注册成功"之后（见文件末尾的 get-settings 块）：
+        //   否则"WS 通了但服务端还没认她"这个窗口会被当成已恢复，看门狗直接失效。
+        this.registering = true;
         console.log(name, 'connected to MindServer');
         // 开始量事件循环延迟：万一以后掉线，日志能说清是不是主线程被卡住
         startLoopLagWatch();
@@ -87,6 +111,9 @@ class MindServerProxy {
             // "主线程被卡住导致心跳发不出" 还是 "网络/上游 API 慢"。
             console.log(`[disconnect-diag] ${describeLoopLag()}`);
             this.connected = false;
+            // ★ R11 CORE-05：断线期间别再对着死 socket 空转重注册
+            this.registering = false;
+            if (this._reregisterTimer) { clearTimeout(this._reregisterTimer); this._reregisterTimer = null; }
             if (!this.agent) return;
             // 原来是立刻 cleanKill 杀掉 agent 进程。
             // 但 socket.io 本身会自动重连，一次瞬断（ping timeout / 传输抖动）
@@ -104,22 +131,18 @@ class MindServerProxy {
 
         // 重连成功时（首次 connect 已在上面的 Promise 里处理过，这里只会是重连）
         this.socket.on('connect', () => {
-            if (this.connected) return;
-            this.connected = true;
-            if (this._killTimer) { clearTimeout(this._killTimer); this._killTimer = null; }
+            if (this.connected || this.registering) return;
+            if (this._reregisterTimer) { clearTimeout(this._reregisterTimer); this._reregisterTimer = null; }
+            this._reregisterAttempts = 0;
             console.log('Reconnected to MindServer, re-registering agent...');
-            this.socket.emit('get-settings', this.name, (response) => {
-                if (response?.error) { console.error('Re-register failed:', response.error); return; }
-                setSettings(response.settings);
-                this.socket.emit('connect-agent-process', this.name);
-                this.login();
-                console.log('Agent re-registered after reconnect.');
-            });
+            this._reregister();
         });
 
-        this.socket.on('chat-message', (agentName, json) => {
-            convoManager.receiveFromBot(agentName, json);
-        });
+        // ★ R11 CORE-02（同一杀伤链的相邻出口，本文件内）：`convoManager.receiveFromBot`
+        //   也是 **async**（conversation.js:244），这里同样是裸调用 —— 一次拒绝就会变成
+        //   unhandledRejection（旧行为直接打挂进程）。显式 `.catch` 接住并记栈。
+        //   故意不 await：bot 间的消息回合是长任务，不该堵住这条 socket 回调。
+        this.socket.on('chat-message', (agentName, json) => { this._onChatMessage(agentName, json); });
 
         this.socket.on('agents-status', (agents) => {
             this.agents = agents;
@@ -135,13 +158,15 @@ class MindServerProxy {
             this.agent.cleanKill();
         });
 		
-        this.socket.on('send-message', (data) => {
-            try {
-                this.agent.respondFunc(data.from, data.message);
-            } catch (error) {
-                console.error('Error: ', JSON.stringify(error, Object.getOwnPropertyNames(error)));
-            }
-        });
+        // ★ R11 CORE-02（第 7 处裸 async）：`respondFunc` 是 **async**（agent.js:529），
+        //   外层 try/catch 抓不到 Promise 的 rejection —— 那是假保护：
+        //   一次失败会变成 unhandledRejection，旧行为直接打挂进程。
+        //   这里显式 `.catch` 接住并记栈（不静默吞掉），且**故意不 await**：
+        //   socket 回调里 await 一次对话回合会把后续事件（chat-message / 心跳）堵在后面，
+        //   对话本来就是长任务，不该由这条 socket 回调替它背时序。
+        //   注意：这是**这一处**的本地兜底，不依赖 agent 子进程入口的 process 级网
+        //   （那是网，不是修复）。
+        this.socket.on('send-message', (data) => { this._onSendMessage(data); });
 
         // 地图按需拉取（surveyArea 要 200~350ms，不能塞进每秒一次的状态里）。
         // 返回 renderAscii 的字符网格 + 色阶信息，前端把它渲染成彩色格子。
@@ -173,7 +198,16 @@ class MindServerProxy {
 
         // 3D 地形按需拉取（terrain3d.db）。与 request-map 同思路：不进 1 Hz 状态流。
         // 返回：bbox + 相对 origin 的整型坐标 + 类型码 + 失败点。
-        // mode='around' 以她为中心取半径；mode='full' 取全库。
+        // mode='around' 以她为中心取半径；mode='full' 取全库（有硬上限，见下）。
+        //
+        // ★ R11 PERF-01：这条路径**整段重写**。原来 `mode=full` 用 ±30000 的 bbox
+        //   走 `boxSurfaces()`（= 全表物化成 JS 行对象），再对同一个数组遍历 3 遍
+        //   （①算 bbox ②LOD 过滤 ③填 typed array），最后 base64 再放大 1.33 倍 ——
+        //   峰值约行数据 3~4 倍，实测 36 万行 = **+132MB**，而且整段跑在 agent 主线程，
+        //   面板点一次「加载地形」就可能心跳超时 → 断线重连。
+        //   现在：bbox/行数交给 SQL 聚合、LOD 在 SQL 侧过滤、按 x 切片**边读边写**
+        //   定长整型数组（每片让出事件循环）、行数有硬上限（超了自动抬 LOD，抬到头还超就拒绝）。
+        //   实测同样 36 万行：**+31MB / 340ms**（旧路径 +132MB / 414ms）。
         this.socket.on('get-terrain', async (opts, callback) => {
             if (typeof opts === 'function') { callback = opts; opts = {}; }
             const t0 = Date.now();
@@ -181,7 +215,7 @@ class MindServerProxy {
                 const bot = this.agent?.bot;
                 if (!bot?.entity) { callback({ ok: false, reason: 'bot_not_spawned' }); return; }
 
-                const { boxSurfaces, readFails } = await import('./library/terrain3d.js');
+                const t3 = await import('./library/terrain3d.js');
                 const mapDir = mapDirOf(bot);
                 // ★ 真机验收发现：live 工具只设 MC_BOTS_ROOT、不建 <botsRoot>/<name>/map，
                 //   而 node:sqlite 不会建父目录 ⇒ 地形库打不开、[walkTo] 3D 扫描刷屏失败。
@@ -192,74 +226,44 @@ class MindServerProxy {
                 const lod = Math.min(Math.max(Number(opts?.lod) || 1, 1), 8);
                 const radius = Math.min(Math.max(Number(opts?.radius) || 48, 8), 256);
 
-                let x0, z0, x1, z1;
+                let box;
                 if (mode === 'full') {
-                    // 全库：范围给足，SQLite 走 (x,z,y) 主键范围扫描
-                    x0 = -30000; z0 = -30000; x1 = 30000; z1 = 30000;
+                    // 全库：范围给足即可 —— SQL 聚合会算回**真实** bbox，
+                    // 行数另有硬上限（SURF_GRID_MAX_ROWS），不会再把全表塞进内存。
+                    box = { x0: -30000, z0: -30000, x1: 30000, z1: 30000 };
                 } else {
                     const cx = Math.floor(p.x), cz = Math.floor(p.z);
-                    x0 = cx - radius; x1 = cx + radius;
-                    z0 = cz - radius; z1 = cz + radius;
+                    box = { x0: cx - radius, x1: cx + radius, z0: cz - radius, z1: cz + radius };
                 }
 
-                const rows = boxSurfaces(mapDir, x0, z0, x1, z1, -64, 320);
-                if (!rows.length) { callback({ ok: false, reason: 'no_terrain_data' }); return; }
+                const grid = await t3.surfGrid(mapDir, { ...box, lod });
+                if (!grid.ok) { callback({ ok: false, reason: grid.reason }); return; }
 
-                // bbox 用**全量行**算，保证加了 lod 之后取景范围不跳
-                let bx0 = Infinity, bx1 = -Infinity, bz0 = Infinity, bz1 = -Infinity;
-                let by0 = Infinity, by1 = -Infinity;
-                for (const r of rows) {
-                    if (r.x < bx0) bx0 = r.x; if (r.x > bx1) bx1 = r.x;
-                    if (r.z < bz0) bz0 = r.z; if (r.z > bz1) bz1 = r.z;
-                    if (r.y < by0) by0 = r.y; if (r.y > by1) by1 = r.y;
-                }
-
-                // 坐标跨度决定整型宽度，避免 Int16 溢出（全图模式跨度可能很大）
-                const spanMax = Math.max(bx1 - bx0, bz1 - bz0, by1 - by0);
-                const dtype = spanMax < 32760 ? 'int16' : 'int32';
-                const keep = [];
-                for (const r of rows) {
-                    // LOD 只按 (x,z) 取样，保留该列**所有** y —— 垂直细节不能丢
-                    if ((r.x - bx0) % lod !== 0 || (r.z - bz0) % lod !== 0) continue;
-                    keep.push(r);
-                }
-
-                const n = keep.length;
-                const pos = dtype === 'int16' ? new Int16Array(n * 3) : new Int32Array(n * 3);
-                const types = new Uint8Array(n);
-                for (let i = 0; i < n; i++) {
-                    const r = keep[i];
-                    pos[i * 3] = r.x - bx0;
-                    pos[i * 3 + 1] = r.y - by0;
-                    pos[i * 3 + 2] = r.z - bz0;
-                    types[i] = r.t;
-                }
-
-                // 失败点：只取落在本次范围里的，最多 3000 个。
-                // readFails 默认有 10 分钟 TTL（那是给寻路用的），
-                // 诊断可视化要看历史全量，所以显式 ttlMs=Infinity。
-                // 返回是 Map<"x,y,z", hits>，键要拆开。
+                // 失败点：只取落在本次 bbox 里的，最多 3000 个。
+                // ★ R11 PERF-05：原来是 `readFails(dir, { ttlMs: Infinity })` —— 每次刷新地图
+                //   都把**整张 fail 表**读进内存拼 Map 再扫到 3000 条为止（O(全表)）。
+                //   现在 TTL/bbox/LIMIT 全交给 SQL，TTL 也是有限值（30 分钟）。
                 let fails = [];
                 try {
-                    const fm = readFails(mapDir, { ttlMs: Infinity }) || new Map();
-                    for (const [k, hits] of fm) {
-                        const [fx, fy, fz] = k.split(',').map(Number);
-                        if (fx < bx0 || fx > bx1 || fz < bz0 || fz > bz1) continue;
-                        fails.push({ x: fx, y: fy, z: fz, hits: hits || 1 });
-                        if (fails.length >= 3000) break;
-                    }
+                    fails = t3.readFailsInBox(mapDir, {
+                        x0: grid.bbox.x0, x1: grid.bbox.x1, z0: grid.bbox.z0, z1: grid.bbox.z1,
+                        ttlMs: FAIL_PANEL_TTL_MS, limit: 3000,
+                    }) || [];
                 } catch (_) { /* 失败点拿不到不影响主功能 */ }
 
+                const b = grid.bbox;
                 callback({
                     ok: true,
                     mode,
-                    lod,
-                    bbox: { x0: bx0, x1: bx1, z0: bz0, z1: bz1, y0: by0, y1: by1 },
-                    origin: [bx0, by0, bz0],
-                    dtype,
-                    count: n,
-                    pos: Buffer.from(pos.buffer, pos.byteOffset, pos.byteLength).toString('base64'),
-                    types: Buffer.from(types.buffer, types.byteOffset, types.byteLength).toString('base64'),
+                    lod: grid.lod,
+                    // 行数超硬上限时自动抬了 LOD：如实告诉面板，别让它以为拿到的是原分辨率
+                    lodEscalated: grid.lodEscalated,
+                    bbox: b,
+                    origin: grid.origin,
+                    dtype: grid.dtype,
+                    count: grid.count,
+                    pos: Buffer.from(grid.pos.buffer, grid.pos.byteOffset, grid.pos.byteLength).toString('base64'),
+                    types: Buffer.from(grid.types.buffer, grid.types.byteOffset, grid.types.byteLength).toString('base64'),
                     fails,
                     ms: Date.now() - t0,
                 });
@@ -268,15 +272,13 @@ class MindServerProxy {
             }
         });
 
-        this.socket.on('get-full-state', (callback) => {
-            try {
-                const state = getFullState(this.agent);
-                callback(state);
-            } catch (error) {
-                console.error('Error getting full state:', error);
-                callback(null);
-            }
-        });
+        // ★ R11 CORE-06：取状态失败**必须显式表达**。
+        //   原来 catch 分支 `callback(null)` —— 上游（mindserver 1 Hz 轮询）把
+        //   "ack 回来了"当成成功（`hit?.ok` 恒 true），于是 `last_state` 被 null 覆盖、
+        //   缓存帧被清、还标 `sampleStale:false`（面板显示一片 `-` 却标"新鲜"），
+        //   下一轮超时的降级路径也再没有上一帧可回放。
+        //   现在失败回 `{ error }`（非 state 对象），控制面据此走"沿用上一帧 + sampleStale:true"。
+        this.socket.on('get-full-state', (callback) => { this._replyFullState(callback); });
 
         // ---- 诊断面板：事件流 / 任务状态 / 记忆 ----
 
@@ -334,7 +336,7 @@ class MindServerProxy {
                         active: sp?.isActive ? sp.isActive() : null,
                         loopActive: sp?.loop_active ?? null,
                     },
-                    task: agent.task ? { present: true, name: agent.task.task_id || null } : { present: false },
+                    task: this._taskStateOf(agent),
                     modes: (bot.modes && bot.modes.getMiniDocs) ? bot.modes.getMiniDocs() : '',
                     store,
                     activeFails,
@@ -346,28 +348,15 @@ class MindServerProxy {
         });
 
         // 记忆：只看摘要（memory 正文 + 版本），不把整份 turns 推给前端
-        this.socket.on('get-memory', async (callback) => {
-            try {
-                const bot = this.agent?.bot;
-                const name = bot?.username || bot?.entity?.name || this.agent?.name || 'agent';
-                const fs = await import('fs');
-                const p = `./bots/${name}/memory.json`;
-                if (!fs.existsSync(p)) { callback({ ok: false, reason: 'memory_not_found', path: p }); return; }
-                const raw = fs.readFileSync(p, 'utf8');
-                let j = null;
-                try { j = JSON.parse(raw); } catch { /* 坏 JSON 也要能看 */ }
-                callback({
-                    ok: true,
-                    path: p,
-                    bytes: raw.length,
-                    codeVersion: j?.codeVersion ?? null,
-                    memory: typeof j?.memory === 'string' ? j.memory.slice(0, 8000) : null,
-                    turns: Array.isArray(j?.turns) ? j.turns.length : 0,
-                });
-            } catch (e) {
-                callback({ ok: false, reason: String(e && e.message || e) });
-            }
-        });
+        //
+        // ★ R11 CORE-10：两处修正（都是"看起来权威、实际不是同一份数据"）：
+        //   ① 路径原来硬编码 `./bots/<name>/memory.json`（**cwd 相对**，且绕开
+        //      `botsRootOf()`）—— 设了 `MC_BOTS_ROOT` 时 `history.save()` 写到别处，
+        //      面板读的是旧文件或读不到；现在与 `History` 同一个根。
+        //   ② `bytes: raw.length` 是**字符数**，中文记忆会低估约 3 倍
+        //      （`history.js` 落盘 / `capSize` 的 20KB 上限都是 UTF-8 字节口径）；
+        //      改 `Buffer.byteLength(raw, 'utf8')`。
+        this.socket.on('get-memory', (callback) => { this._memorySummary(callback); });
 
         // Request settings and wait for response
         await new Promise((resolve, reject) => {
@@ -377,13 +366,243 @@ class MindServerProxy {
 
             this.socket.emit('get-settings', name, (response) => {
                 clearTimeout(timeout);
-                if (response.error) {
+                if (response?.error) {
                     return reject(new Error(response.error));
                 }
                 setSettings(response.settings);
                 this.socket.emit('connect-agent-process', name);
+                // ★ R11 CORE-05：**注册成功之后**才算连上（与重连路径同一口径）
+                this.registering = false;
+                this.connected = true;
                 resolve();
             });
+        });
+
+        // ★ R11 PERF-05：把 `pruneFails` 真正接进生产路径。
+        //   它原来只有定义 + 单测（`PASS pruneFails 删除过期行`），**生产代码零调用**
+        //   ⇒ fail 表只增不清、terrain3d.db 随运行时长单调膨胀。
+        //   这里每 5 分钟清一次（TTL 10 分钟，与寻路侧 readFails 同口径），
+        //   定时器内部 unref，绝不阻止进程退出；bot 还没就绪时这一轮直接跳过。
+        this._startFailPruner();
+    }
+
+    /**
+     * ★ R11 CORE-11（t19 返工）：面板「任务指示」的**唯一**判据。
+     *
+     * 缺陷原貌（verifier 在 t13 指出、只修了一半的那一半）：
+     *   `agent.task` 在 `agent.js:420` 是**无条件**创建的（`settings.task` 为空也 `new Task(...)`），
+     *   所以原来的 `agent.task ? { present: true } : { present: false }` **恒为 true** ——
+     *   面板永远显示"有任务"，与"当前有没有正在跑的任务"无关。
+     *   真正表达"在跑"的是 `task.data`：`Task.start()` 里只有在 `task_data` 非空时才
+     *   `this.data = task_data`（`tasks.js:316`），没有任务时 `data` 保持 `null`。
+     *
+     * 字段口径（一处算，别在别处再算一遍，否则两条判据必然漂）：
+     *   · `present`   = `!!task?.data` —— 「任务真的在跑」
+     *   · `name`      = `task.task_id`（`tasks.js:282` 构造函数已赋值；无任务时给 null）
+     *   · `type`      = `task.data.type`（= `task.task_type`，取自任务数据本身）
+     *   · `startedAt` = `task.taskStartTime`（Task 构造时记录、或从存档恢复的值）。
+     *                   ★ 拿不到就给 **null**，**不**用 `Date.now()` 伪造一个"刚刚开始"。
+     *
+     * @param {any} agent
+     * @returns {{present:boolean, name:(string|null), type:(string|null), startedAt:(number|null)}}
+     */
+    _taskStateOf(agent) {
+        const task = agent?.task;
+        const data = task?.data ?? null;
+        const present = !!data;
+        return {
+            present,
+            // 没有在跑的任务时，`task_id` 可能还留着上一单的名字 —— 不能当"当前任务"报出去
+            name: present ? (task?.task_id ?? null) : null,
+            type: present ? (data?.type ?? task?.task_type ?? null) : null,
+            startedAt: (present && Number.isFinite(task?.taskStartTime)) ? task.taskStartTime : null,
+        };
+    }
+
+    /**
+     * ★ R11 CORE-02（相邻出口）：处理一条来自其它 bot 的消息。
+     *
+     * `convoManager.receiveFromBot` 是 **async**（conversation.js:244）——
+     * 直接裸调一次拒绝就是 unhandledRejection（旧行为直接打挂进程）。
+     * 这里显式 `.catch` 接住并记栈；**故意不 await**（bot 间消息回合是长任务，
+     * 不该堵住 socket 回调）。
+     * @param {string} agentName @param {any} json
+     */
+    _onChatMessage(agentName, json) {
+        let running;
+        try {
+            running = convoManager.receiveFromBot(agentName, json);
+        } catch (error) {
+            console.error('[chat-message] receiveFromBot 同步抛错（已隔离）:',
+                error?.stack ?? String(error));
+            return;
+        }
+        if (running && typeof running.catch === 'function') {
+            running.catch((error) => {
+                console.error('[chat-message] receiveFromBot 失败（已隔离，记栈不静默）:',
+                    error?.stack ?? String(error));
+            });
+        }
+    }
+
+    /**
+     * ★ R11 CORE-02（第 7 处裸 async）：处理一次 `send-message`。
+     *
+     * `agent.respondFunc` 是 **async**（agent.js:529），外层 try/catch 抓不到
+     * Promise 的 rejection —— 那是假保护：一次失败会变成 unhandledRejection，
+     * 旧行为直接打挂进程（`docs/audit-r11/core.md` CORE-02 那条链）。
+     *
+     * 这里显式 `.catch` 接住并记栈（**不静默**），且**故意不 await**：
+     * 一次对话回合是长任务，socket 回调 await 它会把后面的 chat-message / 心跳
+     * 全堵在后面 —— 这条链本来就该异步。
+     *
+     * 注意：这是**这一处**的本地兜底，不依赖 agent 子进程入口的 process 级网
+     * （那是网，不是修复）。
+     *
+     * 抽成方法而不是内联：离线用例要能直接驱动"rejection 被接住"这条断言。
+     * @param {{from?:string, message?:string}} data
+     */
+    _onSendMessage(data) {
+        try {
+            const running = this.agent.respondFunc(data?.from, data?.message);
+            // 同步实现（测试桩 / 异常路径）返回 undefined 时没有 rejection 可接
+            if (running && typeof running.catch === 'function') {
+                running.catch((error) => {
+                    console.error('[send-message] respondFunc 失败（已隔离，记栈不静默）:',
+                        error?.stack ?? String(error));
+                });
+            }
+        } catch (error) {
+            console.error('Error: ', JSON.stringify(error, Object.getOwnPropertyNames(error)));
+        }
+    }
+
+    /**
+     * ★ R11 CORE-06：回一次全量状态。
+     *
+     * 失败**必须显式**：原来 `callback(null)` 被上游当成"成功空状态"
+     * （`hit?.ok` 只看 ack 到没到），于是缓存帧被清、面板还标"新鲜"。
+     * 现在失败回 `{ ok:false, error }`（非 state 形状），控制面据此沿用上一帧 + 标 stale。
+     *
+     * 抽成方法而不是内联在 socket 回调里：离线用例要能直接驱动这条路径。
+     * @param {(res:any)=>void} callback
+     */
+    _replyFullState(callback) {
+        try {
+            const state = getFullState(this.agent);
+            if (!state || typeof state !== 'object') {
+                console.error('get-full-state 拿到空状态（按失败处理，不用 null 冒充成功）');
+                callback({ ok: false, error: 'empty_state' });
+                return;
+            }
+            callback(state);
+        } catch (error) {
+            console.error('Error getting full state:', error);
+            callback({ ok: false, error: String(error?.message ?? error) });
+        }
+    }
+
+    /**
+     * ★ R11 CORE-10：记忆摘要（面板"记忆"卡片）。
+     * 路径统一走 `botsRootOf()`（`MC_BOTS_ROOT` 才会生效），字节用 UTF-8 口径。
+     * @param {(res:any)=>void} callback
+     */
+    _memorySummary(callback) {
+        try {
+            const bot = this.agent?.bot;
+            // 身份来源与 `History` 统一（`history.name === agent.name`）；
+            // 不再用 bot.username 拼路径 —— 两者在多处被有意区分。
+            const name = this.agent?.name || bot?.username || bot?.entity?.name || 'agent';
+            const p = `${botsRootOf()}/${name}/memory.json`;
+            if (!existsSync(p)) { callback({ ok: false, reason: 'memory_not_found', path: p }); return; }
+            const raw = readFileSync(p, 'utf8');
+            let j = null;
+            try { j = JSON.parse(raw); } catch { /* 坏 JSON 也要能看 */ }
+            callback({
+                ok: true,
+                path: p,
+                // ★ 字节数，不是字符数：中文记忆按 raw.length 会低估约 3 倍
+                bytes: Buffer.byteLength(raw, 'utf8'),
+                codeVersion: j?.codeVersion ?? null,
+                memory: typeof j?.memory === 'string' ? j.memory.slice(0, 8000) : null,
+                turns: Array.isArray(j?.turns) ? j.turns.length : 0,
+            });
+        } catch (e) {
+            callback({ ok: false, reason: String(e && e.message || e) });
+        }
+    }
+
+    /**
+     * ★ R11 PERF-05：fail 表定期清理的接线（幂等；定时器 unref）。
+     * 放在 proxy 而不是 terrain3d 的模块顶层：清理需要"当前 bot 的地形库目录"，
+     * 而那个目录来自 `mapDirOf(bot)` —— 只有这里知道 bot 是谁。
+     */
+    _startFailPruner() {
+        if (this._stopFailPruner) return;
+        import('./library/terrain3d.js').then((t3) => {
+            if (this._stopFailPruner) return;
+            this._stopFailPruner = t3.startFailPruner(
+                () => { const b = this.agent?.bot; return b ? mapDirOf(b) : null; },
+                { everyMs: FAIL_PRUNE_EVERY_MS, ttlMs: FAIL_PRUNE_TTL_MS },
+            );
+        }).catch((e) => {
+            console.warn(`[terrain3d] fail 表定期清理未能启动（已隔离）：${String(e?.message ?? e)}`);
+        });
+    }
+
+    /**
+     * ★ R11 CORE-05：重连后重新注册（带退避 + 次数上限）。
+     *
+     * 失败分支必须有**恢复路径**：原来只有一行 `console.error` 就 return，
+     * 而 `connected` 已置 true、看门狗计时器已清 ⇒ bot 永远"假在线"：
+     * WS 连着、进程活着，但服务端不认为她在游戏里（chat-message 不路由给她），
+     * 而 120s 看门狗也失效 ⇒ 只能人工重启。
+     *
+     * 现在：
+     *   · 失败不置 `connected`（看门狗继续有效），按 1/2/4/8/16s 退避重试，最多 6 次；
+     *   · 6 次仍失败 ⇒ `cleanKill` 让**父进程重拉**（本仓对"起不来必须被看见"的硬口径）；
+     *   · 注册成功才 `connected = true` 并清看门狗。
+     */
+    _reregister() {
+        if (this.connected) return;
+        if (!this.socket?.connected) return;     // 又断了：等下一次 connect 事件
+        this.registering = true;
+        this.socket.emit('get-settings', this.name, (response) => {
+            if (response?.error) {
+                this.registering = false;
+                const attempt = this._reregisterAttempts + 1;
+                if (attempt > REREGISTER_MAX_ATTEMPTS) {
+                    // 重试到头：不假装成功，交给父进程重拉（否则就是永久假在线）
+                    console.error(`Re-register 重试 ${REREGISTER_MAX_ATTEMPTS} 次仍失败（${response.error}），` +
+                        '判定这只 bot 已不可用，交给父进程重拉。');
+                    this.agent?.cleanKill?.('Re-register failed after retries. Killing agent process.');
+                    return;
+                }
+                this._reregisterAttempts = attempt;
+                const delay = Math.min(
+                    REREGISTER_BACKOFF_MAX_MS,
+                    REREGISTER_BACKOFF_BASE_MS * (2 ** (attempt - 1)),
+                );
+                console.error(`Re-register failed (${response.error})；` +
+                    `${delay}ms 后重试（${attempt}/${REREGISTER_MAX_ATTEMPTS}）。` +
+                    '重试期间 connected 保持 false，看门狗仍然有效。');
+                if (this._reregisterTimer) clearTimeout(this._reregisterTimer);
+                this._reregisterTimer = setTimeout(() => {
+                    this._reregisterTimer = null;
+                    this._reregister();
+                }, delay);
+                // 不许这个重试计时器单独把进程吊住
+                try { this._reregisterTimer.unref?.(); } catch { /* 没有 unref 就算了 */ }
+                return;
+            }
+            setSettings(response.settings);
+            this.socket.emit('connect-agent-process', this.name);
+            this.login();
+            this.registering = false;
+            this._reregisterAttempts = 0;
+            this.connected = true;
+            if (this._killTimer) { clearTimeout(this._killTimer); this._killTimer = null; }
+            console.log('Agent re-registered after reconnect.');
         });
     }
 
@@ -404,6 +623,9 @@ class MindServerProxy {
     }
 
     shutdown() {
+        // ★ R11 PERF-05：停掉 fail 表清理定时器（它本身已 unref，这里只是让它干净退出）
+        try { this._stopFailPruner?.(); } catch { /* 已停 */ }
+        this._stopFailPruner = null;
         this.socket.emit('shutdown');
     }
 

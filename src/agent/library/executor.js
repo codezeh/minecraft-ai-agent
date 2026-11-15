@@ -27,8 +27,14 @@ import { digBlock, isDiggable, canDigWithInventory } from './act_dig.js';
 import { climbUp, climbDown, isClimbable } from './act_climb.js';
 // 坠落/虚空反射（2026-11-02）：落点下方没支撑就拒绝走过去
 import { fallRisk } from './query_safe.js';
-import { scanSphere, scanOutcome, TERRAIN_SCAN_FAILED, stats3d, columnSurfaces, T, forgetSurface, noteDugSurface, classifyBlock } from './terrain3d.js';
-import { plan3D } from './path_3d.js';
+// ★ R11 PERF-02/04：执行层只用**增量扫描**（不再直接调同步的 scanSphere）
+//   与**列缓存**（每步一次列查询，不再两次）。常量也从这里取，不另写一份数。
+import {
+    scanSphereIncremental, scanOutcome, TERRAIN_SCAN_FAILED, stats3d,
+    columnSurfacesCached, SCAN_MAX_RADIUS, SCAN_BATCH_COLUMNS, T,
+    forgetSurface, noteDugSurface, classifyBlock,
+} from './terrain3d.js';
+import { plan3D, DEFAULT_PLAN_MAX_MS } from './path_3d.js';
 import { ensureTraced } from './trace_bus.js';
 import { findScaffoldItem } from './scaffold_blocks.js';
 import { movedEnough, realMove } from './query_stuck.js';
@@ -38,8 +44,19 @@ import { holdKey, releaseAll } from './atom_input_move.js';
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
-/** 每轮扫描半径。比规划视距大，保证有数据。 */
-const SCAN_R = 36;
+/**
+ * 每轮扫描半径。比规划视距（LOOK_AHEAD=16）大，保证有数据。
+ *
+ * ★★ R11 PERF-02：**这里原来是写死的 36，而 terrain3d.scanSphere 内部硬夹到 32** ——
+ *   调用方按 36 估成本、日志按 36 记事，实际只扫到 32（口径不一致，审计单列了一条）。
+ *   现在直接 import `SCAN_MAX_RADIUS`（唯一定义处），两处**不可能再漂**。
+ *
+ *   为什么选"都按 32"而不是"放开上限到 36"：扫球是 O(r³) 的同步 `blockAt`，
+ *   增量扫描把工作切成了"每批 200 列"，但**单批**成本仍是 `200 × (2r+1)` 次读，
+ *   r 越大单批越重。而 32 已经覆盖 LOOK_AHEAD+margin 所需的数据（旧代码事实上
+ *   也一直只扫 32 格），所以取 32 是"零行为变化 + 口径一致"的那一侧。
+ */
+const SCAN_R = SCAN_MAX_RADIUS;
 /**
  * 规划视距。
  *
@@ -63,6 +80,20 @@ const SCAN_R = 36;
 const LOOK_AHEAD = 16;
 /** 最多重规划轮数。 */
 const MAX_ROUNDS = 120;
+
+/**
+ * ★★ r12 / t25：`plan3D` 的单次**时间预算**（毫秒）。
+ *
+ * 为什么执行层要显式传、而不是全靠 `path_3d` 的默认值：
+ * 预算的"合适值"是**调用方语境**决定的 —— 同样是 plan3D，面板基准脚本想要"算完为止"，
+ * 而 walkTo 想要"绝不跨过一个心跳周期"。所以默认值定义在 `path_3d`
+ * （`DEFAULT_PLAN_MAX_MS`），执行层在这里**显式重申**自己的取值，并允许
+ * `walkTo({planMaxMs})` 覆盖（长距离/复杂地形的调用方可以放宽）。
+ *
+ * 取 200 的理由同 `path_3d.DEFAULT_PLAN_MAX_MS` 的注释：心跳 300ms 一拍，
+ * 200ms + 超调（≤4ms）不跨拍；正常规划 22ms，留 9 倍余量。
+ */
+const PLAN_MAX_MS = DEFAULT_PLAN_MAX_MS;
 
 /** 可以拿来垫脚的方块见 scaffold_blocks.js（D8：清单原来散在 4 处且互不一致）。 */
 
@@ -437,8 +468,18 @@ export async function execStep(bot, step, opts = {}) {
     // ⚠️ 千万别把 `swim` 自己拦掉 —— 那等于把唯一能过河的路堵死。
     if (mapDir) {
         try {
-            const col = columnSurfaces(mapDir, Math.floor(step.x), Math.floor(step.z));
-            const landing = col.find(c => c.y === Math.floor(step.y));
+            // ★★ R11 PERF-04：**整个 execStep 只查一次这一列**，并把结果传给 fallRisk。
+            //
+            //   原来这里查一次（`columnSurfaces(mapDir, x, z)`），紧接着
+            //   `fallRisk` 内部又对**同一个 (x,z)** 查一次 —— 一步两次同步 SQLite 查询，
+            //   100 步就是 200 次（审计原话："每步两次同步列查询 + 线性 find"）。
+            //   现在：第一次走 `columnSurfacesCached`（1.5s TTL，且任何写 surf 的地方
+            //   精确失效那一列），第二次直接复用同一个数组（`fallRisk({column})`）。
+            //
+            //   `find(c => c.y === …)` 保留：列数据是 `ORDER BY y DESC` 且 (x,z,y) 是主键，
+            //   同一列内 y 唯一 ⇒ 最多命中一条，判据没有变。
+            const col = columnSurfacesCached(mapDir, step.x, step.z);
+            const landing = col.find((c) => c.y === Math.floor(step.y));
             const isSwim = step.action === 'swim';
             if (landing && landing.t === T.LAVA) {
                 onEvent({ type: 'unsafe-landing', x: step.x, y: step.y, z: step.z, why: 'lava' });
@@ -473,9 +514,10 @@ export async function execStep(bot, step, opts = {}) {
             //   浮在水面上时脚下没有"能站的面"（下面全是水），`fallRisk` 会判成
             //   坠落/虚空直接拦掉 —— 但游泳本来就是浮着的，不适用陆地那套判据
             //   （05 §660 也写明"脚位 = 面位 + 1 只对实心面成立，浮在水里不适用"）。
+            // ★ PERF-04：把本步已经查到的这一列传下去（`column`），fallRisk 不再查库
             const risk = isSwim
                 ? { ok: true, data: { safe: true, reason: 'swim-step' } }
-                : fallRisk(bot, mapDir, { x: step.x, y: targetFeetY, z: step.z });
+                : fallRisk(bot, mapDir, { x: step.x, y: targetFeetY, z: step.z }, { column: col });
             if (risk.ok && risk.data && risk.data.safe === false) {
                 onEvent({
                     type: 'unsafe-fall', x: step.x, y: step.y, z: step.z,
@@ -823,7 +865,10 @@ function scanFailDiag(rounds, scans, reason) {
  *
  * @param {object} bot
  * @param {{x:number,z:number,y?:number}} dest 给了 y 就参与到达判定（BOT-005）
- * @param {{mapDir:string, onEvent?:Function, deadlineMs?:number, arriveTol?:number, arriveYTol?:number, rescan?:boolean}} opts
+ * @param {{mapDir:string, onEvent?:Function, deadlineMs?:number, arriveTol?:number, arriveYTol?:number, rescan?:boolean,
+ *          planMaxMs?:number}} opts
+ *   `planMaxMs`：传给 `plan3D` 的单次时间预算（ms）。默认 `PLAN_MAX_MS`（200）；
+ *   长距离/复杂地形想要"算得更久"就显式放宽，传 `Infinity` = 关掉预算。
  */
 export async function walkTo(bot, dest, opts = {}) {
     const {
@@ -835,6 +880,8 @@ export async function walkTo(bot, dest, opts = {}) {
         //   方块坐标 y 与脚位 y 的差一（站在 y=64 的方块上，脚位是 y=65）。
         arriveYTol = 1,
         rescan = true,
+        // ★ r12：单次 plan3D 的时间预算，可被调用方覆盖（不写死在函数体里）
+        planMaxMs = PLAN_MAX_MS,
     } = opts;
 
     // ★ 2026-10-30：包装一层，让所有事件同时进 trace_bus（前端诊断面板用）。
@@ -892,6 +939,15 @@ export async function walkTo(bot, dest, opts = {}) {
     const recentPos = [];
     // 上一轮实际执行的路径（振荡时用来"禁用这条路的特征段"）
     let lastPathKeys = new Set();
+
+    /**
+     * ★★ R11 PERF-02：**跨轮复用的扫描缓存**（"只扫新进入走廊的列"的那份状态）。
+     *
+     * `colAge`：列整数键 -> 上次扫它的轮次。`scanSphereIncremental` 据此跳过
+     * 已经看过、且没老化的列，于是每轮的列数 = 新进入走廊的月牙 + 圆内列数/16。
+     * 生命周期 = 一次 walkTo（走完就丢，不跨动作泄漏；球外列会被自动裁剪）。
+     */
+    const scanState = { colAge: new Map(), round: 0 };
 
     try {
         // 中断检查放在 try 内：保证任何提前返回都会走 finally 恢复 mode。
@@ -1015,8 +1071,16 @@ export async function walkTo(bot, dest, opts = {}) {
         if (rescan) {
             let s = null;
             try {
-                s = scanSphere(bot, mapDir,
-                    { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) }, SCAN_R);
+                // ★★ R11 PERF-02：**增量 + 分批 + 让出**，不再是每轮整球同步重扫。
+                //   · 增量：`scanState.colAge` 里刚扫过的列跳过（只扫新进入走廊的列 +
+                //     老化重扫的那 1/16），r=32 时每轮列数 ≈ 3200 → 数百；
+                //   · 分批：每 `SCAN_BATCH_COLUMNS` 列一个事务，批间 `setImmediate`，
+                //     单次主线程连续占用 ≈ 200 列 × ≤65 行 ≈ 1.3 万次 blockAt；
+                //   · 新鲜度：任何一列 16 轮内必被重看一眼，她的挖/垫另有
+                //     forgetSurface / noteDugSurface 做精确更新。
+                s = await scanSphereIncremental(bot, mapDir,
+                    { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) }, SCAN_R,
+                    scanState, { batchCols: SCAN_BATCH_COLUMNS, round: rounds });
             } catch (e) {
                 // 保留一句现场日志：返回值里只有 60 字符，剩下的细节得能在控制台看到
                 console.log('[walkTo] 3D 扫描异常:', String(e?.message ?? e).slice(0, 60));
@@ -1031,7 +1095,14 @@ export async function walkTo(bot, dest, opts = {}) {
                     `3D 扫描失败，本轮不规划（避免按旧地图走）：${oc.reason.slice(0, 60)}`,
                     scanFailDiag(rounds, scans, oc.reason));
             }
-            if (s.cells) onEvent({ type: 'scan3d', cells: s.cells, ms: s.ms, chunks: s.chunks });
+            // 增量扫描下"本轮可能一个面都没新看"（全命中缓存）—— 那是正常结果，
+            // 但仍把 scanned/skipped 报出去，否则现场会误以为扫描没跑。
+            if (s.cells || s.scannedColumns) {
+                onEvent({
+                    type: 'scan3d', cells: s.cells, ms: s.ms, chunks: s.chunks,
+                    scanned: s.scannedColumns ?? null, skipped: s.skippedColumns ?? null,
+                });
+            }
         }
 
         // ---- 2) 3D 规划下一段 ----
@@ -1057,7 +1128,7 @@ export async function walkTo(bot, dest, opts = {}) {
         let plan = null;
         try {
             plan = plan3D(mapDir, { x: p.x, y: surfY, z: p.z }, { x: aim.x, y: surfY, z: aim.z },
-                { maxNodes: 80000, margin: 24 });
+                { maxNodes: 80000, margin: 24, maxMs: planMaxMs });
         } catch (e) {
             console.log('[walkTo] 3D 规划异常:', String(e?.message ?? e).slice(0, 80));
         }
@@ -1066,7 +1137,11 @@ export async function walkTo(bot, dest, opts = {}) {
         // 失败就重扫一次再试（数据可能因为她自己垫方块而过时）
         if (!plan || !plan.ok) {
             const code1 = plan?.code ?? 'THREW';
-            onEvent({ type: 'plan-fail', round: rounds, code: code1 });
+            // ★ r12：预算用尽单独标记（trace_bus 里能直接看出"这轮是没算完"）
+            onEvent({
+                type: 'plan-fail', round: rounds, code: code1,
+                ...(plan?.budget ? { budget: plan.budget } : {}),
+            });
             if (rescan) {
                 // ★ R7 第 3 项：这里的重扫**同样要判**，旧代码是 `catch { /* ignore */ }`
                 //   而且**完全不看返回值** —— 重扫失败后照样 plan3D，等于"规划失败 →
@@ -1074,7 +1149,14 @@ export async function walkTo(bot, dest, opts = {}) {
                 //   还白烧掉一次预算。现在：重扫失败 ⇒ 立刻返错，不再规划。
                 let s2 = null;
                 try {
-                    s2 = scanSphere(bot, mapDir, { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) }, SCAN_R);
+                    // ★ PERF-02：这里**故意 `forceAll`** —— 规划失败最常见的两个原因是
+                    //   "她自己刚垫/挖了方块"和"区块刚加载"，两者都要求**整球重看一遍**，
+                    //   增量缓存在这里会把过时数据当成新鲜的。
+                    //   仍然走分批 + 批间让出，所以最坏情况是"几条 1.3 万次 blockAt 的批次"，
+                    //   而不是原来那种一次几百毫秒到数秒的整球同步阻塞。
+                    s2 = await scanSphereIncremental(bot, mapDir,
+                        { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) }, SCAN_R,
+                        scanState, { batchCols: SCAN_BATCH_COLUMNS, round: rounds, forceAll: true });
                 } catch (e) {
                     console.log('[walkTo] 3D 重扫异常:', String(e?.message ?? e).slice(0, 60));
                     return fail(TERRAIN_SCAN_FAILED,
@@ -1090,7 +1172,7 @@ export async function walkTo(bot, dest, opts = {}) {
                 }
                 try {
                     plan = plan3D(mapDir, { x: p.x, y: surfY, z: p.z }, { x: aim.x, y: surfY, z: aim.z },
-                        { maxNodes: 80000, margin: 24 });
+                        { maxNodes: 80000, margin: 24, maxMs: planMaxMs });
                 } catch { /* ignore */ }
             }
             if (!plan || !plan.ok) {
@@ -1104,12 +1186,31 @@ export async function walkTo(bot, dest, opts = {}) {
                 //
                 // NO_PATH 只用于"规划器确实搜了但没找到路"这一种；
                 // 其余（起点没数据、起点悬空、预算用完）如实透出。
+                //
+                // ★★ r12 / t25：`BUDGET` 仍然折成契约码 NO_PATH（`BUDGET` 不在
+                //   contract.CODES 里，`fail()` 传 `BUDGET` 会直接抛；也不该为这一条新造契约码），
+                //   但**必须让上层能区分**"确实没路"和"没算完"：
+                //     · `data.budgetExhausted = true`；
+                //     · `data.planBudget = {kind,nodes,ms,maxMs,maxNodes}`；
+                //     · message 里写明「已扩展 X 节点 / 用时 Y ms / 预算 Z」——
+                //       现场只有这三个数才能判断"是地图复杂还是预算太紧"。
                 const planCode = (lastErr === 'NO_PATH' || lastErr === 'BUDGET')
                     ? 'NO_PATH'
                     : (lastErr === 'NO_START' ? 'NO_START' : 'NO_DATA');
+                const pb = plan?.budget ?? null;
+                const budgetNote = pb
+                    ? `；**预算用尽**（${pb.kind === 'time' ? '时间' : '节点'}：已扩展 ${pb.nodes} 节点`
+                        + ` / 用时 ${pb.ms}ms / 预算 ${pb.kind === 'time' ? `${pb.maxMs}ms` : `${pb.maxNodes} 节点`}）`
+                        + '，这**不代表没有路**，只是这轮没算完'
+                    : '';
                 return fail(planCode,
-                    `3D 规划失败（${lastErr}，${plan?.surfaces ?? 0} 个面），还差 ${remain.toFixed(0)} 格`,
-                    { rounds, steps: stepsDone, moved: +distMoved.toFixed(1), distRemaining: +remain.toFixed(1), costMs: Date.now() - t0 });
+                    `3D 规划失败（${lastErr}，${plan?.surfaces ?? 0} 个面）${budgetNote}，还差 ${remain.toFixed(0)} 格`,
+                    {
+                        rounds, steps: stepsDone, moved: +distMoved.toFixed(1),
+                        distRemaining: +remain.toFixed(1), costMs: Date.now() - t0,
+                        // ★ r12：区分"没路"与"没算完"的判据（没有预算问题时这两个字段不出现）
+                        ...(pb ? { budgetExhausted: true, planBudget: pb, planCode: lastErr } : {}),
+                    });
             }
         }
 

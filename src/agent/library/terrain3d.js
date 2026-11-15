@@ -95,6 +95,92 @@ const CLIMB_RE = /(^|_)ladder$|^vine$|_vines(_plant)?$|cave_vines/;
 export const Y_MIN = -64;
 export const Y_MAX = 320;
 
+// ═══════════════════════════════════════════════════════════════════
+// ★ R11 PERF-01 / PERF-05：面板读路径与 fail 表清理的三个上限
+//
+// 为什么要**常量 + 硬上限**（而不是只加注释"注意别太大"）：
+//   · `get-terrain` 的 `mode=full` 原来给 ±30000 的 bbox ⇒ 等于**全表**
+//     （`boxSurfaces` 把命中行全物化成 JS 对象，~100B/行）；
+//   · `readFails(ttlMs: Infinity)` 每次刷新地图都全表读 fail 并回内存筛；
+//   · `pruneFails` 定义了却**生产代码零调用** ⇒ fail 表只增不清。
+//   三者都是"没有上限"这一类缺陷，所以上限必须是代码里能查到的数字。
+// ═══════════════════════════════════════════════════════════════════
+
+/** 面板地形单次响应允许的行数硬上限（LOD 之后仍超就拒绝，见 surfGrid）。 */
+export const SURF_GRID_MAX_ROWS = 300000;
+/** 每片物化多少行：控制峰值内存，也是"让出事件循环"的粒度。 */
+const SURF_PAGE_ROWS = 6000;
+/** fail 表面板侧一次最多返回多少条（SQL 端 LIMIT，不再先全表再截断）。 */
+export const FAIL_BOX_LIMIT = 3000;
+/** fail 表行数上限：超过就按 last_at 淘汰最旧的（防任何单点忘记 prune 又回到无界）。 */
+export const FAIL_MAX_ROWS = 50000;
+
+// ═══════════════════════════════════════════════════════════════════
+// ★★ R11 PERF-02 / PERF-03 / PERF-04：扫描的半径口径、增量的粒度、
+//    以及三处"每轮/每步重复读"的缓存上限。
+// ═══════════════════════════════════════════════════════════════════
+
+/**
+ * 扫描半径的**唯一上限**（导出给调用方，别再各写一个数）。
+ *
+ * ★ R11 PERF-02：修的就是"口径不一致"这条。旧代码里 `executor.js` 写
+ *   `SCAN_R = 36`，而本文件在 `scanSphere` 里硬夹到 32 —— 调用方按 36 估成本、
+ *   日志按 36 记事，实际只扫到 32；规划器的 `margin: 24` 又补一次，三处口径互不相同。
+ *   现在这个数只在**这里**定义，`executor` 直接 import，两处不可能再漂。
+ *
+ * 为什么上限就是 32（而不是干脆放开到 36/64）：扫球是 O(r³) 的同步 `blockAt`，
+ * r=32 约 20 万次、r=64 约 110 万次（见 scanSphere 历史注释）。即使改成
+ * 分批 + 让出（`scanSphereIncremental`），**单批**成本仍是
+ * `SCAN_BATCH_COLUMNS × (2r+1)` 次 blockAt —— r 越大单批越重，所以上限不放。
+ */
+export const SCAN_MAX_RADIUS = 32;
+
+/**
+ * 增量扫描：**一批扫多少列就让出一次事件循环**。
+ *
+ * 这是"最坏情况下主线程连续占用多少毫秒"的直接决定量：
+ * 单批 ≈ 200 列 × ≤65 行 ≈ 1.3 万次 blockAt + ≤200 组 DELETE/INSERT。
+ * 实测见 `docs/audit-r11/fix-terrain-perf.md`（r=8/32 两档的前后对比）。
+ */
+export const SCAN_BATCH_COLUMNS = 200;
+
+/**
+ * 增量扫描：一列"多久之后必须重扫"（单位：**轮**，不是毫秒）。
+ *
+ * 为什么按轮：walkTo 一轮 = 扫球 + 规划 + 最多走 10 格，时长随地形从几百毫秒
+ * 到几秒不等。按轮计才能同时给出两个可计算的上界：
+ *   · 新鲜度：任何一列最多 16 轮内必被重看一眼（她在挖/垫，地形会变）；
+ *   · 每轮成本：额外重扫列 ≤ 圆内列数 / 16（≈200 列，r=32），加上新进入走廊的列。
+ * 按毫秒计则"每轮最坏工作量"没有上界（一轮可能只花 20ms，下一轮重扫 3000 列）。
+ */
+export const SCAN_REFRESH_ROUNDS = 16;
+
+/** 列缓存（每步落点/坠落判据）的默认有效期：同一列在一个动作内不会被查两次以上。 */
+export const COLUMN_CACHE_MS = 1500;
+/** 列缓存条目上限（超过就整体丢弃 —— 缓存是加速，不是真相，丢光只慢一次）。 */
+export const COLUMN_CACHE_MAX = 2048;
+/** fail 读取结果的默认缓存有效期（3 秒 ≈ 规划每轮一次，跨轮复用）。 */
+export const FAIL_READ_CACHE_MS = 3000;
+
+/**
+ * 一列 (x,z) 的**整数键**（PERF-02/03 的"字符串键改整数键"）。
+ *
+ * 为什么能精确：MC 世界坐标 x,z ∈ [-3e7, 3e7]，加 2^25=33554432 偏移后 ≤ 6.7e7；
+ * 6.7e7 × 6.7e7 ≈ 4.5e15 < 2^53 ≈ 9.0e15 ⇒ 双精度整数**精确表达、不会碰撞**。
+ * 为什么值得：`Map<string,...>` 每次查表要哈希一个字符串（还要先生成它），
+ * 实测 A* 里 `surf.has/get` 是单节点最热的操作，整数键省掉整条字符串路径。
+ */
+export function colKey(x, z) {
+    return (x + 33554432) * 67108864 + (z + 33554432);
+}
+
+/** colKey 的逆运算（登记区块/诊断用）。 */
+export function decodeColKey(k) {
+    const zi = k % 67108864;
+    const xi = (k - zi) / 67108864;
+    return { x: xi - 33554432, z: zi - 33554432 };
+}
+
 /**
  * 打开（必要时创建）3D 库。
  *
@@ -241,6 +327,42 @@ function stmts(db) {
         failPrune: db.prepare('DELETE FROM fail WHERE last_at < ?'),
         failClear: db.prepare('DELETE FROM fail WHERE x = ? AND z = ? AND y = ?'),
         chunks: db.prepare('SELECT COUNT(*) AS n FROM chunk_index'),
+
+        // ★ R11 PERF-01：面板地形读路径（**全部在 SQL 侧聚合/分页**，不再物化整表行对象）
+        //
+        // boxExtent：一次聚合拿到 bbox 与总行数。原来 bbox 是靠"把全表读进 JS 再遍历"
+        //   算出来的 —— 这一步现在完全不碰行数据。
+        boxExtent: db.prepare(`SELECT COUNT(*) AS n,
+            MIN(x) AS x0, MAX(x) AS x1, MIN(z) AS z0, MAX(z) AS z1, MIN(y) AS y0, MAX(y) AS y1
+            FROM surf WHERE x BETWEEN ? AND ? AND z BETWEEN ? AND ? AND y BETWEEN ? AND ?`),
+        // boxKept：**LOD 过滤后的精确行数**。LOD 是"按 (x,z) 取样、保留该列全部 y"，
+        //   等价于 (x - x0) % lod = 0 且 (z - z0) % lod = 0 —— 这两条能在 SQL 里表达，
+        //   于是可以在**分配数组之前**知道精确长度（不用先物化再计数、也不用增长式扩容）。
+        boxKept: db.prepare(`SELECT COUNT(*) AS n FROM surf
+            WHERE x BETWEEN ? AND ? AND z BETWEEN ? AND ? AND y BETWEEN ? AND ?
+              AND ((x - ?) % ?) = 0 AND ((z - ?) % ?) = 0`),
+        // boxPage：按 x 切片分页（每片一次主键范围 seek，物化行数有界）。
+        //
+        // ★ 为什么是"x 切片"而不是 keyset `(x,z,y) > (?,?,?)`：实测 36 万行全库扫描，
+        //   keyset 分页 90 页共 **1360ms**（查询计划只落到 `x>? AND x<?` 的范围扫描，
+        //   每页仍要重扫一大段），而按 x 切片 938 片只要 **181ms** ——
+        //   每片都是干净的主键 range seek。单次 `.all()` 全表是 242ms，
+        //   但它正是要消灭的"360 万分之一百三十 MB 行对象"内存峰值。
+        boxPage: db.prepare(`SELECT x, z, y, t FROM surf
+            WHERE x BETWEEN ? AND ? AND z BETWEEN ? AND ? AND y BETWEEN ? AND ?
+            ORDER BY x, z, y`),
+
+        // ★ R11 PERF-05：fail 表面板读 + 行数上限兜底
+        failBox: db.prepare(`SELECT x, z, y, hits FROM fail
+            WHERE last_at >= ? AND x BETWEEN ? AND ? AND z BETWEEN ? AND ?
+            ORDER BY last_at DESC, hits DESC LIMIT ?`),
+        failCount: db.prepare('SELECT COUNT(*) AS n FROM fail'),
+        // 淘汰最旧的：按 last_at 排序取最新 maxRows 条以外的**整行**删掉。
+        // 为什么不用"取第 maxRows 新的 last_at 再删更旧的"：last_at 会**重复**
+        // （同一毫秒内的多次 recordFail），按时间边界删会留下远超上限的行数
+        // （实测 maxRows=20 却剩 52 行）。这里直接按行集合判定，条数精确。
+        failTrim: db.prepare(`DELETE FROM fail WHERE (x, z, y) NOT IN (
+            SELECT x, z, y FROM fail ORDER BY last_at DESC LIMIT ?)`),
     };
     STMTS.set(db, s);
     return s;
@@ -343,7 +465,7 @@ export function scanOutcome(res) {
  *   失败：带**非空字符串** `error`，cells/columns/chunks 一律 0
  *        （已 ROLLBACK，这一轮一个面都没写进库）。
  */
-export function scanSphere(bot, baseDir, center, radius = 32) {
+export function scanSphere(bot, baseDir, center, radius = SCAN_MAX_RADIUS) {
     const t0 = Date.now();
     const db = dbFor(baseDir);
     const s = stmts(db);
@@ -351,166 +473,27 @@ export function scanSphere(bot, baseDir, center, radius = 32) {
     const cx = Math.floor(center.x);
     const cy = Math.floor(center.y);
     const cz = Math.floor(center.z);
-    // ★ 第13条：入口硬夹到 ≤32。扫球是**同步阻塞**的：r=64 时约 110 万次 blockAt
-    // + 12868 次 DELETE，一次调用能把主线程按住好几秒（心跳一超时就断线）。
-    // 调用方（surveyArea 默认值、map_query 的 span 换算）都可能算出更大的数，
-    // 所以把上限放在**唯一入口**这里兜底，而不是指望每个调用方都记得。
-    const SCAN_MAX_RADIUS = 32;
+    // ★ 第13条 / R11 PERF-02：入口硬夹到 SCAN_MAX_RADIUS（**唯一口径**，见常量注释）。
+    //   扫球是**同步阻塞**的：r=64 时约 110 万次 blockAt + 12868 次 DELETE，
+    //   一次调用能把主线程按住好几秒（心跳一超时就断线）。
+    //   调用方（surveyArea 默认值、map_query 的 span 换算）都可能算出更大的数，
+    //   所以把上限放在**唯一入口**这里兜底，而不是指望每个调用方都记得。
     const r = Math.min(SCAN_MAX_RADIUS, Math.max(2, Math.floor(radius)));
-    const r2 = r * r;
+    const boxes = discColumnBoxes(cx, cy, cz, r);
 
     let cells = 0, columns = 0;
-    const touched = new Map();   // "cx,cz" -> 计数
+    const touched = new Map();   // 区块整数键 -> 面数（PERF-03：不再每列拼 "cx,cz" 字符串）
 
     db.exec('BEGIN');
     try {
-        for (let dx = -r; dx <= r; dx++) {
-            for (let dz = -r; dz <= r; dz++) {
-                const d2xz = dx * dx + dz * dz;
-                if (d2xz > r2) continue;                 // 水平不在圆内
-
-                const wx = cx + dx, wz = cz + dz;
-                // 这一列在球内的 y 跨度（球面会让边缘的列矮一些）
-                const dyMax = Math.floor(Math.sqrt(Math.max(0, r2 - d2xz)));
-                const yTop = Math.min(Y_MAX, cy + dyMax);
-                const yBot = Math.max(Y_MIN, cy - dyMax);
-
-                let prevAir = true;
-                let prevLiquid = false;
-                let found = 0;
-                let loaded = 0, missing = 0;
-                // 本列见过的最低（最深）水面 y。从上往下扫，第一个液体就是最高的水面。
-                let waterTopY = null;
-
-                // ★★ R8 P2-4（2026-11-14）：**先收集"本次可靠读到的面"，再替换这一段**。
-                //
-                // 旧行为（缺陷）：循环前先 `DELETE FROM surf WHERE x=? AND z=?`（整列全删），
-                // 再从上往下 `INSERT`。两个后果，都是静默的：
-                //   ① 区块没加载时 `blockAt` 一律返回 null → `missing++; break;`
-                //      ⇒ 这一列**一个面都没读到，但旧数据已经被删光了**
-                //      ⇒ "她走过的地方，只要有一刻区块没加载，地图就被抹掉"；
-                //   ② 整列删除连带清掉**扫描球高度范围之外**的楼层（球半径 32 只看得到
-                //      cy±32，而库里可能有她以前下矿记的 y=20）。球外 = 这次没看，
-                //      不是"这次看了发现没有"。
-                //
-                // 新语义：**扫描 = 用这次观测覆盖这次能观测到的部分**，不是"看不见就当没有"。
-                //   · `blocks` 收集本次真正读到的面；`obsTop/obsBot` 记录本次读到的 y 区间
-                //     （因为 `!b` 会 break，实际观测区间总是**连续**的一段 [obsBot, obsTop]）；
-                //   · 整列一行都没读到（`loaded === 0`）⇒ 保留原数据、什么都不删；
-                //   · 有读到 ⇒ 只删 [obsBot, obsTop] 这一段的旧记录再写入这次的观测。
-                //     这样"这里以前是实心、现在挖空了"仍然能被正确覆盖（该段整段重写），
-                //     而球外的楼层不受影响。
-                const obs = [];        // 本次读到的面 {y, t}，按扫描顺序（从高到低）
-                let obsTop = null;     // 本次实际读到的最高 y
-                let obsBot = null;     // 本次实际读到的最低 y
-
-                for (let y = yTop; y >= yBot; y--) {
-                    // 用 bot.blockAt(Vec3)：项目里原子层统一这么取（atom_perceive.blockAt 也是）
-                    let b;
-                    try { b = bot.blockAt(new Vec3(wx, y, wz), false); } catch { b = null; }
-
-                    // ★ 2026-10-27 修：**读不到 ≠ 空气**。
-                    //
-                    // 旧代码 `if (!b) { prevAir = true; continue; }` 把"没加载"当成空气，
-                    // 于是扫到已加载部分的实心时，会误判成"空气→实心"边界，
-                    // 记下一个根本不存在的可站立面 —— 这就是"球被墙切掉"的真身，
-                    // 是我代码的错，不是游戏机制。
-                    //
-                    // 用户说得对：「为什么球会被墙切掉？这也不是现实生活吧，你直接扫不就 ok 了？」
-                    // 对，直接扫：读不到就**中断这一列**，不记录任何面（宁可少记，不能记错）。
-                    if (!b) { missing++; break; }
-
-                    loaded++;
-                    if (obsTop === null) obsTop = y;
-                    obsBot = y;
-                    const name = String(b.name || '');
-                    const isAir = AIR.has(name);
-
-                    // 边界 = 从空气变实心 → 这个实心块的顶面能站。
-                    //
-                    // 水/岩浆要特殊处理：
-                    //   只记这段连续液体的**最上面一格**（那才是真正的"水面/岩浆面"），
-                    //   然后继续往下，水下的实心地面也要记（那才是能站的地方）。
-                    //   若把水整体当"可穿过"，3 格厚的水会记 3 条水面，
-                    //   一列里出现 y=62/61/60 三条水，全部无效。
-                    const isLiquid = name && (WATER_RE.test(name) || LAVA_RE.test(name));
-
-                    if (isLiquid) {
-                        // 记录这一列最高的水面（第一个液体段的最顶格）
-                        if (waterTopY === null && WATER_RE.test(name)) waterTopY = y;
-                        // 判据用 prevLiquid（上一格是不是液体），不能用 prevAir ——
-                        // 液体段内部 prevAir 一直是 true，会导致每格都记。
-                        if (!prevLiquid) {
-                            const t = classifyBlock(name);
-                            if (t !== null) obs.push({ y, t });
-                        }
-                        prevLiquid = true;
-                        prevAir = true;      // 液体"可穿过"，让水下地面也能被记录
-                        continue;
-                    }
-                    prevLiquid = false;
-
-                    // ★ 2026-10-28 修：**可攀爬方块要逐格记录，不能只记顶面**。
-                    //
-                    // 实测 bug：6 格高梯子（y=64..69 全是 ladder），库里只记了 y=69。
-                    // 原因：这里是"空气→实心"的边界判定，y=69 记完 prevAir=false，
-                    //      下面 y=68..64 的梯子就不再记了。
-                    //
-                    // 为什么这对攀爬是致命的：规划器要"沿这一列向上爬 N 格"，
-                    // 必须知道中间每一格都是可攀爬的。只记顶面 = 整根梯子看不见。
-                    //
-                    // 处理：CLIMBABLE 每一格都记（它本来就是"通道"语义，不是"地面"语义）。
-                    // 液体也保持"可穿过"，让水下的地面能被记录。
-                    const tb = isAir ? null : classifyBlock(name);
-
-                    if (tb === T.CLIMBABLE) {
-                        obs.push({ y, t: T.CLIMBABLE });
-                        // 可攀爬不是"地面"，所以 prevAir 保持 true，
-                        // 它下方真正的地面仍然会被记录。
-                        prevAir = true;
-                        prevLiquid = false;
-                        continue;
-                    }
-
-                    if (!isAir && prevAir) {
-                        if (tb !== null) {
-                            // ★ 2026-10-29：沉在水下的地面标成 SUBMERGED。
-                            // 判据：这一列见过的最高水面比它高 → 它在水下。
-                            // 注意只对 SOLID/BUILT 生效（水面/岩浆本身不标）。
-                            let storeT = tb;
-                            if (waterTopY !== null && y < waterTopY
-                                && (tb === T.SOLID || tb === T.BUILT)) {
-                                storeT = T.SUBMERGED;
-                            }
-                            obs.push({ y, t: storeT });
-                        }
-                    }
-                    prevAir = isAir;
-                }
-                // ★ R8 P2-4：整列都没读到（区块完全没加载）⇒ **保留原数据**，一个面都不删。
-                //   旧代码在这里 `continue` 之前已经把整列删掉了，等于"看不见 = 那里没有"。
-                if (loaded === 0) continue;
-
-                // 用本次观测替换**本次观测到的区间**（[obsBot, obsTop] 是连续的一段）。
-                s.delColRange.run(wx, wz, obsBot, obsTop);
-                for (const o of obs) s.ins.run(wx, wz, o.y, o.t);
-
-                found = obs.length;
-                cells += found;
-                if (found > 0) {
-                    columns++;
-                    const k = `${Math.floor(wx / 16)},${Math.floor(wz / 16)}`;
-                    touched.set(k, (touched.get(k) ?? 0) + found);
-                }
-            }
+        for (let i = 0; i < boxes.length; i += 4) {
+            const wx = boxes[i], wz = boxes[i + 1];
+            const col = scanOneColumn(bot, wx, wz, boxes[i + 2], boxes[i + 3]);
+            const found = writeColumn(s, baseDir, wx, wz, col);
+            cells += found;
+            if (found > 0) { columns++; touchChunk(touched, wx, wz, found); }
         }
-
-        // 登记区块四角
-        for (const [k, n] of touched) {
-            const [pcx, pcz] = k.split(',').map(Number);
-            s.regChunk.run(pcx, pcz, pcx * 16, pcz * 16, pcx * 16 + 15, pcz * 16 + 15, n, Date.now());
-        }
-
+        registerChunks(s, touched, Date.now());
         db.exec('COMMIT');
     } catch (e) {
         try { db.exec('ROLLBACK'); } catch { /* ignore */ }
@@ -529,6 +512,331 @@ export function scanSphere(bot, baseDir, center, radius = 32) {
 }
 
 /**
+ * 扫**一列**：从 yTop 往下到 yBot，收集本次可靠读到的可站立面。
+ *
+ * ★ R11 PERF-02：从 scanSphere 里抽出来的**纯读**步骤（不写库、不开事务）。
+ *   抽出来有两个用处：
+ *     ① 增量扫描（`scanSphereIncremental`）能按列挑选、分批让出事件循环；
+ *     ② 它只依赖 `bot.blockAt`，能拿假 bot 离线测（见 docs/audit-r11/fix-terrain-perf.md）。
+ *
+ * 下面这段注释与判定逻辑**逐字**来自原 scanSphere 内联实现 —— 每一条都是一次
+ * 真机事故的结论，重构时没有改动任何判据。
+ *
+ * @returns {{obs:Array<{y:number,t:number}>, obsTop:number|null, obsBot:number|null,
+ *            loaded:number, missing:number}}
+ *   `loaded === 0` ⇒ 这一列**一格都没读到**（区块没加载）⇒ 调用方不许删旧数据。
+ */
+function scanOneColumn(bot, wx, wz, yTop, yBot) {
+    let prevAir = true;
+    let prevLiquid = false;
+    let loaded = 0, missing = 0;
+    // 本列见过的最低（最深）水面 y。从上往下扫，第一个液体就是最高的水面。
+    let waterTopY = null;
+
+    // ★★ R8 P2-4（2026-11-14）：**先收集"本次可靠读到的面"，再替换这一段**。
+    //
+    // 旧行为（缺陷）：循环前先 `DELETE FROM surf WHERE x=? AND z=?`（整列全删），
+    // 再从上往下 `INSERT`。两个后果，都是静默的：
+    //   ① 区块没加载时 `blockAt` 一律返回 null → `missing++; break;`
+    //      ⇒ 这一列**一个面都没读到，但旧数据已经被删光了**
+    //      ⇒ "她走过的地方，只要有一刻区块没加载，地图就被抹掉"；
+    //   ② 整列删除连带清掉**扫描球高度范围之外**的楼层（球半径 32 只看得到
+    //      cy±32，而库里可能有她以前下矿记的 y=20）。球外 = 这次没看，
+    //      不是"这次看了发现没有"。
+    //
+    // 新语义：**扫描 = 用这次观测覆盖这次能观测到的部分**，不是"看不见就当没有"。
+    //   · `blocks` 收集本次真正读到的面；`obsTop/obsBot` 记录本次读到的 y 区间
+    //     （因为 `!b` 会 break，实际观测区间总是**连续**的一段 [obsBot, obsTop]）；
+    //   · 整列一行都没读到（`loaded === 0`）⇒ 保留原数据、什么都不删；
+    //   · 有读到 ⇒ 只删 [obsBot, obsTop] 这一段的旧记录再写入这次的观测。
+    //     这样"这里以前是实心、现在挖空了"仍然能被正确覆盖（该段整段重写），
+    //     而球外的楼层不受影响。
+    const obs = [];        // 本次读到的面 {y, t}，按扫描顺序（从高到低）
+    let obsTop = null;     // 本次实际读到的最高 y
+    let obsBot = null;     // 本次实际读到的最低 y
+
+    for (let y = yTop; y >= yBot; y--) {
+        // 用 bot.blockAt(Vec3)：项目里原子层统一这么取（atom_perceive.blockAt 也是）
+        let b;
+        try { b = bot.blockAt(new Vec3(wx, y, wz), false); } catch { b = null; }
+
+        // ★ 2026-10-27 修：**读不到 ≠ 空气**。
+        //
+        // 旧代码 `if (!b) { prevAir = true; continue; }` 把"没加载"当成空气，
+        // 于是扫到已加载部分的实心时，会误判成"空气→实心"边界，
+        // 记下一个根本不存在的可站立面 —— 这就是"球被墙切掉"的真身，
+        // 是我代码的错，不是游戏机制。
+        //
+        // 用户说得对：「为什么球会被墙切掉？这也不是现实生活吧，你直接扫不就 ok 了？」
+        // 对，直接扫：读不到就**中断这一列**，不记录任何面（宁可少记，不能记错）。
+        if (!b) { missing++; break; }
+
+        loaded++;
+        if (obsTop === null) obsTop = y;
+        obsBot = y;
+        const name = String(b.name || '');
+        const isAir = AIR.has(name);
+
+        // 边界 = 从空气变实心 → 这个实心块的顶面能站。
+        //
+        // 水/岩浆要特殊处理：
+        //   只记这段连续液体的**最上面一格**（那才是真正的"水面/岩浆面"），
+        //   然后继续往下，水下的实心地面也要记（那才是能站的地方）。
+        //   若把水整体当"可穿过"，3 格厚的水会记 3 条水面，
+        //   一列里出现 y=62/61/60 三条水，全部无效。
+        const isLiquid = name && (WATER_RE.test(name) || LAVA_RE.test(name));
+
+        if (isLiquid) {
+            // 记录这一列最高的水面（第一个液体段的最顶格）
+            if (waterTopY === null && WATER_RE.test(name)) waterTopY = y;
+            // 判据用 prevLiquid（上一格是不是液体），不能用 prevAir ——
+            // 液体段内部 prevAir 一直是 true，会导致每格都记。
+            if (!prevLiquid) {
+                const t = classifyBlock(name);
+                if (t !== null) obs.push({ y, t });
+            }
+            prevLiquid = true;
+            prevAir = true;      // 液体"可穿过"，让水下地面也能被记录
+            continue;
+        }
+        prevLiquid = false;
+
+        // ★ 2026-10-28 修：**可攀爬方块要逐格记录，不能只记顶面**。
+        //
+        // 实测 bug：6 格高梯子（y=64..69 全是 ladder），库里只记了 y=69。
+        // 原因：这里是"空气→实心"的边界判定，y=69 记完 prevAir=false，
+        //      下面 y=68..64 的梯子就不再记了。
+        //
+        // 为什么这对攀爬是致命的：规划器要"沿这一列向上爬 N 格"，
+        // 必须知道中间每一格都是可攀爬的。只记顶面 = 整根梯子看不见。
+        //
+        // 处理：CLIMBABLE 每一格都记（它本来就是"通道"语义，不是"地面"语义）。
+        // 液体也保持"可穿过"，让水下的地面能被记录。
+        const tb = isAir ? null : classifyBlock(name);
+
+        if (tb === T.CLIMBABLE) {
+            obs.push({ y, t: T.CLIMBABLE });
+            // 可攀爬不是"地面"，所以 prevAir 保持 true，
+            // 它下方真正的地面仍然会被记录。
+            prevAir = true;
+            prevLiquid = false;
+            continue;
+        }
+
+        if (!isAir && prevAir) {
+            if (tb !== null) {
+                // ★ 2026-10-29：沉在水下的地面标成 SUBMERGED。
+                // 判据：这一列见过的最高水面比它高 → 它在水下。
+                // 注意只对 SOLID/BUILT 生效（水面/岩浆本身不标）。
+                let storeT = tb;
+                if (waterTopY !== null && y < waterTopY
+                    && (tb === T.SOLID || tb === T.BUILT)) {
+                    storeT = T.SUBMERGED;
+                }
+                obs.push({ y, t: storeT });
+            }
+        }
+        prevAir = isAir;
+    }
+    // ★ R8 P2-4：整列都没读到（区块完全没加载）⇒ **保留原数据**，一个面都不删。
+    //   旧代码在这里 `continue` 之前已经把整列删掉了，等于"看不见 = 那里没有"。
+    return { obs, obsTop, obsBot, loaded, missing };
+}
+
+/**
+ * 把一列的观测写进库 —— **只覆盖本次真正观测到的 y 区间**。
+ *
+ * 语义与原 scanSphere 内联代码逐字一致：
+ *   · 整列没读到（`loaded === 0`）⇒ 什么都不删、不写（见 scanOneColumn 的注释）；
+ *   · 读到了 ⇒ DELETE [obsBot, obsTop] 再 INSERT 本次观测到的面。
+ *
+ * ★ R11 PERF-04：写完**精确失效这一列的缓存**（只有这一列可能变了）。
+ *
+ * @returns {number} 写入的面数
+ */
+function writeColumn(s, baseDir, wx, wz, col) {
+    if (col.loaded === 0) return 0;
+    s.delColRange.run(wx, wz, col.obsBot, col.obsTop);
+    for (const o of col.obs) s.ins.run(wx, wz, o.y, o.t);
+    invalidateColumnCache(baseDir, wx, wz);
+    return col.obs.length;
+}
+
+/** 累计"这次扫到 n 个面的列"所属区块（整数键，省掉每列拼一次字符串）。 */
+function touchChunk(touched, wx, wz, n) {
+    const k = colKey(Math.floor(wx / 16), Math.floor(wz / 16));
+    touched.set(k, (touched.get(k) ?? 0) + n);
+}
+
+/** 把本次触及的区块登记进 chunk_index（四角坐标）。 */
+function registerChunks(s, touched, nowMs) {
+    for (const [k, n] of touched) {
+        const { x: pcx, z: pcz } = decodeColKey(k);
+        s.regChunk.run(pcx, pcz, pcx * 16, pcz * 16, pcx * 16 + 15, pcz * 16 + 15, n, nowMs);
+    }
+}
+
+/**
+ * 球内所有列 + 每列在球内的 y 区间，打包成 stride=4 的 Int32Array
+ * （wx, wz, yTop, yBot）。
+ *
+ * 为什么单独抽出来：枚举是**纯算术**（便宜），扫描才碰 `bot.blockAt`（贵）。
+ * 增量缓存（scanSphereIncremental）就是在枚举结果上做差集，先把"要扫哪些列"
+ * 算清楚再动手 —— 这样"每轮最坏扫多少列"是可以事先算出的数字，不是猜的。
+ */
+export function discColumnBoxes(cx, cy, cz, r) {
+    const r2 = r * r;
+    const stride = 4;
+    // 上界 =(2r+1)²，圆内实际约 πr²；先按上界分配，末尾 subarray 截断（不拷贝）
+    const out = new Int32Array((2 * r + 1) * (2 * r + 1) * stride);
+    let n = 0;
+    for (let dx = -r; dx <= r; dx++) {
+        for (let dz = -r; dz <= r; dz++) {
+            const d2xz = dx * dx + dz * dz;
+            if (d2xz > r2) continue;                 // 水平不在圆内
+
+            const wx = cx + dx, wz = cz + dz;
+            // 这一列在球内的 y 跨度（球面会让边缘的列矮一些）
+            const dyMax = Math.floor(Math.sqrt(Math.max(0, r2 - d2xz)));
+            out[n] = wx;
+            out[n + 1] = wz;
+            out[n + 2] = Math.min(Y_MAX, cy + dyMax);
+            out[n + 3] = Math.max(Y_MIN, cy - dyMax);
+            n += stride;
+        }
+    }
+    return out.subarray(0, n);
+}
+
+/**
+ * ★★ R11 PERF-02：**增量扫描** —— walkTo 每一轮真正该做的事。
+ *
+ * ═══════════════════════════════════════════════════════════════════
+ * 旧行为（缺陷）：每轮整球重扫。r=32 时约 3200 列 × ≤65 行 ≈ **20 万次
+ * `bot.blockAt`** + 每列一组 DELETE/INSERT，全部在一个同步事务里，
+ * 而 walkTo 每走 16 格就重来一次 ⇒ 主线程被按住几百毫秒到数秒，
+ * socket.io 心跳发不出去 ⇒ 断连 ⇒ 重连超时 ⇒ 杀进程（PERF-02 的那条链）。
+ *
+ * 现在的口径（三件事一起做，缺一件都不算修好）：
+ *   ① **只扫新进入走廊的列**：`state.colAge` 记每列上次被扫的轮次，
+ *      球内没扫过的列必扫；扫过的按 `SCAN_REFRESH_ROUNDS` 老化重扫。
+ *      于是"每轮扫的列数" = 新进入走廊的月牙 + 圆内列数/16，**有上界**。
+ *   ② **分批 + 让出事件循环**：每 `SCAN_BATCH_COLUMNS` 列一个独立事务，
+ *      批间 `setImmediate` ⇒ 单次主线程连续占用 ≈ 一批的 blockAt + 写入。
+ *      （为什么每批各自 COMMIT 而不是一个大事务挂着：让出期间别的代码可能
+ *       用同一个缓存连接查库；长事务会把它们卷进我的回滚，还可能撞锁。）
+ *   ③ **不牺牲新鲜度**：地形会被她自己挖/垫改变（`forgetSurface`/`noteDugSurface`），
+ *      老化重扫保证任何一列 16 轮内必被重看一眼；`forceAll` 留给"规划失败后重扫"。
+ *
+ * 未加载的列（`loaded === 0`，区块还没加载）会被标记成"2 轮后重试"而不是
+ * 等满 16 轮 —— 否则一趟长距离行走会把早期"没加载"的空白一直带在库里。
+ *
+ * @param {object} bot
+ * @param {string} baseDir
+ * @param {{x:number,y:number,z:number}} center
+ * @param {number} [radius]
+ * @param {{colAge:Map<number,number>, round:number}} [state] 跨轮复用；不传则每轮全扫
+ * @param {{batchCols?:number, refreshRounds?:number, forceAll?:boolean, round?:number}} [opts]
+ * @returns {Promise<{cells:number, columns:number, ms:number, chunks:number,
+ *   scannedColumns:number, skippedColumns:number, error?:string}>}
+ */
+export async function scanSphereIncremental(bot, baseDir, center, radius = SCAN_MAX_RADIUS, state = null, opts = {}) {
+    const t0 = Date.now();
+    const db = dbFor(baseDir);
+    const s = stmts(db);
+
+    const cx = Math.floor(center.x);
+    const cy = Math.floor(center.y);
+    const cz = Math.floor(center.z);
+    const r = Math.min(SCAN_MAX_RADIUS, Math.max(2, Math.floor(radius)));
+    const batchCols = Math.max(16, Math.floor(Number(opts.batchCols) || SCAN_BATCH_COLUMNS));
+    const refreshRounds = Math.max(1, Math.floor(Number(opts.refreshRounds) || SCAN_REFRESH_ROUNDS));
+    const forceAll = opts.forceAll === true;
+    const st = (state && state.colAge instanceof Map) ? state : { colAge: new Map(), round: 0 };
+    const round = Math.floor(Number(opts.round ?? st.round) || 0);
+    st.round = round;
+
+    const boxes = discColumnBoxes(cx, cy, cz, r);
+    const total = boxes.length / 4;
+
+    // ── 选列：没扫过 / 太旧 / 强制全扫 ───────────────────────────────
+    const pick = [];
+    let skipped = 0;
+    for (let i = 0; i < boxes.length; i += 4) {
+        if (forceAll) { pick.push(i); continue; }
+        const age = st.colAge.get(colKey(boxes[i], boxes[i + 1]));
+        if (age === undefined || round - age >= refreshRounds) pick.push(i);
+        else skipped++;
+    }
+
+    // ── 缓存规模兜底：走过很长的路之后只保留**当前球内**的列 ──────────
+    //   （球外的列下次进来自动重扫；不设这一步，colAge 会随行走距离无界增长。）
+    if (st.colAge.size > 8192) {
+        const live = new Set();
+        for (let i = 0; i < boxes.length; i += 4) live.add(colKey(boxes[i], boxes[i + 1]));
+        for (const k of st.colAge.keys()) if (!live.has(k)) st.colAge.delete(k);
+    }
+
+    if (!pick.length) {
+        return {
+            cells: 0, columns: 0, ms: Date.now() - t0, chunks: 0,
+            scannedColumns: 0, skippedColumns: skipped,
+        };
+    }
+
+    let cells = 0, columns = 0, scanned = 0;
+    const touched = new Map();
+    let error = null;
+
+    for (let b = 0; b < pick.length && !error; b += batchCols) {
+        const end = Math.min(pick.length, b + batchCols);
+        // ★ 列龄**只在 COMMIT 成功之后**才记。
+        //   先记后提交的话，一批回滚（磁盘满/库被锁）会留下"已扫过"的假象：
+        //   这些列的写入被 ROLLBACK 了，却要等 16 轮才会重扫 ⇒ 库里长期缺这段地形。
+        const ageUpdates = [];
+        db.exec('BEGIN');
+        try {
+            for (let i = b; i < end; i++) {
+                const o = pick[i];
+                const wx = boxes[o], wz = boxes[o + 1];
+                const col = scanOneColumn(bot, wx, wz, boxes[o + 2], boxes[o + 3]);
+                const found = writeColumn(s, baseDir, wx, wz, col);
+                scanned++;
+                cells += found;
+                if (found > 0) { columns++; touchChunk(touched, wx, wz, found); }
+                ageUpdates.push([
+                    colKey(wx, wz),
+                    // 没读到的列：2 轮后重试（区块可能只是暂时没加载）；读到过的按轮次老化
+                    col.loaded === 0 ? Math.max(0, round - refreshRounds + 2) : round,
+                ]);
+            }
+            registerChunks(s, touched, Date.now());
+            db.exec('COMMIT');
+        } catch (e) {
+            try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+            const msg = String(e?.message ?? e ?? '').trim();
+            error = msg !== '' ? msg : '扫描事务失败（底层未给出错误消息）';
+            break;
+        }
+        for (const [k, age] of ageUpdates) st.colAge.set(k, age);
+        // ★ 让出事件循环：这是 agent 主线程，心跳 / 1 Hz 状态不能被按住
+        if (end < pick.length) await new Promise((resolve) => { setImmediate(resolve); });
+    }
+
+    if (error) {
+        return {
+            cells: 0, columns: 0, ms: Date.now() - t0, chunks: 0,
+            scannedColumns: scanned, skippedColumns: skipped, error,
+        };
+    }
+
+    return {
+        cells, columns, ms: Date.now() - t0, chunks: touched.size,
+        scannedColumns: scanned, skippedColumns: skipped,
+    };
+}
+
+/**
  * 查一列的所有可站立面（从高到低）。
  * @returns {Array<{y:number, t:number}>}
  */
@@ -536,6 +844,67 @@ export function columnSurfaces(baseDir, x, z) {
     const db = dbFor(baseDir);
     const rows = stmts(db).col.all(Math.floor(x), Math.floor(z));
     return rows.map(r => ({ y: r.y, t: r.t }));
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// ★★ R11 PERF-04：列缓存（执行层"每一步"的落点判据 + 坠落反射）
+//
+// 缺陷：`execStep` 每一步对**同一列**做两次同步 SQLite 查询 ——
+//   ① `executor.js:440` 的落点判据（再 `find(c => c.y === …)` 线性扫）；
+//   ② `query_safe.fallRisk` 的坠落反射（`query_safe.js:235`）。
+// 100 步 = 200 次同步查询，每次都是一个 prepare 好的语句 + 一次游标遍历，
+// 而这两次问的是**完全相同的 (x,z)** —— 纯重复。
+//
+// 现在：①一次查询；②结果按列缓存（短时间内同一列不会变）；
+// ③落点判据与 fallRisk 共用**同一份数组**（fallRisk 支持 `opts.column` 预取）。
+// 失效是**精确的**：任何写 surf 的地方（扫描 / 导入 / 挖掉 / 换区块）只删它自己
+// 动过的那一列 —— 因为缓存只有 1.5 秒寿命，粗粒度失效在这里纯属浪费。
+// ═══════════════════════════════════════════════════════════════════
+
+/** 列缓存：`dir\0x\0z` -> { at, rows }。 */
+const COL_CACHE = new Map();
+
+function colCacheKey(baseDir, x, z) {
+    return `${baseDir}\u0000${x}\u0000${z}`;
+}
+
+/** 精确失效某一列的缓存（本文件内所有写 surf 的地方都会调它）。 */
+function invalidateColumnCache(baseDir, x, z) {
+    if (!COL_CACHE.size) return;
+    COL_CACHE.delete(colCacheKey(String(baseDir), Math.floor(x), Math.floor(z)));
+}
+
+/**
+ * 带短 TTL 的列查询（**执行层热路径**用它，不要直接调 columnSurfaces）。
+ *
+ * 为什么 TTL 是 1.5 秒而不是"永久"：她自己在挖/垫，地形会变；
+ * 但一份 1.5 秒内的列数据对"这一步能不能站"足够新，而且真正的写入点
+ * （writeColumn / forgetSurface / noteDugSurface / saveSurfaces / clearChunk）
+ * 都会精确失效 —— TTL 只是兜住"别的进程改了库"这种看不见的写。
+ *
+ * @param {string} baseDir
+ * @param {number} x @param {number} z
+ * @param {{ttlMs?:number}} [opts]
+ * @returns {Array<{y:number,t:number}>}
+ */
+export function columnSurfacesCached(baseDir, x, z, opts = {}) {
+    const fx = Math.floor(x), fz = Math.floor(z);
+    const ttlMs = Number.isFinite(opts.ttlMs) ? Number(opts.ttlMs) : COLUMN_CACHE_MS;
+    if (!(ttlMs > 0)) return columnSurfaces(baseDir, fx, fz);
+    const key = colCacheKey(baseDir, fx, fz);
+    const now = Date.now();
+    const hit = COL_CACHE.get(key);
+    if (hit && now - hit.at <= ttlMs) return hit.rows;
+    const rows = columnSurfaces(baseDir, fx, fz);
+    // 缓存是加速，不是真相：条目超上限就整体丢弃（丢光只慢一次，不会无界增长）
+    if (COL_CACHE.size >= COLUMN_CACHE_MAX) COL_CACHE.clear();
+    COL_CACHE.set(key, { at: now, rows });
+    return rows;
+}
+
+/** 清空列缓存（测试/换库用）。 */
+export function clearColumnCache() {
+    COL_CACHE.clear();
 }
 
 /**
@@ -549,6 +918,153 @@ export function boxSurfaces(baseDir, x0, z0, x1, z1, yMin = Y_MIN, yMax = Y_MAX)
         Math.floor(Math.min(z0, z1)), Math.floor(Math.max(z0, z1)),
         yMin, yMax);
     return rows;
+}
+
+// ★ R11 PERF-03 的一条**否定结论**（记在这里，免得下一个人再试一遍）：
+//   试过把 plan3D / terrain_view 的面集装载从 `.all()` 换成 `StatementSync.iterate()`
+//   （逐行回调，不物化整张行对象数组）。实测**慢约 2 倍**（19016 行：17.9ms vs 11.1ms），
+//   因为迭代器每行都要走一次 JS 迭代协议并分配一个行对象，而 `.all()` 是原生批量装配。
+//   这两个函数是"每轮/每次感知都要跑"的热路径，主线程占用优先 ⇒ **不采用 iterate**，
+//   实测数据见 docs/audit-r11/fix-terrain-perf.md §4。
+
+/** 把一组盒子参数夹成整数闭区间（surfExtent / surfGrid 共用，口径必须一致）。 */
+function boxArgs(opts = {}) {
+    const fx = [opts.x0 ?? -30000, opts.x1 ?? 30000].map((v) => Math.floor(Number(v) || 0));
+    const fz = [opts.z0 ?? -30000, opts.z1 ?? 30000].map((v) => Math.floor(Number(v) || 0));
+    return {
+        xMin: Math.min(fx[0], fx[1]), xMax: Math.max(fx[0], fx[1]),
+        zMin: Math.min(fz[0], fz[1]), zMax: Math.max(fz[0], fz[1]),
+        yMin: Math.floor(opts.yMin ?? Y_MIN), yMax: Math.floor(opts.yMax ?? Y_MAX),
+    };
+}
+
+/**
+ * 盒子内地形的 bbox 与行数 —— **一次 SQL 聚合**，不物化任何行。
+ *
+ * 为什么单独暴露：调用方（面板地形接口）要先知道"这次有多大"再决定
+ * 传不传、用什么 LOD；这跟"把行读出来再算 min/max"是两件事。
+ *
+ * @param {string} baseDir
+ * @param {{x0?:number,z0?:number,x1?:number,z1?:number,yMin?:number,yMax?:number}} opts
+ * @returns {{count:number, x0?:number,x1?:number,z0?:number,z1?:number,y0?:number,y1?:number}}
+ */
+export function surfExtent(baseDir, opts = {}) {
+    return extentOf(stmts(dbFor(baseDir)), boxArgs(opts));
+}
+
+/** surfExtent 的实现体（surfGrid 复用，避免把已夹好的区间再夹一次）。 */
+function extentOf(st, b) {
+    const r = st.boxExtent.get(b.xMin, b.xMax, b.zMin, b.zMax, b.yMin, b.yMax);
+    const n = Number(r?.n ?? 0);
+    if (!n) return { count: 0 };
+    return { count: n, x0: r.x0, x1: r.x1, z0: r.z0, z1: r.z1, y0: r.y0, y1: r.y1 };
+}
+
+/**
+ * 把盒子内的 surf 面**一次遍历**写成定长整型数组（面板"加载地形"的唯一读路径）。
+ *
+ * ═══════════════════════════════════════════════════════════════════
+ * 为什么必须重写（R11 PERF-01，实测结论）：
+ *   旧路径 = `boxSurfaces()`（`box.all()` 把命中行全物化成 JS 对象，
+ *   `mode=full` 时等于全表，~100B/行）+ **三次遍历**（①算 bbox ②LOD 过滤 ③填数组）
+ *   + base64 放大 1.33 倍 ⇒ 峰值约原始行数据的 3~4 倍，且整段跑在 agent 主线程，
+ *   点一次"加载"就可能心跳超时 → 断线重连。
+ *
+ * 现在的口径：
+ *   1. bbox / 行数交给 SQL 聚合（`boxExtent`）；
+ *   2. LOD 在 SQL 里过滤（`boxKept` 给出**精确**行数，一次分配，无扩容拷贝）；
+ *   3. 按 (x,z,y) 主键**分页边读边写**（每页固定行数，页间 `setImmediate` 让出事件循环）；
+ *   4. 行数超过 `maxRows` 就自动抬 LOD（≤8），抬到头还超就**明确拒绝**并给出原因。
+ *
+ * 返回的 `pos`/`types` 是 typed array，调用方自己决定怎么传（base64 / 二进制）。
+ * 坐标一律是**相对 bbox 原点**的整型偏移（与原实现逐字节等价），`origin` 给绝对值。
+ *
+ * @param {string} baseDir
+ * @param {{x0?:number,z0?:number,x1?:number,z1?:number,yMin?:number,yMax?:number,
+ *          lod?:number,maxRows?:number}} opts
+ * @returns {Promise<{ok:true,bbox:{x0:number,x1:number,z0:number,z1:number,y0:number,y1:number},
+ *   origin:number[],dtype:'int16'|'int32',count:number,lod:number,lodEscalated:boolean,
+ *   pos:Int16Array|Int32Array,types:Uint8Array}
+ *   | {ok:false,reason:string,count?:number}>}
+ */
+export async function surfGrid(baseDir, opts = {}) {
+    const b = boxArgs(opts);
+    const db = dbFor(baseDir);
+    const st = stmts(db);
+
+    const ext = extentOf(st, b);
+    if (!ext.count) return { ok: false, reason: 'no_terrain_data', count: 0 };
+
+    // bbox 用**全量行**算（不受 LOD 影响），保证加 LOD 后取景范围不跳
+    const bbox = { x0: ext.x0, x1: ext.x1, z0: ext.z0, z1: ext.z1, y0: ext.y0, y1: ext.y1 };
+    // 坐标跨度决定整型宽度（跨度过 int16 会溢出）
+    const spanMax = Math.max(bbox.x1 - bbox.x0, bbox.z1 - bbox.z0, bbox.y1 - bbox.y0);
+    const dtype = spanMax < 32760 ? 'int16' : 'int32';
+
+    const maxRows = Math.max(1, Math.floor(opts.maxRows ?? SURF_GRID_MAX_ROWS));
+    const wantLod = Math.min(Math.max(Math.floor(Number(opts.lod)) || 1, 1), 8);
+
+    // LOD 过滤后的精确行数；超上限就抬 LOD（抬到 8 还超就拒绝，别把主线程拖死）
+    const keptCount = (lod) => Number(st.boxKept.get(
+        b.xMin, b.xMax, b.zMin, b.zMax, b.yMin, b.yMax,
+        bbox.x0, lod, bbox.z0, lod)?.n ?? 0);
+    let lod = wantLod;
+    // ★ 分配策略（为什么不是"永远先精确计数"）：
+    //   LOD ≥ 1 时"保留行数"**永不超过总行数**，所以 `total <= maxRows` 时
+    //   直接用总行数当上界分配一定安全 —— 省掉一次全表级 COUNT（36 万行实测 ~1/3 耗时）。
+    //   只有"总行数超上限"才需要逐个 LOD 试算；那时反正要抬 LOD，多一次聚合是应该的。
+    let n;
+    let exact = false;
+    if (ext.count <= maxRows) {
+        n = ext.count;                       // 上界（填完再用 subarray 截断）
+    } else {
+        n = keptCount(lod);
+        while (n > maxRows && lod < 8) {
+            lod += 1;
+            n = keptCount(lod);
+        }
+        if (n > maxRows) {
+            return {
+                ok: false, count: n,
+                reason: `地形数据过大：${n} 个面超过单次上限 ${maxRows}（LOD 已抬到 ${lod}）。请缩小半径。`,
+            };
+        }
+        exact = true;
+    }
+
+    const rawPos = dtype === 'int16' ? new Int16Array(n * 3) : new Int32Array(n * 3);
+    const rawTypes = new Uint8Array(n);
+    const bx0 = bbox.x0, by0 = bbox.y0, bz0 = bbox.z0;
+    // 切片宽度：让"每片物化的行数"≈ SURF_PAGE_ROWS。
+    // 密度用"平均每列几个 y 面"估（total / 列数），估偏也只是物化多一点，不会错。
+    const zCols = Math.max(1, bbox.z1 - bbox.z0 + 1);
+    const avgY = Math.max(1, n / (Math.max(1, bbox.x1 - bbox.x0 + 1) * zCols));
+    const sliceW = Math.max(1, Math.min(1024, Math.floor(SURF_PAGE_ROWS / (avgY * zCols)) || 1));
+    let i = 0;
+    for (let xs = bx0; xs <= bbox.x1 && i < n; xs += sliceW) {
+        const xe = Math.min(bbox.x1, xs + sliceW - 1);
+        const rows = st.boxPage.all(xs, xe, bz0, bbox.z1, by0, bbox.y1);
+        for (const r of rows) {
+            // LOD 只按 (x,z) 取样，保留该列**所有** y —— 垂直细节不能丢
+            if ((r.x - bx0) % lod !== 0 || (r.z - bz0) % lod !== 0) continue;
+            if (i >= n) break;      // 上界分配时这里就是真正的上限（防越界）
+            rawPos[i * 3] = r.x - bx0;
+            rawPos[i * 3 + 1] = r.y - by0;
+            rawPos[i * 3 + 2] = r.z - bz0;
+            rawTypes[i] = r.t;
+            i += 1;
+        }
+        // ★ 每片让出一次事件循环：这是 agent 主线程，心跳 / 1 Hz 状态不能被按住
+        await new Promise((resolve) => { setImmediate(resolve); });
+    }
+
+    return {
+        ok: true, bbox, origin: [bx0, by0, bz0], dtype,
+        count: i, lod, lodEscalated: lod !== wantLod, sliceW,
+        // 上界分配时把尾巴截掉（subarray 不拷贝，byteOffset/byteLength 仍对得上）
+        pos: exact ? rawPos : rawPos.subarray(0, i * 3),
+        types: exact ? rawTypes : rawTypes.subarray(0, i),
+    };
 }
 
 /** 某格有没有表面记录（= 那个位置有可站立面）。 */
@@ -587,13 +1103,11 @@ export function saveSurfaces(baseDir, cells, opts = {}) {
     try {
         for (const c of cells) {
             s.ins.run(c.x, c.z, c.y, c.t);
-            const k = `${Math.floor(c.x / 16)},${Math.floor(c.z / 16)}`;
+            invalidateColumnCache(baseDir, c.x, c.z);   // PERF-04：写过的列要精确失效
+            const k = colKey(Math.floor(c.x / 16), Math.floor(c.z / 16));
             touched.set(k, (touched.get(k) ?? 0) + 1);
         }
-        for (const [k, n] of touched) {
-            const [pcx, pcz] = k.split(',').map(Number);
-            s.regChunk.run(pcx, pcz, pcx * 16, pcz * 16, pcx * 16 + 15, pcz * 16 + 15, n, Date.now());
-        }
+        registerChunks(s, touched, Date.now());
         db.exec('COMMIT');
     } catch (e) {
         try { db.exec('ROLLBACK'); } catch { /* ignore */ }
@@ -611,6 +1125,10 @@ export function clearChunk(baseDir, cx, cz) {
     db.prepare('DELETE FROM surf WHERE x BETWEEN ? AND ? AND z BETWEEN ? AND ?')
         .run(cx * 16, cx * 16 + 15, cz * 16, cz * 16 + 15);
     db.prepare('DELETE FROM chunk_index WHERE cx = ? AND cz = ?').run(cx, cz);
+    // PERF-04：整块删除 ⇒ 这一块里 256 列的缓存全部失效
+    for (let x = cx * 16; x < cx * 16 + 16; x++) {
+        for (let z = cz * 16; z < cz * 16 + 16; z++) invalidateColumnCache(baseDir, x, z);
+    }
 }
 
 /**
@@ -627,6 +1145,7 @@ export function clearChunk(baseDir, cx, cz) {
 export function recordFail(baseDir, x, y, z, opts = {}) {
     const db = dbFor(baseDir);
     stmts(db).failIns.run(Math.floor(x), Math.floor(z), Math.floor(y), opts.now ?? Date.now());
+    invalidateFailCache(baseDir);     // PERF-03：刚记下的失败点下一轮必须看得见
 }
 
 /**
@@ -641,6 +1160,22 @@ export function recordFail(baseDir, x, y, z, opts = {}) {
 export function readFails(baseDir, opts = {}) {
     const ttlMs = opts.ttlMs ?? 10 * 60 * 1000;
     const now = opts.now ?? Date.now();
+    const key = String(baseDir);
+    // ★ R11 PERF-03：短 TTL 缓存。
+    //
+    // 规划**每轮**都 readFails；walkTo 一轮可能只花 100ms，而 10 分钟 TTL 意味着
+    // 这一秒内同一份结果会被读几十次（每次一条 SQL + 一组行对象）。
+    // 缓存 3 秒：跨越"规划 + 执行 10 步"的那一两轮，命中率最高而新鲜度影响最小。
+    //
+    // 什么时候**不**缓存：调用方显式给了 `now`（测试/回放要对时间点精确），
+    // 或显式 `cacheTtlMs: 0`。写入侧（recordFail/clearFail/pruneFails）会失效缓存，
+    // 所以"刚记下的失败点下一轮一定看得见"。
+    const cacheTtlMs = Number.isFinite(opts.cacheTtlMs) ? Number(opts.cacheTtlMs) : FAIL_READ_CACHE_MS;
+    const useCache = cacheTtlMs > 0 && opts.now === undefined;
+    if (useCache) {
+        const hit = FAIL_CACHE.get(key);
+        if (hit && hit.ttlMs === ttlMs && now - hit.at <= cacheTtlMs) return hit.map;
+    }
     const db = dbFor(baseDir);
     // TTL 在 SQL 里过滤（走 idx_fail_last_at），不再整表捞出来在内存里筛
     const rows = stmts(db).failLive.all(now - ttlMs);
@@ -649,7 +1184,45 @@ export function readFails(baseDir, opts = {}) {
         if (now - r.last_at > ttlMs) continue;   // 双保险：时钟漂移时仍以内存判断为准
         out.set(`${r.x},${r.y},${r.z}`, r.hits);
     }
+    if (useCache) FAIL_CACHE.set(key, { at: now, ttlMs, map: out });
     return out;
+}
+
+/** fail 读取结果缓存（PERF-03）：`dir` -> { at, ttlMs, map }。 */
+const FAIL_CACHE = new Map();
+
+/**
+ * 失效 fail 读取缓存。
+ *
+ * 不传 baseDir = 全部失效（测试清场用）。任何写 fail 表的地方都必须调它，
+ * 否则会出现"刚记的失败点规划看不见"（下一轮又给同一条路 → 原地循环）。
+ */
+export function invalidateFailCache(baseDir) {
+    if (baseDir === undefined) FAIL_CACHE.clear();
+    else FAIL_CACHE.delete(String(baseDir));
+}
+
+/**
+ * 读一个盒子内的失败记忆（面板诊断可视化用）—— **SQL 端过滤 + LIMIT**。
+ *
+ * ★ R11 PERF-05：原来面板侧写的是 `readFails(dir, { ttlMs: Infinity })`，
+ *   也就是"把整张 fail 表读进内存拼成 Map，再线性扫到 3000 条为止"。
+ *   fail 表只增不清时，每刷新一次地图就是一次 O(全表)——**先全表再截断是纯浪费**。
+ *   这里把 TTL / bbox / LIMIT 全交给 SQL（走 idx_fail_last_at），
+ *   并且 TTL 是**有限值**（诊断要看历史，但"历史"不该等于"永远"）。
+ *
+ * @param {string} baseDir
+ * @param {{x0?:number,z0?:number,x1?:number,z1?:number,ttlMs?:number,limit?:number,now?:number}} opts
+ * @returns {Array<{x:number,y:number,z:number,hits:number}>}
+ */
+export function readFailsInBox(baseDir, opts = {}) {
+    const ttlMs = opts.ttlMs ?? 30 * 60 * 1000;
+    const now = opts.now ?? Date.now();
+    const limit = Math.max(1, Math.min(Math.floor(Number(opts.limit) || FAIL_BOX_LIMIT), FAIL_BOX_LIMIT));
+    const b = boxArgs(opts);
+    const db = dbFor(baseDir);
+    const rows = stmts(db).failBox.all(now - ttlMs, b.xMin, b.xMax, b.zMin, b.zMax, limit);
+    return rows.map((r) => ({ x: r.x, y: r.y, z: r.z, hits: r.hits || 1 }));
 }
 
 /**
@@ -678,6 +1251,7 @@ export function forgetSurface(baseDir, x, y, z) {
         const db = dbFor(baseDir);
         const fx = Math.floor(x), fy = Math.floor(y), fz = Math.floor(z);
         const r = db.prepare('DELETE FROM surf WHERE x = ? AND z = ? AND y = ?').run(fx, fz, fy);
+        invalidateColumnCache(baseDir, fx, fz);   // PERF-04：这一列变了
         return Number(r?.changes ?? 0);
     } catch {
         return 0;      // 更新失败不许把挖矿本身带崩
@@ -690,6 +1264,7 @@ export function noteDugSurface(baseDir, x, y, z, t) {
         const db = dbFor(baseDir);
         const fx = Math.floor(x), fy = Math.floor(y), fz = Math.floor(z);
         db.prepare('DELETE FROM surf WHERE x = ? AND z = ? AND y >= ?').run(fx, fz, fy);
+        invalidateColumnCache(baseDir, fx, fz);   // PERF-04：这一列变了
         if (Number.isFinite(t)) {
             db.prepare('INSERT OR REPLACE INTO surf (x, z, y, t) VALUES (?, ?, ?, ?)')
                 .run(fx, fz, fy - 1, t);
@@ -704,20 +1279,79 @@ export function noteDugSurface(baseDir, x, y, z, t) {
  * 为什么需要显式清理：TTL 只在**读**的时候过滤，行本身一直在表里，
  * 表越大 `failLive` 的扫描代价越高。规划每轮都会 readFails，所以定期删一次。
  *
+ * ★ R11 PERF-05：加**行数上限**兜底（`maxRows`，默认 `FAIL_MAX_ROWS`）。
+ *   只靠 TTL 不够 —— 短时间内大量规划失败会把表顶到几十万行（TTL 之内的行不删），
+ *   而 TTL 是"时间"不是"体量"。超过上限就按 `last_at` 淘汰最旧的。
+ *   （这条兜底是"任何单点忘了 prune 也不会回到无界"的最后一道网。）
+ *
  * @param {string} baseDir
- * @param {{ttlMs?:number, now?:number}} opts
+ * @param {{ttlMs?:number, now?:number, maxRows?:number}} opts
  * @returns {number} 删掉的行数
  */
 export function pruneFails(baseDir, opts = {}) {
     const ttlMs = opts.ttlMs ?? 10 * 60 * 1000;
     const now = opts.now ?? Date.now();
     const db = dbFor(baseDir);
-    const r = stmts(db).failPrune.run(now - ttlMs);
-    return Number(r?.changes ?? 0);
+    const st = stmts(db);
+    let removed = Number(st.failPrune.run(now - ttlMs)?.changes ?? 0);
+    const maxRows = Math.max(1, Math.floor(Number(opts.maxRows) || FAIL_MAX_ROWS));
+    try {
+        const total = Number(st.failCount.get()?.n ?? 0);
+        if (total > maxRows) {
+            removed += Number(st.failTrim.run(maxRows)?.changes ?? 0);
+        }
+    } catch { /* 兜底清理失败不影响主流程 */ }
+    if (removed > 0) invalidateFailCache(baseDir);   // PERF-03：删过就必须让缓存失效
+    return removed;
+}
+
+/**
+ * 起一个**定期清 fail 表**的定时器 —— 这才是 `pruneFails` 的**生产接线**。
+ *
+ * ★ R11 PERF-05（这门禁盲区值得记下来）：
+ *   `pruneFails` 早就写好、也有单测（`PASS pruneFails 删除过期行`），
+ *   但**生产代码零调用者** ⇒ fail 表只增不清，`terrain3d.db` 随运行时长单调膨胀。
+ *   单测覆盖的是"函数对不对"，不覆盖"有没有接线"——所以这里必须有个真实调用点。
+ *
+ * 口径：
+ *   · `everyMs` 默认 5 分钟（不是每秒：清理是维护动作，不是热路径）；
+ *   · 定时器 **unref**，绝不阻止进程退出（与 `board_server` 的清理器同一口径）；
+ *   · `baseDirOrGetter` 允许传函数：bot 还没就绪时返回 null 即跳过这一轮。
+ *
+ * @param {string|(() => (string|null|undefined))} baseDirOrGetter
+ * @param {{everyMs?:number, ttlMs?:number, maxRows?:number, quiet?:boolean}} opts
+ * @returns {() => void} 停止函数（幂等）
+ */
+export function startFailPruner(baseDirOrGetter, opts = {}) {
+    const everyMs = Math.max(1000, Math.floor(Number(opts.everyMs) || 5 * 60 * 1000));
+    const ttlMs = Math.floor(Number(opts.ttlMs) || 10 * 60 * 1000);
+    const maxRows = Math.max(1, Math.floor(Number(opts.maxRows) || FAIL_MAX_ROWS));
+    const tick = () => {
+        try {
+            const dir = typeof baseDirOrGetter === 'function' ? baseDirOrGetter() : baseDirOrGetter;
+            if (!dir) return;                       // bot 还没就绪：这一轮跳过
+            const removed = pruneFails(dir, { ttlMs, maxRows });
+            if (removed > 0 && !opts.quiet) {
+                console.log(`[terrain3d] 定期清理失败记忆：删除 ${removed} 行`);
+            }
+        } catch (e) {
+            // 清理失败绝不许把 agent 带崩（与 forgetSurface / noteDugSurface 同一口径）
+            console.warn(`[terrain3d] 定期清理失败记忆出错（已隔离）：${String(e?.message ?? e)}`);
+        }
+    };
+    const timer = setInterval(tick, everyMs);
+    try { timer.unref?.(); } catch { /* 没有 unref 就算了 */ }
+    let stopped = false;
+    return () => {
+        if (stopped) return;
+        stopped = true;
+        try { clearInterval(timer); } catch { /* 已停 */ }
+    };
 }
 
 /** 清掉一条失败记忆（成功走到之后调用，避免误封锁）。 */
 export function clearFail(baseDir, x, y, z) {
     const db = dbFor(baseDir);
     stmts(db).failClear.run(Math.floor(x), Math.floor(z), Math.floor(y));
+    invalidateFailCache(baseDir);
 }

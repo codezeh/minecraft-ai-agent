@@ -312,7 +312,46 @@ export function rejectedSettingKeys(settings) {
 }
 
 /**
+ * ★ R11 SEC-08：`minecraft_version` 的**唯一格式真相**。
+ *
+ * 为什么需要（`docs/audit-r11/security.md` SEC-08）：
+ *   `minecraft_version` 在运行期白名单里（面板可改），它的值会**直接流进第三方库
+ *   `minecraft-assets` 的版本解析**（`mindserver.js:2185` 作为 `candidates` 首选）。
+ *   那条路径没有任何格式约束，于是"面板输入 → 第三方库内部路径/数据查找"之间缺一道闸。
+ *   影响面是有限的（只有面板凭据能改；`itemName` 已白名单；异常被吞），但
+ *   "第三方库内部怎么用这个字符串不可控 + 静默失败"本身就是该堵的口子。
+ *
+ * 口径：`1` / `1.21` / `1.21.8` 这类**纯数字点分版本**，或字面量 `'auto'`（"让服务端自己探"）。
+ * 长度上限由正则本身给（每段 1~2 位）—— 版本号没有 3 位段。
+ *
+ * 这是**唯一**实现：`auth_gate.sanitizeAgentSettings` 与 `mindserver` 的 assets 解析
+ * 都用它，两边不会漂移。
+ */
+export const MC_VERSION_RE = /^\d{1,2}\.\d{1,2}(\.\d{1,2})?$/;
+
+/**
+ * 这个 `minecraft_version` 值能不能用？
+ * - `'auto'`：可以（语义是"不指定，让服务端探"）；
+ * - 空/`undefined`/非字符串：不可以（调用方按"没指定"处理）；
+ * - 其余必须命中 `MC_VERSION_RE`。
+ * @param {any} v
+ * @returns {boolean}
+ */
+export function isUsableMinecraftVersion(v) {
+    if (typeof v !== 'string') return false;
+    const s = v.trim();
+    if (s === 'auto') return true;
+    return MC_VERSION_RE.test(s);
+}
+
+/**
  * 按白名单过滤一份 `set-agent-settings` 载荷。
+ *
+ * ★ R11 SEC-08：`minecraft_version` 在白名单里，但**值**要过格式闸 ——
+ *   非法值按"丢弃"处理（与白名单外的键同一条 `dropped` 路径），调用方会打一条告警。
+ *   注意：这里**不改** `rejectedSettingKeys` 的口径（那一条只判键名），
+ *   值级过滤只发生在下面这一处，避免"同一个键在两处被两套规则判"。
+ *
  * @param {object} settings 客户端发来的设置
  * @returns {{settings: object, dropped: string[]}}
  */
@@ -321,8 +360,13 @@ export function sanitizeAgentSettings(settings) {
     const dropped = [];
     if (!settings || typeof settings !== 'object') return { settings: out, dropped };
     for (const [k, v] of Object.entries(settings)) {
-        if (SAFE_RUNTIME_SETTINGS.includes(k)) out[k] = v;
-        else dropped.push(k);
+        if (!SAFE_RUNTIME_SETTINGS.includes(k)) { dropped.push(k); continue; }
+        // ★ SEC-08：值级格式闸（只对 minecraft_version）
+        if (k === 'minecraft_version' && !isUsableMinecraftVersion(v)) {
+            dropped.push(k);
+            continue;
+        }
+        out[k] = v;
     }
     return { settings: out, dropped };
 }

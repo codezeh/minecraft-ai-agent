@@ -82,3 +82,81 @@ export const INSECURE_CODING_VALUES = Object.freeze({
     enable: ENABLE_VALUES,
     disable: DISABLE_VALUES,
 });
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★ R11 CORE-04（2026-11-15）：环境变量覆盖**必须转类型**
+//
+// 缺陷原貌（`main.js:42-75`）：一律裸赋值 `settings.max_messages = process.env.MAX_MESSAGES`。
+// 于是在 shell 里 `MAX_MESSAGES=50` 拿到的是**字符串 "50"**：
+//   · `history.js` 的 `Number.isFinite("50")` 为 false ⇒ **静默回退 30**
+//     （"我明明调了 100"却看不到效果，日志里一个字都没有）；
+//   · `LOG_ALL=false` / `=0` / `=no` 全是**非空字符串 = truthy** ⇒ 反而**打开**全量 prompt 落盘
+//     （玩家聊天原文、记忆摘要、模型输出全进 logs/ —— 本仓历史上就因日志泄露出过事故）。
+//
+// 这里放的是**纯函数**：`main.js` 是入口、import 即执行、没法单测；抽出来后
+// `tools/r11_core04_env_types_unit.mjs` 可以逐值断言（与 `parseInsecureCoding` 同一套路）。
+//
+// 为什么写在 env_flags.js 而不是新开一个文件：CORE-04 的报告修法原话就是
+//   「布尔解析**直接复用** `utils/env_flags.js` 里已修好的白名单实现」——
+//   同一个坑已经踩过一次并修好，别在第二处再发明一套。
+// ═══════════════════════════════════════════════════════════════════════════
+
+/**
+ * 把环境变量解析成布尔（**白名单**：只认 1/true/yes/on）。
+ *
+ * @param {unknown} raw 环境变量原文
+ * @param {boolean} fallback 未设置/无法识别时的返回值
+ * @returns {boolean}
+ */
+export function toBool(raw, fallback = false) {
+    if (raw === undefined || raw === null) return fallback;
+    const norm = String(raw).trim().toLowerCase();
+    if (norm === '') return fallback;
+    if (ENABLE_VALUES.includes(norm)) return true;
+    if (DISABLE_VALUES.includes(norm)) return false;
+    // 未知值（拼错/乱写）⇒ 保持原值，不猜。CORE-04 要的正是"不把 junk 当 true"。
+    return fallback;
+}
+
+/**
+ * 把环境变量解析成整数，并夹在 `[min, max]` 内。
+ *
+ * @param {unknown} raw 环境变量原文
+ * @param {number} fallback 未设置/无法识别时的返回值
+ * @param {number} [min] 下界（含）
+ * @param {number} [max] 上界（含）
+ * @returns {number}
+ */
+export function toInt(raw, fallback, min = Number.NEGATIVE_INFINITY, max = Number.POSITIVE_INFINITY) {
+    if (raw === undefined || raw === null) return fallback;
+    const text = String(raw).trim();
+    if (text === '') return fallback;
+    const n = Number(text);
+    // 明确拒绝非整数与 NaN：`Number('50abc')` 是 NaN，`Number('1.5')` 不是整数 —— 都不接受。
+    if (!Number.isFinite(n) || !Number.isInteger(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+}
+
+/**
+ * 解析一个 JSON 环境变量（数组或对象），失败时给出**点名变量**的告警而不抛。
+ *
+ * 为什么要有：`main.js` 原来对 `PROFILES` / `BLOCKED_ACTIONS` 直接
+ * `JSON.parse(process.env.X)`（且 `PROFILES` 解析了**两次**）—— 写错一个字符就是
+ * 模块顶层 `SyntaxError`，用户看到的是一段堆栈而不是"PROFILES 这个环境变量写错了"。
+ *
+ * @param {unknown} raw 环境变量原文
+ * @param {*} fallback 未设置/解析失败时的返回值
+ * @param {string} varName 变量名（只用于告警文案）
+ * @returns {{value: *, ok: boolean, error?: Error}}
+ */
+export function parseJsonEnv(raw, fallback, varName = 'ENV') {
+    if (raw === undefined || raw === null || String(raw).trim() === '') {
+        return { value: fallback, ok: true };
+    }
+    try {
+        return { value: JSON.parse(String(raw)), ok: true };
+    } catch (e) {
+        console.warn(`[配置] 环境变量 ${varName} 不是合法 JSON，已忽略本次覆盖：${e?.message ?? e}`);
+        return { value: fallback, ok: false, error: e };
+    }
+}

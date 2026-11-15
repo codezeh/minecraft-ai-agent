@@ -131,9 +131,16 @@ const bytesDir = (dir) => (fs.existsSync(dir) ? fs.readdirSync(dir) : []);
             && !/\bawait\b/.test(line));
     check('★ ② agent.js 里没有「裸 this.history.save();」（fire-and-forget 未接住）',
         naked.length === 0, naked.map((x) => `L${x.no}`).join(','));
-    check('② agent.js 提供 saveMemoryQuietly()（唯一的 fire-and-forget 入口）',
-        /saveMemoryQuietly\s*\(\s*\)\s*\{/.test(src) && (src.match(/this\.saveMemoryQuietly\(\)/g) || []).length >= 3,
-        `→ 调用点 ${(src.match(/this\.saveMemoryQuietly\(\)/g) || []).length} 个`);
+    // ★ R11 PERF-08：落盘入口现在有两个、各管一段，都必须接住（不许裸调 history.save）：
+    //   · `saveMemoryQuietly()`：常规路径，走 500ms 合并窗口（fire-and-forget）；
+    //   · `flushMemoryNow()`：清场路径（cleanKill），**同步立即写** —— 否则
+    //     `process.exit()` 之后合并窗口里的最后一次记忆会丢。
+    //   所以计数口径从"saveMemoryQuietly ≥3"改成"两个入口合计 ≥3"。
+    const entryCalls = (src.match(/this\.(saveMemoryQuietly|flushMemoryNow)\(\)/g) || []).length;
+    check('② agent.js 提供 saveMemoryQuietly()/flushMemoryNow() 两个落盘入口（都不裸调 history.save）',
+        /saveMemoryQuietly\s*\(\s*\)\s*\{/.test(src) && /flushMemoryNow\s*\(\s*\)\s*\{/.test(src)
+        && entryCalls >= 3,
+        `→ 入口调用点 ${entryCalls} 个`);
 
     // 运行期：saveMemoryQuietly 本身不许抛（bot.chat/history 半坏时也一样）
     const agentSrc = readSrc('agent', 'agent.js');

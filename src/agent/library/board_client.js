@@ -35,6 +35,16 @@ import { normalizeReportedItems, attemptSeqOfJob, normalizeClaimKeys } from './b
 export const ACK_TIMEOUT_MS = 5000;
 
 /**
+ * ★ R11 PERF-09：`_dirty`（"字段可能不全"的 jobId 集合）的**行数上限**。
+ *
+ * 为什么必须有个数字：这个集合原来只写不读不清，理论上限是"历史上出现过的
+ * 全部 job id"（`jobs` 表从不删除，只改状态）—— 这就是审计说的"进程内无界增长"。
+ * 512 远大于任何一次 refresh 能拉回来的单量（服务端默认 LIMIT 窗口），
+ * 超过它说明"漏了很多推送"，此时丢标记是安全的（读路径仍以 ack 为准）。
+ */
+export const DIRTY_MAX = 512;
+
+/**
  * ★ A5-8：**"这一拍不续租"** 的返回码。
  *
  * 为什么不走 `fail()`：`contract.js` 的 `CODES` 是一张**封闭词汇表**（任务单结果码另有
@@ -105,6 +115,25 @@ export class BoardClient {
          *   "同名机器人的新尝试"和"同一次尝试重复写入"。
          */
         this._attempts = new Map();
+        /**
+         * ★ R11 PERF-09：**"字段可能不全"的标记集**（jobId 集合）。
+         *
+         * `board:changed` 推送只带 id/state/priority，`_onChanged` 用它先把状态更新上
+         * （控制层判状态够用），但整张单的字段要靠 `refresh()` / `getAsync()` 补齐 ——
+         * 补齐之前这些 id 记在这里。
+         *
+         * 修之前的问题：这个集合**只写不读不清**（全仓仅 2 处赋值，无读无清），
+         * 于是它就是个纯增长的死集合。现在：
+         *   · **消费侧真的存在**：`refresh()` 拉到某张单的完整字段 → 删该 id；
+         *     `getAsync(id)` 成功 → 删该 id；
+         *   · **上限兜底**：超过 `DIRTY_MAX` 就丢最早的那批标记（见 _onChanged）。
+         *
+         * 为什么选择"实现消费侧"而不是"删掉字段"：这个集合表达的是
+         * **"镜像里这张单的字段不全"** 这件事，控制层有机会据此决定要不要 `getAsync`。
+         * 删字段等于把这个信息彻底丢掉（镜像看起来总是完整的 —— 那才是更危险的错），
+         * 而实现消费侧的成本只有两行。
+         */
+        this._dirty = new Set();
         this._connected = false;
         this._autoClaim = true;
         /**
@@ -206,10 +235,20 @@ export class BoardClient {
     /** `board:changed` → 只更新那一张（不做全量拉取，免得每条推送都打一次库）。 */
     _onChanged(payload) {
         const id = payload?.id;
-        if (id == null) { this.refresh(); return; }
-        // 推送只带 id/state/priority，字段不全 → 标脏，等下次 list/get 再拉
-        this._dirty = this._dirty ?? new Set();
+        if (id == null) { void this.refresh(); return; }
+        // 推送只带 id/state/priority，字段不全 → 标脏，等下次 refresh/getAsync 再拉
         this._dirty.add(id);
+        // ★ PERF-09：脏集**不能无界**。超上限就丢最早的那批标记 ——
+        //   丢掉只意味着"这几张单不再被标记为字段不全"，读路径仍以服务端 ack 为准，
+        //   而原来的写法是"只增不减"（进程内无界增长）。
+        if (this._dirty.size > DIRTY_MAX) {
+            const over = this._dirty.size - DIRTY_MAX;
+            const it = this._dirty.values();
+            for (let i = 0; i < over; i++) {
+                const v = it.next().value;
+                this._dirty.delete(v);
+            }
+        }
         const cur = this._byId.get(id);
         if (cur) {
             // 先用推送里的字段更新（够控制层判状态），完整字段靠 getAsync 补
@@ -466,7 +505,12 @@ export class BoardClient {
         if (!r.ok) return r;
         const jobs = r.data?.jobs ?? [];
         for (const job of jobs) {
-            if (job?.id) { this._byId.set(job.id, job); }
+            if (job?.id) {
+                this._byId.set(job.id, job);
+                // ★ PERF-09：这就是 `_dirty` 的**消费侧** —— 这次拉回来的字段是完整的，
+                //   那些"字段可能不全"的标记就该消失了（原来这里什么都不做，标记只增不减）。
+                this._dirty.delete(job.id);
+            }
         }
         return r;
     }
@@ -484,7 +528,11 @@ export class BoardClient {
             return fail('NO_TARGET', `id 必须是字符串（收到 ${describeId(id)}）`, { idType: typeof id });
         }
         const r = await this._call('board:get', { id: key });
-        if (r.ok && r.data?.job) this._byId.set(r.data.job.id, r.data.job);
+        if (r.ok && r.data?.job) {
+            this._byId.set(r.data.job.id, r.data.job);
+            // ★ PERF-09：单张补齐即消费掉脏标记（与 refresh 的消费侧同一口径）
+            this._dirty.delete(r.data.job.id);
+        }
         return r;
     }
 

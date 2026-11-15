@@ -64,7 +64,10 @@ const codeOf = (path) => readFileSync(path, 'utf8')
     const breakIdx = guardIdx >= 0 ? code.indexOf('break;', guardIdx) : -1;
     // 会话分支里真正的"落库/回声"两处
     const convoHistoryIdx = code.indexOf('this.history.add(this.name, res);');
-    const routeIdx = code.indexOf('this.routeResponse(source, res);');
+    // ★ R11 CORE-14：这一行现在**必须**带 `{ internal: is_internal }`（内部回合改投给
+    //   last_sender），所以断言改成"以 `this.routeResponse(source, res` 开头"——
+    //   本用例要证的是"guard 排在落库/回声**之前**"，与调用点带不带 opts 无关。
+    const routeIdx = code.indexOf('this.routeResponse(source, res');
 
     const guardBeforeEffects = guardIdx > 0
         && breakIdx > guardIdx && breakIdx - guardIdx < 400

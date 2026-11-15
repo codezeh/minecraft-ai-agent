@@ -166,25 +166,59 @@ export function navCtxOwner() {
 /**
  * 拿"导航驱动权"。
  * @param {string|number} owner 驱动者标识（一般用 ctx.jobId；没有就用 'adhoc'）
+ * @param {number} waitMs 最多等多久（默认 NAV_LOCK_WAIT_MS）。**`0` = 不等**（不是"不许拿"）。
  * @returns {{release:Function}|null} null = 等超时
  */
 // ★ t66：导出给单测用 —— "同一时刻只有一个驱动者"是承重行为，必须能直接验
 //   （通过 goTo 验要搭真 bot，太重；闸本身是纯逻辑，直接测最准）。
 export async function acquireNav(owner, waitMs = NAV_LOCK_WAIT_MS) {
     const t0 = Date.now();
+    const grant = () => {
+        _navOwner = owner;
+        _navDepth += 1;
+        return {
+            release() {
+                _navDepth -= 1;
+                if (_navDepth <= 0) { _navDepth = 0; _navOwner = null; }
+            },
+        };
+    };
+    /**
+     * ★★ t29（R12）：**"有界等待"必须是真保证** —— 这是本函数唯一的公开契约
+     * （`null = 等超时`）。旧实现的三条判定顺序是「先发放、后判超时」：
+     *
+     *     if (锁空 || 同 owner) return 发放;      // ← 先判"能不能拿"
+     *     if (Date.now() - t0 >= waitMs) return null;  // ← 后判"超时"
+     *     await sleep(100);
+     *
+     * 于是只要持有者恰好在一次 100ms 轮询**醒来之前**释放，发放分支就先命中，
+     * 调用方在**超过自己声明的 waitMs 之后**才拿到锁（实测：`waitMs=50` 却 `waited≈100`）。
+     * 上层若按这个 waitMs 安排过 deadline（"等不到就去做别的"），拿到锁时已经晚了一步；
+     * 而且它只在并发切换点偶现 —— 属于最难查的一类。
+     *
+     * 现在分成三种情形，各自的口径写清：
+     *   ① **可重入**（`_navOwner === owner`）：同一 owner 不是"等待"，直接放行，
+     *      **不受期限约束**（它本来就没在等别人的锁）。
+     *   ② **锁是空的**：**首次尝试立刻拿**（`waitMs=0` 的语义是"不等"，不是"不许拿"）；
+     *      但**已经等过至少一个周期之后**（`waitedOnce`），必须先判期限再发放 ——
+     *      这一步就是本单修掉的那个 bug。
+     *   ③ **锁被别人占着**：到期就 `return null`（不假装拿到）。
+     *
+     * 轮询间隔仍是 100ms、默认等待仍是 `NAV_LOCK_WAIT_MS`（不动这两处：
+     * 改成 Promise 队列/事件唤醒是更大的重构，本轮不掺进来）。
+     */
+    let waitedOnce = false;
     while (true) {
-        if (_navOwner === null || _navOwner === owner) {
-            _navOwner = owner;
-            _navDepth += 1;
-            return {
-                release() {
-                    _navDepth -= 1;
-                    if (_navDepth <= 0) { _navDepth = 0; _navOwner = null; }
-                },
-            };
+        if (_navOwner === owner) return grant();          // ① 可重入：不受期限影响
+        if (_navOwner === null) {
+            // ② 锁空：首次尝试立刻拿；等过之后必须先判期限再发放
+            if (!waitedOnce || Date.now() - t0 < waitMs) return grant();
+            return null;
         }
+        // ③ 锁被占：到期就返回 null
         if (Date.now() - t0 >= waitMs) return null;
         await new Promise((r) => setTimeout(r, 100));
+        waitedOnce = true;
     }
 }
 

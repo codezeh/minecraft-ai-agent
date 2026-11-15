@@ -38,6 +38,148 @@ import { STATUS } from '../models/result.js';
 import { log, validateNameFormat, handleDisconnection } from './connection_handler.js';
 // 控制层（M2，07 §4 / §7）：死亡对任务单的处理
 import { onDeath } from './library/control.js';
+// ★ r12 / R3：回合上下文（精确区分"回合内嵌套"与"并发外部调用"，见下方 turnContext 的注释）
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+// ★★★ R11 CORE-02（2026-11-15）：agent 子进程的 **process 级兜底**（最后一道网）。
+//
+// 为什么必须有这一层：agent 子进程原来**没有任何** `unhandledRejection` /
+// `uncaughtException` 处理（全仓只有控制面 `mindserver.js:558-590` 装了），而 Node 24
+// 默认把未处理的拒绝当异常抛出 ⇒ **一次拒绝就带走整个 agent 进程**：玩家看到 bot
+// 反复上下线，日志里往往只剩一行 warning，最容易被误判成"网络问题"。
+//
+// 与逐点 catch 的分工（**两件不同的事，必须都做**）：
+//   · 逐点 catch（本文件的 `guardTurn()` / `conversation.js` 的 `_safeTurn()`）= 修根因，
+//     错误有归属、有上下文、消息不丢；
+//   · 这一层 = 网。它只保证"漏掉的那一次"不打死进程，并把完整栈留在日志里。
+//   只做兜底不做逐点 ⇒ 症状从"进程死"退化成"静默丢消息"，**更差**（core.md §2 明文）。
+//
+// 为什么装在 agent.js 的**模块求值期**：`process/init_agent.js` 的第一条 import 就是本文件，
+// 所以模块求值早于该子进程里的任何语句（含 `serverProxy.connect`）—— 这是 agent 子进程
+// 最早能挂钩子的位置。（不装进 init_agent.js 本身：那个文件不归本修复单，见产出文档的交接项。）
+//
+// 为什么还要加"只在本子进程里装"的判据：`tools/` 下十几个离线用例都
+// `import { Agent } from 'src/agent/agent.js'`。若在**测试进程**里也装，一次未处理拒绝
+// 就会从"测试崩（红）"变成"打行日志继续（绿）" ⇒ 门禁被这道网悄悄糊住。判据用**正向信号**
+// （入口脚本名）：`AgentProcess` 起子进程的命令是 `node <...>/init_agent.js -n <name> ...`
+// （`process/agent_process.js:141`）。需要强制开关时设 `AGENT_CRASH_GUARDS=1` / `=0`。
+const _agentGuardedProcs = new WeakSet();
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★ r12 / 加固 R3（verifier 在 t13/t21 复核里点名，2026-11-15）：
+//      **回合内禁止 `await handleMessage(...)`** —— 这条约束必须写下来，并且**可被检测**。
+//
+// 为什么会有这个坑：`handleMessage()` 把所有回合串到同一条 `_turnChain` 上
+// （CORE-08 的回合闸）。如果将来有人在**某一回合内部**写
+// ```js
+// await this.handleMessage('system', '…');   // ← 死锁！
+// ```
+// 那么内层回合会被排到 `_turnChain` 的**队尾**，而队头正是"正在等内层的这个回合"
+// ⇒ 外层等内层、内层等外层 ⇒ **同链自等死锁**（进程不死，但整只 bot 再也不动，
+// 心跳还在跑、面板还显示在线 —— 最难查的一种）。
+//
+// verifier 已核实**当前调用图没有自等**：`conversation.js` 的 4 处、`agent.js` 的两处、
+// `modes.js` 的那处都是**不 await** 的 `_safeTurn` / `guardTurn` / 裸调用；
+// `agent.js` 里唯一 `await this.handleMessage(...)` 在 `start()` 的初始化阶段、**不在回合内**。
+// 所以今天没有 bug —— 但**没有任何东西阻止将来有人这么写**。这里加的就是那道防线。
+//
+// 为什么用 `AsyncLocalStorage` 而不是一个计数器：计数器分不清
+//   「回合内嵌套调用」（危险，要报）
+// 与
+//   「别处的并发调用」（心跳/玩家聊天，完全正常，靠队列串行）。
+// 两者都会让 `_inTurn > 0`，用计数器会对**每一次正常并发**误报。
+// ALS 沿 async 调用链传播上下文，能精确回答"我这个调用是不是从**当前这个回合**里发出来的"。
+// 代价：每个回合一次 `run()`，微秒级，且只在回合入口。
+const turnContext = new AsyncLocalStorage();
+
+/**
+ * 严格模式：`AGENT_STRICT_TURN=1`（或 `NODE_ENV=development`）时，
+ * 回合内嵌套调用 `handleMessage` **直接抛**，便于测试期立刻暴露。
+ *
+ * 默认（生产）只记一条 error 日志、**不打断生产**：这是加固而不是改语义 ——
+ * 真出现嵌套时，宁可"日志里吵一句 + 行为退化"也不要让正在跑的 bot 当场炸掉。
+ */
+const STRICT_TURN = (() => {
+    const raw = String(process.env.AGENT_STRICT_TURN ?? '').trim().toLowerCase();
+    if (['1', 'true', 'yes', 'on'].includes(raw)) return true;
+    if (['0', 'false', 'no', 'off'].includes(raw)) return false;
+    return String(process.env.NODE_ENV ?? '').trim() === 'development';
+})();
+
+/** 供用例断言/打印：当前进程是否处于严格回合模式。 */
+export function isStrictTurnMode() {
+    return STRICT_TURN;
+}
+
+
+/**
+ * ★ R11 PERF-08：记忆落盘的**合并窗口**（毫秒）。
+ *
+ * 500ms 的理由：聊天密集时（≈1 msg/s）能把「每条消息一次 20KB 同步写」压到
+ * 「每半秒最多一次」，而人眼/模型侧完全看不出延迟；再长就会让"刚说的话没进记忆"
+ * 的窗口变得可观测（重启时丢更多）。`cleanKill()` 不走这个窗口（同步立即写）。
+ */
+const MEMORY_SAVE_DEBOUNCE_MS = 500;
+
+/**
+ * ★ R11 PERF-07：心跳连续失败多少拍后**主动停**（30 拍 × 300ms ≈ 9 秒）。
+ *
+ * 为什么需要：`runHeartbeatLoop` 原来没有退出条件（生产不传 shouldStop/maxIterations），
+ * 断线或 `bot.quit()` 之后 `update()` 每拍都抛、被 catch 吞掉后继续 ⇒
+ * **每 300ms 空转 + 3.3 行/秒刷日志（≈1.2 万行/小时）**，一直持续到有人手动杀进程。
+ * 9 秒足够覆盖"短暂抖动/一次重连"，又不至于把日志刷爆。
+ */
+const HEARTBEAT_MAX_CONSECUTIVE_FAILURES = 30;
+
+/** ★ R11 PERF-07：同一错误消息的告警最小间隔（刷屏限流）。 */
+const HEARTBEAT_WARN_REPEAT_MS = 10_000;
+
+/**
+ * 给 agent 子进程装 process 级兜底（幂等，按**进程对象**判，便于离线用例拿假 EventEmitter 验）。
+ *
+ * @param {{exitOnUncaught?: boolean, proc?: any}} [opts]
+ *   exitOnUncaught 未捕获异常是否退出（默认 false = "记栈不退出"，与 mindserver 同构；
+ *                  要"崩了就退"设环境变量 `AGENT_EXIT_ON_UNCAUGHT=1`）
+ * @returns {boolean} 本次是否真的装上了
+ */
+export function installAgentCrashGuards({
+    exitOnUncaught = process.env.AGENT_EXIT_ON_UNCAUGHT === '1',
+    proc = globalThis.process,
+} = {}) {
+    if (!proc || typeof proc.on !== 'function') return false;
+    if (_agentGuardedProcs.has(proc)) return false;
+    _agentGuardedProcs.add(proc);
+
+    proc.on('unhandledRejection', (reason) => {
+        const err = reason instanceof Error ? reason : new Error(String(reason));
+        // ★ 一定要记**栈**：这类问题的全部价值都在栈里（"哪个 await 抛的"）。
+        console.error('[agent] 未处理的 Promise 拒绝（已兜住，agent 进程继续运行；'
+            + '这类问题要修根因，别靠这道网）：\n' + (err?.stack ?? String(err)));
+    });
+
+    proc.on('uncaughtException', (err) => {
+        console.error('[agent] 未捕获异常：\n' + (err?.stack ?? String(err)));
+        if (exitOnUncaught) {
+            console.error('[agent] AGENT_EXIT_ON_UNCAUGHT=1 ⇒ 按严格语义退出（退出码 1：父进程会退避重启）');
+            try { proc.exit(1); } catch { /* ignore */ }
+            return;
+        }
+        console.error('[agent] 已兜住该异常并继续运行（心跳/聊天不受影响）；'
+            + '若要"崩了就退"请设 AGENT_EXIT_ON_UNCAUGHT=1');
+    });
+    return true;
+}
+
+/** 当前进程是不是 agent 子进程（正向信号：入口脚本是 init_agent.js）。 */
+function _isAgentSubprocess() {
+    const entry = String(globalThis.process?.argv?.[1] ?? '');
+    return /(^|[\\/])init_agent\.js$/i.test(entry);
+}
+
+const _crashGuardMode = String(process.env.AGENT_CRASH_GUARDS ?? '').trim();
+if (_crashGuardMode === '1' || (_crashGuardMode !== '0' && _isAgentSubprocess())) {
+    installAgentCrashGuards();
+}
 
 export class Agent {
     /**
@@ -185,6 +327,26 @@ export class Agent {
         this.currentOperation = null;
         this.count_id = count_id;
         this._disconnectHandled = false;
+        // ★★★ R11 CORE-08（2026-11-15）：**回合闸**。
+        //   `handleMessage` 是"一整轮对话/命令处理"，但没有任何互斥：会话监视器的
+        //   "催一句"（每拍，见 conversation.js）与玩家聊天可以**同时**进来。
+        //   后果：history 交错；更糟的是**命令执行路径没有**模型层那种"被新消息取代"
+        //   的丢弃逻辑 ⇒ 同一条 `!collectBlocks` 可能被执行两次（双倍动作、双倍 API 花费）。
+        //   `_turnBusy` = 当前是否有回合在跑；`_turnChain` = 串行队列（玩家消息不丢）。
+        this._turnBusy = false;
+        this._turnChain = Promise.resolve();
+        // ★ r12 / R3：当前回合的**镜像计数**（"我在回合内吗"给人看/给用例断言）。
+        //   判据本身用 `turnContext`（ALS）—— 计数器分不清"嵌套"和"并发"。
+        this._inTurn = 0;
+        // ★★★ R11 CORE-07：任务收场的状态位（返工 R1 后是**两个**，不是一个布尔）
+        //   · `_taskEndApplied`：已完成（只在 applyTaskEnd 正常返回后置位）
+        //   · `_taskEndApplying`：正在收场（进入闸，finally 复位 ⇒ 允许重试）
+        //   · `_taskEndApplyingLogged`：进入闸被挡时的日志只打一次（防 300ms 刷屏）
+        this._taskEndApplied = false;
+        this._taskEndApplying = false;
+        this._taskEndApplyingLogged = false;
+        // ★★★ R11 PERF-07：终态标志（cleanKill / 断线处理置位 ⇒ 心跳循环主动停）
+        this._shuttingDown = false;
 
         // Initialize components
         this.actions = new ActionManager(this);
@@ -471,7 +633,10 @@ export class Agent {
                 }
                 else {
                     let translation = await handleEnglishTranslation(message);
-                    this.handleMessage(username, translation);
+                    // ★ R11 CORE-02 ①：原来是裸 `this.handleMessage(username, translation)`。
+                    //   它写在上面那个 `try` 里，看着受保护 —— 其实**一点也没保护**：
+                    //   async 函数的拒绝发生在微任务，进不了这个 catch。必须显式接住。
+                    this.guardTurn('聊天回合（玩家发言）', () => this.handleMessage(username, translation));
                 }
             } catch (error) {
                 console.error('Error handling message:', error);
@@ -485,7 +650,10 @@ export class Agent {
         this.bot.on('chat', (username, message) => {
             if (serverProxy.getNumOtherAgents() > 0) return;
             // only respond to open chat messages when there are no other agents
-            respondFunc(username, message);
+            // ★ R11 CORE-02（相邻点，与 ① 同一条链）：`respondFunc` 是 async，
+            //   原来在这里裸调用。它内部虽然有 try/catch，但"以后有人在 try 之前加一行
+            //   会抛的代码"就是一次 unhandled rejection ⇒ 顺手接住（成本一行）。
+            this.guardTurn('聊天回合（公频）', () => respondFunc(username, message));
         });
 
         // Set up auto-eat
@@ -543,9 +711,29 @@ export class Agent {
     _handleDeath(source, message) {
         const now = Date.now();
         if (now - this._deathHandledAt < 5000) return;   // 去重
+
+        // ★★★ R11 CORE-17（2026-11-15）：入口守卫 + **坐标快照**。
+        //
+        //   缺陷原貌：`const death_pos = this.bot.entity.position;`
+        //   ① `bot.entity` 在"死亡事件早于实体就绪/重新赋值"的窗口里是 `undefined`
+        //      ⇒ `TypeError` 抛在 `bot.on('playerDeath')` 的**回调**里：死亡处理整体失效
+        //      （位置没记、`onDeath` 没跑、模型收不到"你死了"）且是未捕获异常；
+        //   ② 即便拿得到，`position` 可能是 mineflayer **原地更新的同一个 Vec3** ——
+        //      后面 `distanceTo(death_pos)` 就恒为 0，回收建议永远说"就在 0 格内，直接调
+        //      recoverDeathItems"，把 bot 引向错误决策（568-575 的分支因此形同虚设）。
+        //
+        //   现在：先确认实体与坐标可用（不可用就只记一条 warn 然后返回，不误调 onDeath），
+        //   并把坐标**立刻拷成纯数字**，后续一律用这份快照。
+        const ent = this.bot?.entity;
+        if (!ent?.position) {
+            console.warn(`[死亡] 收到死亡事件（${source}）但 bot.entity 尚未就绪 ⇒ 跳过本次处理（不做半套记录）`);
+            return;
+        }
         this._deathHandledAt = now;
 
-        const death_pos = this.bot.entity.position;
+        const snap = ent.position;
+        // 立刻快照：对象引用可能随后被 mineflayer 原地改写
+        const death_pos = { x: snap.x, y: snap.y, z: snap.z };
         const dimension = this.bot.game?.dimension || 'unknown';
         console.log(`Agent died (${source}): ${message || '(no message)'} at ${dimension}`);
 
@@ -555,6 +743,8 @@ export class Agent {
         // 死亡位置同时写进 landmarks，这样重启后还在（memory_bank 本身不持久化）
         try {
             if (death_pos) {
+                // ★ CORE-17：传**快照**而不是 bot 的 position 对象引用
+                //   （`landmarks.rememberSite` 原来保存的是引用，实体一动坐标就跟着变）
                 landmarks.rememberSite(this.bot, death_pos, 'death_position');
                 // 记录这次死亡，让 recoverDeathItems 能判断"同一地方反复死"
                 // （必须在这里记，不能只在尝试回去时记，否则保护永远不触发）
@@ -565,8 +755,12 @@ export class Agent {
         const posText = death_pos
             ? `x: ${death_pos.x.toFixed(2)}, y: ${death_pos.y.toFixed(2)}, z: ${death_pos.z.toFixed(2)}`
             : 'unknown';
-        const dist = death_pos
-            ? Math.round(this.bot.entity.position.distanceTo(death_pos))
+        // ★ CORE-17：与"当前"位置比距离 —— 用两份**独立的数字快照**，
+        //   不再拿 death_pos 与自己比（同一对象时恒 0）。当前位置此刻可能已经变（重生后）。
+        const nowPos = this.bot?.entity?.position;
+        const dist = (death_pos && nowPos)
+            ? Math.round(Math.hypot(
+                (nowPos.x - death_pos.x), (nowPos.y - death_pos.y), (nowPos.z - death_pos.z)))
             : null;
         // 距离近就直接建议去捡，并告诉她可以调用哪个函数；太远则明确说不要自己去。
         const recoverHint = dist === null ? ''
@@ -589,13 +783,16 @@ export class Agent {
                 ? ` Nothing to go back for (${death_info.cause}).`
                 : '');
 
-        this.handleMessage('system',
+        // ★ R11 CORE-02 ②：原来是裸 `this.handleMessage('system', ...)`（无 catch）。
+        //   本方法是**同步**方法（由 `bot.on('playerDeath')` / `messagestr` 直接调），
+        //   一旦回合 reject 就是 unhandled rejection ⇒ 杀掉整个 agent 进程。
+        this.guardTurn('死亡提示回合', () => this.handleMessage('system',
             `You died at position ${posText} in the ${dimension} dimension` +
             (message ? ` with the final message: '${message}'` : '') +
             `. Your items are still there. The place is saved as 'last_death_position' if you want to go back.` +
             recoverHint + pickupHint +
             ` Previous actions were stopped and you have respawned.`,
-            null, { internal: true });
+            null, { internal: true }));
     }
 
     checkAllPlayersPresent() {
@@ -690,6 +887,96 @@ export class Agent {
      *              其它内部回合（初始化/死亡/对话超时/模式重提示）一律 author=null ⇒ 信任级。
      */
     async handleMessage(source, message, max_responses=null, opts={}) {
+        // ★★★ r12 / R3（加固，2026-11-15）：**回合内嵌套调用**的检测。
+        //
+        // 放在最前面（早于"内部回合撞忙丢弃"与排队）：这是**编程错误**，不是运行时状态。
+        // 用 ALS 判断"我是不是从**当前这个回合**里被调起来的"（计数器做不到，见 turnContext 注释）。
+        // 只在同一个 agent 上算嵌套（A 的回合里调 B 的 handleMessage 是合法的跨 agent 调用）。
+        const turnStore = turnContext.getStore();
+        if (turnStore?.inTurn === true && turnStore.agent === this) {
+            const detail = `source=${String(source).slice(0, 40)}, 外层回合 source=${String(turnStore.source).slice(0, 40)}`;
+            const msg = `[回合] 回合内嵌套调用 handleMessage()（${detail}）——`
+                + ' 这会造成 _turnChain **同链自等死锁**：外层回合在等内层，而内层排在队尾等外层。'
+                + ' 约束：**回合内禁止 await handleMessage()**；需要"过一会儿再进一个回合"请用'
+                + ' guardTurn / _safeTurn（不 await），或用 setTimeout 脱离本回合的调用链。';
+            console.error(msg);
+            if (STRICT_TURN) {
+                // 严格模式（AGENT_STRICT_TURN=1 或 NODE_ENV=development）：当场暴露，便于测试期抓到。
+                throw new Error(msg);
+            }
+            // 非严格模式：只吵一句，继续走原有逻辑（加固不改生产语义）。
+        }
+
+        // ★★★ R11 CORE-08（2026-11-15）：这里是**唯一**的回合入口，负责互斥；真正的
+        //   回合逻辑在 `_handleMessageTurn()`（原来的 `handleMessage` 本体，逐行未改）。
+        //
+        // 为什么要互斥：`handleMessage` 会被三条独立路径同时调用 ——
+        //   ① 玩家聊天（`respondFunc`）、② 会话监视器每拍的"催一句"（conversation.js）、
+        //   ③ 死亡/初始化/自提示等内部回合。原来没有任何串行化：
+        //   history 会交错，而且**命令执行路径没有**模型层那种"被新消息取代"的丢弃逻辑
+        //   ⇒ 同一条 `!collectBlocks` / `!newAction` 可能被并发执行两次。
+        //
+        // 口径（对应报告 §8 的"最小做法"，但玩家消息**不丢**）：
+        //   · 内部回合（`opts.internal === true`）碰上忙 ⇒ **直接跳过这一拍**，
+        //     打一行日志并返回 false。这些回合本来就是"周期性提醒"，下一拍还会再来；
+        //     丢掉一拍不会让玩家损失任何消息，却能保证不会出现"同一回合开两次"。
+        //   · 外部来源（玩家/别的 bot）碰上忙 ⇒ **排队**，等当前回合结束后再跑。
+        //     玩家消息一条都不许丢，所以这里串行等待而不是丢弃。
+        //
+        // ★ R11 台账（t13 复核 R2 的裁决，2026-11-15）：**"内部回合撞忙直接丢弃"是
+        //   有意保留的已知取舍，不是遗漏。** 改成排队会让「死亡提示」这类内部回合在积压后
+        //   延迟数秒才播报（可能已经重生、重新干活了），语义比"丢一拍"更差；
+        //   "丢一拍 + 玩家消息串行不丢"是本场景下的最优解。
+        //   代价与可观测性：丢弃**必须留一行日志**（下面那行 warn 带 source 与来源场景），
+        //   否则真出问题时会表现为"她偶尔不理会某个提醒"而无迹可查。
+        const isInternal = opts?.internal === true;
+        if (isInternal && this._turnBusy) {
+            const scene = opts?.selfPrompt === true ? 'self-prompt 目标循环'
+                : (opts?.internal === true ? '内部提醒' : '内部回合');
+            console.warn(`[回合] 上一回合尚未结束，跳过这次内部回合（来源=${scene}, source=${String(source).slice(0, 40)}）`
+                + ' —— 已知取舍：丢一拍优于排队延迟播报；玩家消息不受影响（走串行队列）');
+            return false;
+        }
+        // 串行队列：无论内部/外部，都排在同一条链上 ⇒ 任何时刻只有一个回合在跑。
+        const run = () => this._runTurnExclusive(source, message, max_responses, opts);
+        const next = (this._turnChain ?? Promise.resolve()).catch(() => {}).then(run);
+        this._turnChain = next.catch(() => {});   // 链本身不许因为某次失败而断掉
+        // `return await`（而不是 `return`）：既保持"链不断"的语义，也让调用方拿到
+        // 本回合真实的结果/异常（`return next` 会让 finally 里的 _turnBusy 提前复位）。
+        return await next;
+    }
+
+    /**
+     * 跑一个回合并维护 `_turnBusy` 闸（★ R11 CORE-08）。
+     * 由 {@link handleMessage} 的串行链调用，不直接对外。
+     *
+     * ★ r12 / R3：回合本体跑在 `turnContext.run(...)` 里 —— 这样"某个调用是不是从
+     *   **本回合内部**发起的"能被精确回答（ALS 沿 await 链传播）。
+     *   `_inTurn` 只是给人看/给用例断言的镜像计数（日志与排障用），判据一律以 ALS 为准。
+     */
+    async _runTurnExclusive(source, message, max_responses, opts) {
+        this._turnBusy = true;
+        this._inTurn = (this._inTurn ?? 0) + 1;
+        try {
+            // 整个回合（含它内部的所有 await）都在这个上下文里 ⇒ 回合内再调
+            // `handleMessage` 会被 handleMessage 顶部的 R3 检测抓到并报出来。
+            return await turnContext.run(
+                { inTurn: true, agent: this, source: String(source ?? '') },
+                () => this._handleMessageTurn(source, message, max_responses, opts),
+            );
+        } finally {
+            this._inTurn = Math.max(0, (this._inTurn ?? 1) - 1);
+            this._turnBusy = false;
+        }
+    }
+
+    /**
+     * 一次回合的**本体**（原 `handleMessage` 的代码，逐行未改）。
+     *
+     * ★ R11 CORE-08：入口互斥与串行化搬到了上面的 `handleMessage()`，
+     *   这里只保留"处理一条消息"的业务逻辑（这样两者都能各自说话、也便于单测）。
+     */
+    async _handleMessageTurn(source, message, max_responses=null, opts={}) {
         await this.checkTaskDone();
         if (!source || !message) {
             console.warn('Received empty message from', source);
@@ -787,7 +1074,20 @@ export class Agent {
 
         // Handle other user messages
         await this.history.add(source, message);
-        this.saveMemoryQuietly();
+        // ★★★ r12 / R5（加固，2026-11-15）：**玩家发言这一条立即落盘**，不走 500ms 合并窗口。
+        //
+        // 为什么只对玩家发言破例：PERF-08 的合并窗口把"每条消息一次 20KB 同步写"压成
+        // "每 500ms 最多一次"，代价是被 SIGKILL/断电时最多丢窗口内的那一次写入。
+        // verifier 的观察是对的：**丢什么都不能丢玩家刚说的话** —— 那是唯一的输入来源，
+        // 丢了之后重启的她"完全不知道玩家说过这句"，而这在面板/日志里也看不出来。
+        // 内部提示（死亡/模式重提示/自提示催prompt）与命令循环的落盘仍然走窗口：
+        // 那些是**可重建**的（下一拍会再来），正是 PERF-08 收益的来源。
+        // 判据用下面那个纯函数（可离线断言），而不是散在这里的三个 && 。
+        if (this.shouldFlushMemoryFor({ isInternal: is_internal, fromOtherBot: from_other_bot })) {
+            this.flushMemoryNow();      // 同步立即写（history.save 的写盘本身是同步的）
+        } else {
+            this.saveMemoryQuietly();   // 合并窗口（PERF-08 的收益保留在这里）
+        }
 
         if (!self_prompt && this.self_prompter.isActive()) // message is from user during self-prompting
             max_responses = 1; // force only respond to this message, then let self-prompting take over
@@ -922,7 +1222,15 @@ export class Agent {
             }
             else { // conversation response
                 this.history.add(this.name, res);
-                this.routeResponse(source, res);
+                // ★★★ R11 CORE-14（2026-11-15）：这里原来**漏传 opts**。
+                //
+                //   后果：`routeResponse` 的"内部回合改投给 last_sender"能力在这条路径上失效
+                //   （`opts?.internal === true` 判不出来）⇒ 自提示/死亡/会话超时这类**内部**回合
+                //   若最终走到"会话分支"（没解析出命令，直接当聊天回），回复会被 `openChat`
+                //   **广播**而不是回给上一位说话者；玩家视角就是"bot 答非所问地对着空气说话"。
+                //   同一函数里其它三处（命令不存在/用命令/命令结果）都传了，
+                //   只有这一处没传 ⇒ 是兼容性回归，不是有意设计。
+                this.routeResponse(source, res, { internal: is_internal });
                 break;
             }
             
@@ -1132,7 +1440,10 @@ export class Agent {
             this.bot.modes.unPauseAll();
             setTimeout(() => {
                 if (this.isIdle()) {
-                    this.actions.resumeAction();
+                    // ★ R11 CORE-02 ③：`resumeAction()` 返回 Promise
+                    //   （action_manager.js:71-73 的 `return Promise.resolve(...)`），
+                    //   原来是裸调用、无 catch ⇒ 一次拒绝即进程死。
+                    this.guardTurn('idle 恢复动作', () => this.actions.resumeAction());
                 }
             }, 1000);
         });
@@ -1148,7 +1459,25 @@ export class Agent {
         //   而**没有任何人会重启它**；偏偏聊天走 handleMessage、**不依赖**这个循环
         //   ⇒ bot 进入"只会聊天、不会做事"的半死状态：进程活着、面板在线、她再也不动。
         setTimeout(() => {
-            runHeartbeatLoop({ update: (deltaMs) => this.update(deltaMs) })
+            runHeartbeatLoop({
+                update: (deltaMs) => this.update(deltaMs),
+                // ★★★ R11 PERF-07（2026-11-15）：**给循环一个退出条件。**
+                //
+                //   原来两个都不传（`shouldStop` 默认 `() => false`、`maxIterations` 默认 ∞）
+                //   ⇒ 循环只能由进程退出终止。一旦 bot 不可用（断线 / 已 quit 但进程还在 /
+                //   实体永远回不来），`update()` 每拍抛错、被 catch 吞掉后继续 ⇒
+                //   每 300ms 空转 + 3.3 行/秒日志（≈1.2 万行/小时），把面板的 bot-output
+                //   环形缓冲也冲掉（真线索反而看不见）。
+                //
+                //   现在两重保护：
+                //     · `shouldStop`：进终态（cleanKill / 断线处理）后立刻停；
+                //     · `maxConsecutiveFailures`：连续失败 30 拍（≈9s）也停 —— 这条覆盖
+                //       "进程还在但 bot 已经废了、没人调 cleanKill"的情形。
+                //   停的是循环，不是进程（收场由 cleanKill / planExit 负责）。
+                shouldStop: () => this._shuttingDown === true,
+                maxConsecutiveFailures: HEARTBEAT_MAX_CONSECUTIVE_FAILURES,
+                warnRepeatMs: HEARTBEAT_WARN_REPEAT_MS,
+            })
                 // 只有"update 没传进去"这种编程错误才会走到这里（循环内部已自兜）
                 .catch((e) => console.error('[心跳] 循环意外结束（本该不可能）：', e));
         }, HEARTBEAT_INTERVAL_MS);
@@ -1166,6 +1495,42 @@ export class Agent {
         return !this.actions.executing;
     }
     
+
+    /**
+     * ★★★ R11 CORE-02（2026-11-15）：接住一次「fire-and-forget 的模型回合」。
+     *
+     * 为什么需要它：`handleMessage()` / `actions.resumeAction()` 都是 async，而历史上
+     * 有 6 处是**裸调用**（本文件 3 处 + conversation.js 3 处）。其中 ① 还偏偏写在
+     * `try/catch` 里面 —— 那是**假保护**：async 函数的拒绝发生在微任务里，
+     * 永远进不了外面那个 catch。而 agent 子进程原先没有 process 级兜底
+     * （见本文件顶部 `installAgentCrashGuards`）⇒ 一次拒绝 = 整个进程被带走。
+     *
+     * 传**函数**而不是 Promise：这样"调用本身同步抛"也能落在同一个 catch 里
+     * （`async` 函数不会同步抛，但 `resumeAction()` 这类"返回 Promise 的普通函数"理论上会）。
+     *
+     * 口径：只记日志，**不 cleanKill**。回合失败不该重启整个 bot（那会把"一条消息没答上"
+     * 升级成"bot 掉线重连"）；必须退出的场景由各自的判定路径（任务失败/断线）自己决定。
+     *
+     * @param {string} label 哪一处（进日志，便于排障）
+     * @param {() => Promise<any>|any} run 真正发起这次调用的 thunk
+     * @returns {Promise<any>|any|null} 原返回值（便于调用方需要时继续用）；同步抛错时返回 null
+     */
+    guardTurn(label, run) {
+        try {
+            const p = typeof run === 'function' ? run() : run;
+            if (p && typeof p.catch === 'function') {
+                void p.catch((e) => {
+                    console.error(`[agent] ${label} 失败（已兜住，进程继续运行）：`,
+                        e?.stack ?? e);
+                });
+            }
+            return p;
+        } catch (e) {
+            // 极端情况：调用本身同步抛（不是 async 函数时会这样）
+            console.error(`[agent] ${label} 同步抛错（已兜住，进程继续运行）：`, e?.stack ?? e);
+            return null;
+        }
+    }
 
     /**
      * ★ R6 #13/#15 相邻加固：接住「任务初始化」这类 fire-and-forget 的 async 调用。
@@ -1203,7 +1568,26 @@ export class Agent {
     }
 
     /**
-     * ★ R6 #13（2026-11-10）：记忆落盘的 **fire-and-forget 唯一入口**。
+     * 这条消息的落盘要不要**立即 flush**（★ r12 / R5）。
+     *
+     * 规则：**玩家本人发言 ⇒ 立即写**；其它（内部提示、别的 bot 的消息、系统消息）⇒ 走合并窗口。
+     *
+     * 为什么单独抽成纯函数：第一，判据只有一处，不会以后有人在第二个调用点写错；
+     * 第二，离线用例可以直接钉住真值表（`tmp/r11_r3_r5_unit.mjs`），
+     * 不用把整条 `_handleMessageTurn` 跑起来（那需要真 bot）。
+     *
+     * @param {{isInternal?:boolean, fromOtherBot?:boolean}} p
+     *   isInternal  `opts.internal === true`（代码发起的回合）
+     *   fromOtherBot 来源是另一个 bot（`convoManager.isOtherAgent(source)`）
+     * @returns {boolean} true = 立即 `flushMemoryNow()`；false = `saveMemoryQuietly()` 走窗口
+     */
+    shouldFlushMemoryFor({ isInternal = false, fromOtherBot = false } = {}) {
+        // 玩家发言 = 既不是代码发起、也不是别的 bot ⇒ 唯一的"不可重建"输入
+        return isInternal !== true && fromOtherBot !== true;
+    }
+
+    /**
+     * ★ R6 #13（2026-11-10）：记忆落盘的 **fire-and-forget 入口**（走 500ms 合并窗口）。
      *
      * 为什么要有这个包装：`history.save()` 的 3 个调用点（handleMessage / 命令循环 /
      * `cleanKill()`）都是「不 await 的顺手一存」。原来 `save()` 内部 catch 后**重新 throw**
@@ -1214,6 +1598,40 @@ export class Agent {
      * 理论上不会同步抛，可一旦抛了（比如 capSize 里访问了坏字段），这条路径同样不能带走进程。
      */
     saveMemoryQuietly() {
+        // ★★★ R11 PERF-08（2026-11-15）：**合并窗口（去抖）**。
+        //
+        // 缺陷原貌：本方法在「每条聊天消息」+「命令循环每一迭代」+ 若干收尾路径被调用，
+        // 每次都是 2–4 次 20KB 级全量 `JSON.stringify` + 1 次**同步** `writeFileSync`
+        // + 1 次 `rename`（Windows 上 rename 是元数据操作，杀软/索引会放大延迟）。
+        // 密集对话（≈1 msg/s）时这些全在**主线程同步**跑，直接顶住心跳与消息响应。
+        //
+        // 现在：500ms 合并窗口 —— 窗口内多次调用只落盘**最后一次**（与
+        // `web/src/stores/agents.ts` 的 `persistTimer` 同一模式）。
+        // 语义仍是 fire-and-forget（不 await、失败只记日志、绝不抛）。
+        // **例外（两条，都走 `flushMemoryNow()` 同步立即写）**：
+        //   1. `cleanKill()` —— `process.exit()` 之后定时器不会再跑，走窗口会丢掉最后一条；
+        //   2. **玩家发言**（r12 / R5）—— 窗口内被 SIGKILL/断电时，"玩家刚说的话"是最不该丢的
+        //      那条（丢了她重启后完全不知道玩家说过，且日志里看不出来）。
+        //      判据见 `shouldFlushMemoryFor()`；内部提示/命令循环仍走窗口（那才是 PERF-08 的收益）。
+        try {
+            if (this._memorySaveTimer) return;   // 窗口内已有一次待落盘 ⇒ 合并
+            this._memorySaveTimer = setTimeout(() => {
+                this._memorySaveTimer = null;
+                this._saveMemoryNow();
+            }, MEMORY_SAVE_DEBOUNCE_MS);
+            // 不阻止进程退出（否则一次待落盘会把"该退的进程"挂住）
+            try { this._memorySaveTimer.unref?.(); } catch { /* 无 unref（假计时器）也无所谓 */ }
+        } catch (e) {
+            // 连定时器都建不起来（极端环境）：退化成立即写，绝不能因为"优化"而丢数据
+            console.error(`[agent] 记忆落盘去抖失败，改为立即写: ${e?.message ?? e}`);
+            this._saveMemoryNow();
+        }
+    }
+
+    /**
+     * 真正发起一次落盘（fire-and-forget，异常不外抛）。★ R11 PERF-08
+     */
+    _saveMemoryNow() {
         try {
             void this.history.save().catch((e) => {
                 console.error(`[agent] 记忆落盘失败（已兜住，进程继续运行）: ${e?.message ?? e}`);
@@ -1223,7 +1641,26 @@ export class Agent {
         }
     }
 
+    /**
+     * **同步立即**落盘（取消待落盘的合并窗口）。★ R11 PERF-08
+     *
+     * 为什么 cleanKill 必须用它：`process.exit()` 之后定时器不会跑，
+     * 走合并窗口就会**丢掉最后一次记忆**（含 cleanKill 刚 add 的那条 system 消息）。
+     * `history.save()` 的写盘是同步的，所以这里调用后即可放心 exit。
+     */
+    flushMemoryNow() {
+        try {
+            if (this._memorySaveTimer) {
+                clearTimeout(this._memorySaveTimer);
+                this._memorySaveTimer = null;
+            }
+        } catch { /* 清不掉也照样立刻写一次 */ }
+        this._saveMemoryNow();
+    }
+
     cleanKill(msg='Killing agent process...', code=1) {
+        // ★ R11 PERF-07：终态标志 —— 心跳循环据此**主动停**（不再 300ms 空转刷日志）
+        this._shuttingDown = true;
         this.history.add('system', msg);
         // ★ 2026-11-01（M2）：文案原来写反了 —— `code > 1 ? 'Restarting.' : 'Exiting.'`。
         // 退出码语义见 src/process/agent_process.js:37-51：**code 1 = 重新拉起 agent 进程，
@@ -1233,7 +1670,9 @@ export class Agent {
         this.bot.chat(code > 1 ? 'Ending task.' : 'Restarting.');
         // ★ R6 #13：这里原来是裸 `this.history.save()` —— 一次落盘失败会把「正常重启」
         //   变成「异常崩溃」，退出码也偏离 planExit 的 0/1/>1 三分支。
-        this.saveMemoryQuietly();
+        // ★ R11 PERF-08：改用 flushMemoryNow()（同步立即写）——
+        //   上面刚 add 了一条 system 消息，走合并窗口会因 process.exit() 而**丢掉**。
+        this.flushMemoryNow();
         process.exit(code);
     }
     /**
@@ -1249,16 +1688,88 @@ export class Agent {
      *   （`cleanKill(msg, 4)`，退出码 > 1 ⇒ `planExit()` 走 unregister）。
      */
     async checkTaskDone() {
-        if (this.task.data) {
-            let res = this.task.isDone();
-            if (res) {
+        // ★★★ R11 CORE-07（2026-11-15）：收场幂等 —— 两个状态位，不是一个布尔。
+        //
+        // 缺陷原貌：本方法被**心跳每 300ms** 调一次（`heartbeat_loop.js` 的 300ms 节拍），
+        // 而且 `handleMessage` 开头也调。判定结束后到进程真正退出之间有数十毫秒～数秒
+        // （`init_agent` 还有几次有界 RPC），这期间每次调用都会重放：
+        //   · `task.isDone()` 里的 `/clear` 广播（已搬到 applyEndSideEffects，只做一次）；
+        //   · `history.add + save`（每条都是 20KB 级全量序列化 + 同步写盘）；
+        //   · `applyTaskEnd` 的观测钩子与 killAll/cleanKill。
+        //
+        // ★★★ 返工 R1（t13 复核，2026-11-15）：**上一版把闩置早了，引入"判死未收场"。**
+        //
+        //   上一版是 `_taskEndApplied = true` 写在 `await history.add/save` 与
+        //   `applyTaskEnd(...)` **之前**。于是 `history.save()` 抛错（磁盘满 / 权限 /
+        //   文件被面板或杀软占用 —— 本仓历史上真出过）时：
+        //     闩已被消耗 → 之后每次心跳都 `return` → `applyTaskEnd` **永不执行**
+        //     ⇒ 任务"判死了却从未收场"（观测钩子、killAll/cleanKill 全部跳过），
+        //     而且日志里一个字都没有。
+        //
+        //   现在区分**两个状态**：
+        //     · `_taskEndApplying`：**进入闸**。一次收场流程正在 await 时，重入的
+        //       心跳/消息回合直接让位（防并发双跑：双份 `/clear`、双份 history 写、
+        //       双份 applyTaskEnd）。`finally` 里无条件复位 ⇒ 允许下一次重试，
+        //       不允许"半途变哑"。
+        //     · `_taskEndApplied`：**完成闸**。**只在 `applyTaskEnd(...)` 正常返回之后**
+        //       才置位。
+        //
+        //   另外把「写记忆」与「任务收场」彻底分开：记忆落盘失败只记 warn，
+        //   绝不允许它吞掉收场（两者本来就不是一件事）。
+        //
+        //   重试安全性（为什么 finally 复位不会导致 killAll 双跑）：
+        //   `applyTaskEnd` 内部的 `killAll()` / `cleanKill()` 各自被 try/catch 包住、
+        //   失败只记日志不抛（`task_end_policy.js` 的副作用边界），所以本方法的
+        //   try 里能抛出来的错误都发生在 `applyTaskEnd` **之前**（isDone/副作用/记忆），
+        //   那时 killAll 还没被调用过 ⇒ 重试不会重放终态动作。
+        if (this._taskEndApplied) return;
+        if (this._taskEndApplying) {
+            // 进闸被挡：不是"漏收场"，是"已经有人在收场"。只记一次，避免 300ms 刷屏。
+            if (!this._taskEndApplyingLogged) {
+                this._taskEndApplyingLogged = true;
+                console.warn('[task] 收场流程正在进行中，本次跳过重复收场（防止双份 /clear、双份落盘、双跑终止动作）');
+            }
+            return;
+        }
+        if (!this.task?.data) return;
+        const res = this.task.isDone();
+        if (!res) return;
+
+        this._taskEndApplying = true;
+        this._taskEndApplyingLogged = false;
+        try {
+            // ★ CORE-07：收场**副作用**只做一次（`/clear` 广播，Task 自带幂等闩），
+            //   且必须在 `applyTaskEnd` 可能触发 killAll/cleanKill **之前**发出去。
+            try {
+                this.task.applyEndSideEffects?.();
+            } catch (e) {
+                console.warn(`[task] 收场副作用失败（已兜住，继续收场）: ${e?.message ?? e}`);
+            }
+
+            // ★ 返工 R1 第 3 条：记忆写入与任务收场是**两件事**。落盘失败（磁盘满/
+            //   权限/文件占用）只记 warn，绝不允许它把收场吞掉。
+            try {
                 await this.history.add('system', `Task ended with score : ${res.score}`);
                 await this.history.save();
-                // await new Promise(resolve => setTimeout(resolve, 3000)); // Wait 3 second for save to complete
-                console.log('Task finished:', res.message);
-                // ★ 唯一允许碰 killAll 的地方（且只对"任务成功"生效）
-                applyTaskEnd(this, res, { onAction: (d) => console.log(`[task] 收场动作=${d.action}（理由=${d.reason}）`) });
+            } catch (e) {
+                console.warn(`[task] 收场时写记忆失败（已兜住，收场照常进行）: ${e?.message ?? e}`);
             }
+
+            console.log('Task finished:', res.message);
+            // ★ 唯一允许碰 killAll 的地方（且只对"任务成功"生效）
+            applyTaskEnd(this, res, { onAction: (d) => console.log(`[task] 收场动作=${d.action}（理由=${d.reason}）`) });
+
+            // ★ 返工 R1 第 2 条：**只有收场真正返回之后**才认为"已收场"。
+            //   置早了就会在失败时变成"判死未收场"（见方法头部的返工说明）。
+            this._taskEndApplied = true;
+        } catch (e) {
+            // 走到这里 = 收场过程本身抛了（isDone/副作用）。**不置 `_taskEndApplied`**：
+            // 下一次心跳会重试（`finally` 已经放开了进入闸）。必须吵：静默就是"判死未收场"。
+            console.error(`[task] 收场流程抛错（未标记"已收场"，下一次心跳会重试）: ${e?.stack ?? e}`);
+        } finally {
+            // ★ 返工 R1 第 4 条：无论成功/失败/抛错都放开进入闸。
+            //   漏掉这一步 = 这个名字之后**永远**不再收场（比置早闩更难查）。
+            this._taskEndApplying = false;
         }
     }
 

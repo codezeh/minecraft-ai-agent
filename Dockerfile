@@ -114,6 +114,15 @@ RUN set -eu; \
 # R6 #52：原来 CMD ["npm","start"] ⇒ PID 1 是 npm，`docker stop` 的 SIGTERM 未必转给 node。
 # 直接 exec node ⇒ node 是 PID 1，信号直达 shutdownOnce()。
 # 非 root 运行（node:22 镜像自带 node 用户，uid 1000 —— 与常见 Linux 宿主目录属主一致）。
+#
+# ★ OPS-20（2026-11-15 审计）：**这就是「容器以 uid 1000 写宿主 bind mount」的来源**。
+#   compose 把 ./bots、../server/world、./profiles 以 rw 挂进来，而进程是这里的 node(1000)。
+#   · Docker Desktop（Windows/macOS）：bind mount 属主被映射，通常可写，无需处理。
+#   · **原生 Linux 宿主**：若宿主目录属主不是 1000，容器内写不进去 ⇒ world-id.json 写不出、
+#     board.sqlite 打不开，症状与「挂载丢了」完全一样（换 world_id、板与队伍看起来被清空），
+#     照着挂载去查会查错方向。宿主侧修法（chown -R 1000:1000 … 或 compose 的 user: 覆盖）
+#     写在 mindcraft/docker-compose.yml 的 OPS-20 注释与 scripts/docker-preflight.ps1 的
+#     可写性探测里；这里改 uid 会与「镜像内 /app 已 chown 给 node」冲突，除非同时改上行。
 RUN chown -R node:node /app
 USER node
 

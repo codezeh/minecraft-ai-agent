@@ -39,17 +39,45 @@ export function serverInfo(ip, port, timeout = 1000, verbose = false) {
                 console.log(`Modded server found (${version}), attempting to use ${numericVersion}...`);
             }
 
+            // ★ R11 CORE-12（2026-11-15）：MOTD 解析必须**有守卫**。
+            //   协议允许 `description` 是**字符串**（或缺失），原来直接
+            //   `response.description.text` ⇒ 在 mc.ping 的**回调**里抛 TypeError，
+            //   没有任何人接这条异常（这个 promise 会永远 pending，getServer 只能在
+            //   1s 超时后拿到 null，日志里连"为什么没探到"都看不出来）。
             const serverInfo = {
                 host: ip,
                 port,
-                name: response.description.text || 'No description provided.',
-                ping: response.latency,
+                name: motdTextOf(response?.description),
+                ping: response?.latency,
                 version: numericVersion
             };
 
             resolve(serverInfo);
         });
     });
+}
+
+/**
+ * 取 MOTD 的可读文本（★ R11 CORE-12）。
+ *
+ * 三种合法形状都要认：`{text: '...'}`（最常见）、纯字符串（协议允许）、缺失/其它。
+ * 任何形状都不许抛 —— 它跑在 `mc.ping` 的**回调**里，抛出去没人接。
+ *
+ * @param {unknown} description 服务器返回的 description
+ * @returns {string}
+ */
+export function motdTextOf(description) {
+    if (typeof description === 'string') return description.trim() || 'No description provided.';
+    if (description && typeof description === 'object') {
+        // 新版协议是复合结构（text + extra[]），这里只要"人看得懂的一句"
+        const text = typeof description.text === 'string' ? description.text : '';
+        const extra = Array.isArray(description.extra)
+            ? description.extra.map((c) => (typeof c === 'string' ? c : c?.text ?? '')).join('')
+            : '';
+        const joined = (text + extra).trim();
+        return joined || 'No description provided.';
+    }
+    return 'No description provided.';
 }
 
 /**
@@ -138,14 +166,15 @@ export async function getServer(host, port, version) {
         });
 
         if (server == null)
-            throw new Error(`No server found on LAN.`);
+            throw serverError('SERVER_NOT_FOUND', `No server found on LAN.`);
     }
     else
         server = await serverInfo(host, port, 1000, true);
 
     // Server not found
     if (server == null) 
-        throw new Error(`MC server not found. (Host: ${host}, Port: ${port}) Check the host and port in settings.js, and ensure the server is running and open to public or LAN.`);
+        throw serverError('SERVER_NOT_FOUND',
+            `MC server not found. (Host: ${host}, Port: ${port}) Check the host and port in settings.js, and ensure the server is running and open to public or LAN.`);
 
     serverString = `(Host: ${server.host}, Port: ${server.port}, Version: ${server.version})`;
 
@@ -153,16 +182,56 @@ export async function getServer(host, port, version) {
         serverVersion = server.version;
     else
         serverVersion = version;
+
+    // ★★★ R11 CORE-12（2026-11-15）：**没有数字版本号时不许再 `null.startsWith` 崩。**
+    //
+    //   缺陷原貌：`serverInfo()` 的版本号靠正则从 MOTD 里抽，抽不到就是 `null`
+    //   （代理/velocity 前置层、自定义 motd 常见）；`auto` 分支把它当版本用，
+    //   于是 `serverVersion.startsWith(v)` 抛
+    //   `TypeError: Cannot read properties of null (reading 'startsWith')`。
+    //   这个 TypeError 又被 `mindcraft.js` 的 catch 吞成一行 `Error getting server:`，
+    //   然后**继续连**（`minecraft_version = null`）⇒ 真正的"版本判定没做成"
+    //   被伪装成"连接警告"，后续 mineflayer 以更晦涩的方式失败或连错协议版本。
+    //
+    //   现在：显式抛**可读**错误，并带上 `code` 让调用方区分：
+    //     · auto 且探测不到版本 ⇒ **必须拒绝**（不可能猜对协议版本）；
+    //     · 用户显式写了版本、只是探测失败 ⇒ 可以继续（用户的版本号就是答案）。
+    const sv = String(serverVersion ?? '').trim();
+    if (!sv) {
+        throw serverError('VERSION_UNKNOWN',
+            `无法确定服务器版本：MOTD 里没有可识别的版本号${serverString}。`
+            + '请在 settings 里显式写 minecraft_version（不要用 auto）。');
+    }
     // Server version unsupported / mismatch
     const isSupported = mc.supportedVersions.some(v => 
-        serverVersion === v || (serverVersion.startsWith(v) && serverVersion.charAt(v.length) === '.')
+        sv === v || (sv.startsWith(v) && sv.charAt(v.length) === '.')
     ); // Checks version or parent version (e.g. if 1.7 is supported then 1.7.2 will be allowed)
      if (!isSupported)
-        throw new Error(`MC server was found ${serverString}, but version is unsupported. Supported versions are: ${mc.supportedVersions.join(", ")}.`);
+        throw serverError('VERSION_UNSUPPORTED',
+            `MC server was found ${serverString}, but version is unsupported. Supported versions are: ${mc.supportedVersions.join(", ")}.`);
     else if (version !== "auto" && server.version !== version)
-        throw new Error(`MC server was found ${serverString}, but version is incorrect. Expected ${version}, but found ${server.version}. Check the server version in settings.js.`);
+        throw serverError('VERSION_MISMATCH',
+            `MC server was found ${serverString}, but version is incorrect. Expected ${version}, but found ${server.version}. Check the server version in settings.js.`);
     else
         console.log(`MC server found. ${serverString}`);
 
     return server;
+}
+
+/**
+ * 带 machine-readable `code` 的服务器探测错误（★ R11 CORE-12）。
+ *
+ * 为什么要有 code：`createAgent`（`mindcraft.js`）必须能区分
+ *   「**auto** 且探测失败 = 必须拒绝」与「用户显式指定了版本、只是探测失败 = 可以继续」。
+ * 原来它只能拿到一个 message 字符串，于是**一律**选择"继续连"，
+ * 把"版本判定没做成"伪装成一条警告。
+ *
+ * @param {'SERVER_NOT_FOUND'|'VERSION_UNKNOWN'|'VERSION_UNSUPPORTED'|'VERSION_MISMATCH'} code
+ * @param {string} message
+ * @returns {Error & {code: string}}
+ */
+export function serverError(code, message) {
+    const err = new Error(message);
+    err.code = code;
+    return err;
 }

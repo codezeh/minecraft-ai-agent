@@ -1,0 +1,18 @@
+# viaproxy 的运行时产物 —— 由镜像 entrypoint 在容器启动时生成，不是源码。
+#
+# 由来（r12 / t23，2026-11-15）：docker-compose.yml 把本目录 bind 到容器的 `/app/run`，
+# 所以容器一启动就会在这里写下 7 个默认 yml + saves.json + jars/ logs/ plugins/ viabedrock/。
+# 跑完烟测后 `git status` 多出 7 个 `??` 条目，差点被一起提交。
+#
+# 保留：README.md（人写的说明）。
+# 忽略：下面这些（运行时生成，删了会自动重建；也不该进库）。
+*yml
+saves.json
+jars/
+logs/
+plugins/
+viabedrock/
+
+# 但仓里若将来真要放**手写**的配置模板，别用上面这些名字（会被忽略），
+# 改用 `*.example.yml` 并在 README 里说明如何复制成启动配置。
+!*.example.yml

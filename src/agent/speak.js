@@ -1,5 +1,6 @@
 import { spawn } from 'child_process';
 import { promises as fs } from 'fs';
+import { randomUUID } from 'crypto';
 import os from 'os';
 import path from 'path';
 import { TTSConfig as gptTTSConfig } from '../models/gpt.js';
@@ -190,8 +191,13 @@ async function processQueue() {
 
         try {
             if (isWin) {
-                const tmpPath = path.join(os.tmpdir(), `tts_${Date.now()}.mp3`);
-                await fs.writeFile(tmpPath, Buffer.from(audioData, 'base64'));
+                // ★ R11 SEC-09（2026-11-15）：临时文件名必须**不可预测且唯一**。
+                //   原来是 `tts_${Date.now()}.mp3`：毫秒精度，同一毫秒内排队的两条语音
+                //   算出**同一个路径** ⇒ 后写覆盖先写，随后两个 ffplay 各读同一文件、
+                //   各 unlink 一次（第二次失败的容忍逻辑把症状掩盖成"偶尔播错/播不出来"）。
+                //   现在用 randomUUID（不可预测）+ `wx` 独占创建（已存在即失败，杜绝覆盖）。
+                const tmpPath = path.join(os.tmpdir(), `tts_${randomUUID()}.mp3`);
+                await fs.writeFile(tmpPath, Buffer.from(audioData, 'base64'), { flag: 'wx' });
 
                 const player = spawn('ffplay', ['-nodisp', '-autoexit', '-loglevel', 'quiet', tmpPath], {
                     stdio: 'ignore', windowsHide: true

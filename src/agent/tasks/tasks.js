@@ -267,6 +267,32 @@ export class Task {
     constructor(agent, task_data, taskStartTime = null) {
         this.agent = agent;
         this.data = null;
+        /**
+         * ★★★ R11 CORE-11（2026-11-15）：`task_id` 必须**在构造函数里**赋值。
+         *
+         * 缺陷原貌：整个类里没有任何一处 `this.task_id = ...`，而
+         *   · `resetHellsKitchenProgress()`（本文件）判 `this.task_id && ...` ⇒ **恒 false**，
+         *     即那个"手动重置进度"的方法是一段**死代码**，调用它什么都不做、也不报错；
+         *   · `mindserver_proxy.js` 的面板"任务指示"读 `agent.task.task_id || null` ⇒ 恒 `null`
+         *     （面板永远显示"有任务，但不知道是什么"）；
+         *   · `models/prompter.js` 的全量 prompt 日志读同一个字段 ⇒ 永远走"无 task_id"分支，
+         *     事后无法按任务对账。
+         * 一处补上，三处受益（这就是"根因在构造字段没赋"而不是"三个消费端各写一遍兜底"）。
+         */
+        this.task_id = task_data?.task_id ?? null;
+        /**
+         * ★★★ R11 CORE-07（2026-11-15）：任务收场的**幂等闩**。
+         *
+         * 缺陷原貌：`isDone()` 是纯判定函数，却在成功分支里**广播 `/clear`**；而它被
+         * `agent.checkTaskDone()` 在**心跳里每 300ms** 调一次（`heartbeat_loop.js`），
+         * 任务判定成功后到进程真正退出之间有数十毫秒～数秒（`init_agent` 还有几次有界 RPC）
+         * ⇒ 每 300ms 对每个同伴广播一次 `/clear`：聊天刷屏 / 命令风暴，外加每拍的
+         * `history.add + save` 与 `applyTaskEnd` 重放。
+         *
+         * 现在：副作用从"判定函数"里**搬出去**（见 `applyEndSideEffects()`），
+         * 由 `agent.checkTaskDone()` 在"首次判定结束"时调用一次。
+         */
+        this._endSideEffectsDone = false;
         if (taskStartTime !== null)
             this.taskStartTime = taskStartTime;
         else
@@ -403,8 +429,39 @@ export class Task {
         }
     }
 
+    /**
+     * 任务收场的**一次性副作用**（★ R11 CORE-07）。
+     *
+     * 为什么单独一个方法：收场副作用（清同伴背包的 `/clear` 广播）原来写在
+     * `isDone()` 的成功分支里，而 `isDone()` 被心跳**每 300ms** 调一次、且判定成功后
+     * 到进程真正退出还有数十毫秒～数秒 ⇒ 每 300ms 一轮 `/clear` 刷屏 + 命令风暴。
+     *
+     * 现在由 `agent.checkTaskDone()` 在**首次**判定"该结束了"时调一次；本方法自己也有
+     * 幂等闩（`_endSideEffectsDone`），所以重复调用（例如两个收场入口）也只发一轮。
+     *
+     * 注意 `/clear` 是**唯一绕过** `sendSlashCommand` 白名单的直接 `bot.chat`
+     * （见 `agent.js` 里 openChat 的注释）—— 这是有意为之的收场动作，但现在只发生一次。
+     *
+     * @returns {boolean} 本次是否真的执行了副作用（false = 之前已经做过）
+     */
+    applyEndSideEffects() {
+        if (this._endSideEffectsDone) return false;
+        this._endSideEffectsDone = true;
+        try {
+            for (const name of this.available_agents || []) {
+                this.agent.bot?.chat?.(`/clear ${name}`);
+            }
+        } catch (e) {
+            // 收尾广播失败不许影响"任务已结束"这件事（bot 可能已经掉线了）
+            console.warn(`[task] 收场广播 /clear 失败（已兜住）: ${e?.message ?? e}`);
+        }
+        return true;
+    }
+
     // Add this method if you want to manually reset the hells_kitchen progress
     resetHellsKitchenProgress() {
+        // ★ R11 CORE-11：`this.task_id` 现在真的会被赋值（构造函数），
+        //   所以这个方法不再是死代码 —— 原来它判的字段恒为 undefined。
         if (this.task_id && this.task_id.endsWith('hells_kitchen')) {
             hellsKitchenProgressManager.resetTask(this.task_id);
             console.log('Hells Kitchen progress reset manually');
@@ -480,11 +537,10 @@ export class Task {
         if (this.validator)
             res = this.validator.validate();
         if (res && res.valid) {
-            // Find all the agents and clear their inventories
-            for (let agent of this.available_agents) {
-                this.agent.bot.chat(`/clear ${agent}`);
-            }
-            // this.agent.bot.chat(`/clear @a`);
+            // ★★★ R11 CORE-07：`/clear` 广播**从这里搬走**（见下方 `applyEndSideEffects()`）。
+            //   原因：`isDone()` 是**纯判定**函数，却被心跳每 300ms 调一次；
+            //   把副作用写进被高频调用的判定函数，就是"每 300ms 清一次所有人的背包"的根因。
+            //   现在这里只做判定，收尾副作用由 `agent.checkTaskDone()` 首次判定时调一次。
             this.teammatesMissingSince = null;
             return {"message": 'Task successful', "score": res.score, endReason: TASK_END.SUCCESS};
         }

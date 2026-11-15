@@ -45,8 +45,75 @@ const used = new Map();   // code -> Set<file>
 const PATTERNS = [
     /\bfail\(\s*'([A-Z_]+)'/g,        // fail('XXX') —— 唯一会在运行期直接 throw 的路径
 ];
+
+/**
+ * 去掉 JS 源码里的**注释**（行注释 + 块注释），**字符串/模板字符串原样保留**。
+ *
+ * ★ r12 / t25（这条是踩出来的）：本文件原来直接扫**原始文本**，于是
+ *   `executor.js` 里一行**注释**「…`fail('BUDGET')` 会直接抛…」被当成真实调用，
+ *   门禁报「未注册: BUDGET」——而那份代码其实一次都没传过这个字面量
+ *   （真实路径是 `fail(planCode, …)`，planCode 已被折成 NO_PATH）。
+ *   假红的代价不是"多看一行日志"：它会训练人"这条门禁可以忽略"，
+ *   而这条门禁守的正是"未注册 code ⇒ 运行时 throw"这种真崩溃。
+ *
+ * 为什么必须真的做词法扫描、而不是几条正则：
+ *   · 不能用"只认行首"偷懒 —— 真实调用大量出现在行中（`if (!mapDir) return fail('INTERNAL', …)`），
+ *     那样会漏掉真问题（比假红更糟）；
+ *   · 不能简单 `split('//')` —— 字符串里的 `//`（URL、正则）会被当成注释，把后面的代码吃掉
+ *     ⇒ 同样漏真问题；
+ *   · 所以按字符走状态机：code / line / block / 单引号 / 双引号 / 模板串。
+ *     模板串里的 `${…}` 原样保留（宁可少剥，不可漏扫）。
+ */
+function stripComments(src) {
+    let out = '';
+    let i = 0;
+    const n = src.length;
+    let state = 'code';        // code | line | block | sq | dq | tpl
+    while (i < n) {
+        const c = src[i], c2 = src[i + 1];
+        if (state === 'code') {
+            if (c === '/' && c2 === '/') { state = 'line'; i += 2; continue; }
+            if (c === '/' && c2 === '*') { state = 'block'; i += 2; continue; }
+            if (c === "'") { state = 'sq'; out += c; i += 1; continue; }
+            if (c === '"') { state = 'dq'; out += c; i += 1; continue; }
+            if (c === '`') { state = 'tpl'; out += c; i += 1; continue; }
+            out += c; i += 1; continue;
+        }
+        if (state === 'line') {
+            if (c === '\n') { state = 'code'; out += c; }   // 保留换行，行号仍可对得上
+            i += 1; continue;
+        }
+        if (state === 'block') {
+            if (c === '*' && c2 === '/') { state = 'code'; i += 2; } else i += 1;
+            continue;
+        }
+        // 字符串/模板串内部：原样保留（含转义），只关心它的结束引号
+        out += c;
+        if (c === '\\') { out += src[i + 1] ?? ''; i += 2; continue; }
+        if ((state === 'sq' && c === "'") || (state === 'dq' && c === '"') || (state === 'tpl' && c === '`')) {
+            state = 'code';
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// 剥注释器自身的守卫：注释里的 fail('X') 必须消失，字符串里的必须留下。
+// （没有这条，"剥注释"本身坏了也不会有人发现 —— 它坏了就是"假红"复发或"真问题被吞"。）
+{
+    const probe = "// fail('COMMENTED_CODE')\n"
+        + "const a = 'ok';  /* fail('BLOCK_CODE') */\n"
+        + "const u = 'http://x/y';  fail('REAL_CODE');\n"
+        + "const t = `fail('TPL_CODE')`;\n";
+    const stripped = stripComments(probe);
+    const noCommented = !stripped.includes('COMMENTED_CODE') && !stripped.includes('BLOCK_CODE');
+    const keepsString = stripped.includes('http://x/y') && stripped.includes('REAL_CODE');
+    check('剥注释器：注释里的 fail() 不算，字符串里的留给扫描', noCommented && keepsString,
+        noCommented && keepsString ? '（含 TPL_CODE 保留：宁可少剥不可漏扫）' : JSON.stringify(stripped.slice(0, 120)));
+}
+
 for (const f of files) {
-    const s = fs.readFileSync(f, 'utf8');
+    const s = stripComments(fs.readFileSync(f, 'utf8'));
     for (const re of PATTERNS) {
         for (const mm of s.matchAll(re)) {
             if (!used.has(mm[1])) used.set(mm[1], new Set());

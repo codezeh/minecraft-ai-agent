@@ -96,7 +96,62 @@ class Heap {
     get size() { return this.a.length; }
 }
 
-const key = (x, y, z) => `${x},${y},${z}`;
+// ★ R11 PERF-03：**不再有模块级字符串键函数**。
+// 键是"本次搜索包围盒内的局部整数"，只能由 bbox 决定 ⇒ 必须定义在 plan3D 内部
+// （见 `K` / `dec`）。原来这里是一个 `(x,y,z) => "x,y,z"` 的字符串键，
+// A* 8 万节点 × 每节点 4~10 次邻居查表 ⇒ 每轮规划几十万次字符串生成 + 哈希。
+
+// ═══════════════════════════════════════════════════════════════════
+// ★★ r12 / t25：**A* 的时间预算**（把"最坏 422ms 同步阻塞"变成有界失败）
+//
+// 背景（t9 的残余风险 R1）：A* 是**同步**的，`maxNodes` 只是"最多扩展多少节点"，
+// 不是"最多占用主线程多久"。t9 实测两种极端：
+//   · 正常规划（60 格对角、1.5 万面、729 节点）  ≈ 22ms
+//   · 极端地图（32 万面、6.6 万节点、目标不可达）≈ 422ms（改前 1140ms）
+// 422ms 会按住心跳主线程（心跳 300ms 一拍）⇒ 长距离行走偶发断线的剩余成因。
+//
+// 本轮只做**有界化**，不把 A* 改成可让出/异步（那会牵动 skills 等多处同步调用）。
+// 口径：预算到点就**停止搜索**，按既有 `BUDGET` 语义返回（不新增错误码）。
+//
+// ⚠️ 副作用必须让用户知道：预算用尽时会表现为"这一轮走不过去"，
+//    即使地图上其实有路（只是这条路搜起来比预算更久）。见 walkTo 的错误文案
+//    （它会把"已扩展 X 节点 / 用时 Y ms / 预算 Z ms"写进去），
+//    以及 docs/audit-r11/fix-terrain-perf.md 的「r12」小节。
+// ═══════════════════════════════════════════════════════════════════
+
+/**
+ * `plan3D` 的**默认**时间预算（毫秒）。调用方经 `opts.maxMs` 覆盖，不写死在函数体里。
+ *
+ * 为什么是 200ms（三个约束一起看）：
+ *  1. **心跳约束**：`heartbeat_loop.js` 的心跳是 300ms 一拍。预算是"单次规划占用
+ *     主线程的上界"，必须 < 300ms，否则一次规划就跨过一拍 ⇒ 真的会断线。
+ *     取 200ms 留出 ~100ms 给"同一轮里的扫描 + 执行 + 其它 tick"。
+ *  2. **正常规划必须毫无影响**：实测正常规划 22ms（1.5 万面/729 节点）⇒ 留了约 **9 倍**余量。
+ *     按实测单节点成本 ≈ 6.4µs 换算，200ms ≈ **3.1 万节点**，是正常规划节点量的 40 倍。
+ *  3. **要压住的正是极端情况**：t9 那类 6.6 万节点 / 422ms 的病态地图，
+ *     在 200ms 处停 ⇒ 阻塞从 422ms 降到 ~200ms（实测见文档），且失败是**可识别**的。
+ *
+ * 下调的后果：长距离/复杂地形会更常报"预算用尽"；上调用 `opts.maxMs`（walkTo 支持
+ * `planMaxMs`）显式放宽，而不是改这个默认值。
+ */
+export const DEFAULT_PLAN_MAX_MS = 200;
+
+/**
+ * 预算检查的**固定间隔**（每扩展多少个节点看一眼时钟）。
+ *
+ * 为什么不是每个节点都调 `Date.now()`：那是自己制造开销 —— 单节点扩展实测 ≈ 6.4µs，
+ * 而 `Date.now()` 在高频调用下约为其 1% 量级，摊到 6.6 万节点就是白烧几毫秒；
+ * 更重要的是"每节点一次系统调用"会让扩展成本的方差变大（CI/虚拟机上更明显）。
+ *
+ * 为什么是 256：超预算的**尾巴** ≈ 间隔 × 单节点成本 = 256 × 6.4µs ≈ **1.6ms**
+ * （实测超调 0~4ms，见文档）。取更小（如 32）尾巴更短但检查更频繁、摊销变差；
+ * 取 256 时 `Date.now()` 的摊销 ≈ 0.02µs/节点，可忽略。
+ *
+ * 判定用 `(nodes & 255) === 0`（位与）而不是 `nodes % 256`：省掉取模。
+ */
+export const PLAN_BUDGET_CHECK_EVERY = 256;
+/** 上一条的掩码（间隔必须是 2 的幂，否则位与判定不成立）。 */
+const BUDGET_CHECK_MASK = PLAN_BUDGET_CHECK_EVERY - 1;
 
 /**
  * 在 3D 数据里规划一条路。
@@ -104,18 +159,35 @@ const key = (x, y, z) => `${x},${y},${z}`;
  * @param {string} baseDir terrain3d.db 所在目录
  * @param {{x:number,y:number,z:number}} from 起点（她的脚）
  * @param {{x:number,y:number,z:number}|null} to 终点；null = 只找"出口"（去最近的大片开阔区）
- * @param {{maxNodes?:number, maxDrop?:number, maxClimb?:number, margin?:number}} opts
- * @returns {{ok:boolean, code?:string, path:Array<{x,y,z,action}>, nodes:number, cost:number, surfaces:number}}
+ * @param {{maxNodes?:number, maxMs?:number, maxDrop?:number, maxClimb?:number, margin?:number}} opts
+ *   `maxMs`：本次搜索的**时间预算**（毫秒，默认 `DEFAULT_PLAN_MAX_MS`；
+ *   传 `Infinity` = 关掉预算，等价于改动前的行为）。超预算返回 `code:'BUDGET'`
+ *   并在 `budget` 字段里带上 `{kind,nodes,ms,maxMs,maxNodes}`。
+ * @returns {{ok:boolean, code?:string, path:Array<{x,y,z,action}>, nodes:number, cost:number, surfaces:number,
+ *            budget?:{kind:'time'|'nodes', nodes:number, ms:number, maxMs:number|null, maxNodes:number}}}
+ *   `budget` 字段**只在预算用尽时出现**（成功/NO_PATH 的返回形状与改动前逐字节一致）。
  */
 export function plan3D(baseDir, from, to, opts = {}) {
+    const t0 = Date.now();      // ★ r12：预算从**函数入口**计时（含建表装载），不是只算 A* 循环
     const {
         maxNodes = 120000,
+        maxMs = DEFAULT_PLAN_MAX_MS,
         maxDrop = 4,          // 一次最多往下掉 4 格
         maxClimb = 3,         // 一次最多往上跳/垫 3 格
         margin = 24,          // 搜索包围盒外扩
         prefer = null,        // 找出口时的方向偏好 {x,z}：只往这个方向的半球找
         diag = true,          // 是否允许对角线移动（基准测试用这个做 A/B 对比）
     } = opts;
+    // 预算的绝对截止时刻。口径（三种取值必须分开，`NaN` 绝不能"静默关掉预算"，
+    // 否则一个手误就让本项修复整体失效）：
+    //   · `maxMs === Infinity`      → 关掉预算（等价性用例靠这条证明输出没变）
+    //   · 有限正数                  → 用它（取整；1ms 也要真的生效）
+    //   · NaN / 0 / 负数 / 未定义     → 回落到 `DEFAULT_PLAN_MAX_MS`
+    let budgetMs;
+    if (maxMs === Infinity) budgetMs = Infinity;
+    else if (Number.isFinite(maxMs) && maxMs > 0) budgetMs = Math.floor(maxMs);
+    else budgetMs = DEFAULT_PLAN_MAX_MS;
+    const deadline = budgetMs === Infinity ? Infinity : t0 + budgetMs;
 
     const sx = Math.floor(from.x), sy = Math.floor(from.y), sz = Math.floor(from.z);
     const tx = to ? Math.floor(to.x) : null;
@@ -130,9 +202,42 @@ export function plan3D(baseDir, from, to, opts = {}) {
     const yLo = Math.min(sy, ty ?? sy) - 40;
     const yHi = Math.max(sy, ty ?? sy) + 40;
 
+    // ── 搜索范围的**局部整数键**（R11 PERF-03）───────────────────────
+    //
+    // 旧实现：键是 `"x,y,z"` 字符串。A* 每个节点都要为 surf/seen/came 生成与哈希
+    // 1~10 个字符串（8 万节点 ⇒ 几十万次短命字符串分配），这是"每轮规划按住主线程"
+    // 的固定成本之一，也是 surf/seen/came 三个 Map 的内存放大来源。
+    //
+    // 现在：键 = **包围盒内局部整数**
+    //     K = ((x - x0) * WZ + (z - z0)) * WY + (y - yLo)
+    //   三个跨度都取自本次 bbox，乘积典型值几百万（最坏也就 2^40 量级）⇒ < 2^53，
+    //   双精度整数精确、**无碰撞**。bbox 外坐标一律返回哨兵 -1（Map 里自然查不到），
+    //   语义与旧实现"不在已装载面集里"完全一致（旧实现也只装载 bbox 内的行）。
+    //
+    // ⚠️ 哨兵是 -1 而**合法键从 0 开始** ⇒ 所有"有没有这个键"的判断必须写
+    //    `!== null` / `=== null`，绝不能用真值判断（0 会被当成"没有"）。
+    const WZ = z1 - z0 + 1;
+    const WY = yHi - yLo + 1;
+    const K = (x, y, z) => (
+        x < x0 || x > x1 || z < z0 || z > z1 || y < yLo || y > yHi
+            ? -1
+            : ((x - x0) * WZ + (z - z0)) * WY + (y - yLo)
+    );
+    const dec = (k) => {
+        const dy = k % WY;
+        const rest = (k - dy) / WY;
+        const dz = rest % WZ;
+        const dx = (rest - dz) / WZ;
+        return { x: x0 + dx, y: yLo + dy, z: z0 + dz };
+    };
+
+    // ★ R11 PERF-03：面集装载保持 `.all()`（实测 iterate() 慢约 1.7 倍：14695 行
+    //   9.3ms vs 16.1ms，见 tmp/r11_terrain_perf_probe.mjs 与
+    //   docs/audit-r11/fix-terrain-perf.md §6），
+    //   真正的收益来自**键从字符串改成整数**（A* 每个节点要查 4~10 次面集）。
     const rows = boxSurfaces(baseDir, x0, z0, x1, z1, yLo, yHi);
     const surf = new Map();
-    for (const r of rows) surf.set(key(r.x, r.y, r.z), r.t);
+    for (const r of rows) surf.set(K(r.x, r.y, r.z), r.t);
 
     // ★ 2026-10-28 新增：读失败记忆。
     //
@@ -164,7 +269,7 @@ export function plan3D(baseDir, from, to, opts = {}) {
         let bestD = Infinity;
         for (const d of [0, 1, -1, 2, -2, -3]) {
             const yy = sy + d;
-            if (!surf.has(key(sx, yy, sz))) continue;
+            if (!surf.has(K(sx, yy, sz))) continue;
             if (Math.abs(d) < bestD) { bestD = Math.abs(d); start = { x: sx, y: yy, z: sz }; }
         }
     }
@@ -180,10 +285,10 @@ export function plan3D(baseDir, from, to, opts = {}) {
         // 找不到就老实报 NO_START，让上层去重扫/处理。
         let best = null, bestD = Infinity;
         for (const k of surf.keys()) {
-            const [kx, ky, kz] = k.split(',').map(Number);
-            if (kx !== sx || kz !== sz) continue;
-            const d = Math.abs(ky - sy);
-            if (d <= 2 && d < bestD) { bestD = d; best = { x: kx, y: ky, z: kz }; }
+            const q = dec(k);
+            if (q.x !== sx || q.z !== sz) continue;
+            const d = Math.abs(q.y - sy);
+            if (d <= 2 && d < bestD) { bestD = d; best = { x: q.x, y: q.y, z: q.z }; }
         }
         start = best;
     }
@@ -202,18 +307,18 @@ export function plan3D(baseDir, from, to, opts = {}) {
     let goalKey = null;
     let goalPos = null;
     if (to) {
-        if (surf.has(key(tx, ty, tz))) {
-            goalKey = key(tx, ty, tz);
+        if (surf.has(K(tx, ty, tz))) {
+            goalKey = K(tx, ty, tz);
             goalPos = { x: tx, y: ty, z: tz };
         } else {
             let bestD = Infinity;
             for (const k of surf.keys()) {
-                const [kx, ky, kz] = k.split(',').map(Number);
-                const dh = Math.hypot(kx - tx, kz - tz);
+                const q = dec(k);
+                const dh = Math.hypot(q.x - tx, q.z - tz);
                 if (dh > 4) continue;                 // 只接受目标附近 4 格内
-                const dv = Math.abs(ky - ty);
+                const dv = Math.abs(q.y - ty);
                 const d = dh * 2 + dv;                // 水平距离优先，高度次之
-                if (d < bestD) { bestD = d; goalKey = k; goalPos = { x: kx, y: ky, z: kz }; }
+                if (d < bestD) { bestD = d; goalKey = k; goalPos = { x: q.x, y: q.y, z: q.z }; }
             }
         }
     }
@@ -245,28 +350,39 @@ export function plan3D(baseDir, from, to, opts = {}) {
     const open = new Heap();
     const seen = new Map();      // key -> 最小 g
     const came = new Map();      // key -> {parent, action}
-    const startK = key(start.x, start.y, start.z);
+    const startK = K(start.x, start.y, start.z);
     seen.set(startK, 0);
     came.set(startK, { parent: null, action: 'start' });
     open.push({ x: start.x, y: start.y, z: start.z, g: 0, f: h(start.x, start.y, start.z) });
 
     let nodes = 0, found = null;
+    // ★ r12：预算用尽的**原因**（null = 没用尽）。'time' = 时间预算到期，'nodes' = 节点数到顶。
+    //   两个都归到既有的 `BUDGET` 码；`budget.kind` 让调用方能区分，不新增错误码。
+    let budgetKind = null;
 
     while (open.size && nodes < maxNodes) {
         const cur = open.pop();
         if (!cur) break;
         nodes++;
-        const ck = key(cur.x, cur.y, cur.z);
+        // ★★ r12：**固定间隔**看一次时钟（间隔依据见 PLAN_BUDGET_CHECK_EVERY 的注释）。
+        //   放在本节点"取邻居 + 造 cand"之前：那里才是每次扩展的大头，
+        //   先判完再干活，超调就只是一次循环的开销。
+        //   `deadline === Infinity` 时整条判断短路 —— 关掉预算就**一次 Date.now() 都不多调**。
+        if (deadline !== Infinity && (nodes & BUDGET_CHECK_MASK) === 0 && Date.now() >= deadline) {
+            budgetKind = 'time';
+            break;
+        }
+        const ck = K(cur.x, cur.y, cur.z);
         if (cur.g > (seen.get(ck) ?? Infinity)) continue;      // 过期节点
 
-        if (goalKey && ck === goalKey) { found = cur; break; }
+        if (goalKey !== null && ck === goalKey) { found = cur; break; }
 
         // 没指定终点时：站在"周围有 >=6 个同层邻居"的位置就当找到了出口
-        if (!goalKey && tx == null) {
+        if (goalKey === null && tx == null) {
             let n6 = 0;
             for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-                if (surf.has(key(cur.x + dx, cur.y, cur.z + dz))) n6++;
-                if (surf.has(key(cur.x + dx * 2, cur.y, cur.z + dz * 2))) n6++;
+                if (surf.has(K(cur.x + dx, cur.y, cur.z + dz))) n6++;
+                if (surf.has(K(cur.x + dx * 2, cur.y, cur.z + dz * 2))) n6++;
             }
             if (n6 >= 6) {
                 // ★ 2026-10-27 第二十三次修：出口条件加两个约束，否则她会往下钻。
@@ -308,14 +424,14 @@ export function plan3D(baseDir, from, to, opts = {}) {
             const isDiag = dx !== 0 && dz !== 0;
             // 对角必须先确认两个正交邻格可走（防止切角穿墙）
             if (isDiag) {
-                const sideA = surf.has(key(cur.x + dx, cur.y, cur.z));
-                const sideB = surf.has(key(cur.x, cur.y, cur.z + dz));
+                const sideA = surf.has(K(cur.x + dx, cur.y, cur.z));
+                const sideB = surf.has(K(cur.x, cur.y, cur.z + dz));
                 if (!sideA || !sideB) continue;
             }
             // 水平：在同一 y 或相邻 y 找面（真实地形有台阶）
             for (let dy = -maxDrop; dy <= maxClimb; dy++) {
                 const ny = cur.y + dy;
-                const k = key(cur.x + dx, ny, cur.z + dz);
+                const k = K(cur.x + dx, ny, cur.z + dz);
                 if (surf.has(k)) {
                     const t = surf.get(k);
                     if (t === T.LAVA) continue;
@@ -331,9 +447,9 @@ export function plan3D(baseDir, from, to, opts = {}) {
                     // 判据：如果目标面的**正上方那格是水**，说明它沉在水里。
                     //      这种面只有"从水下走过去"才达得到，执行层做不到，直接不生成边。
                     //      例外：她当前就在水下（curT 也是水下方）→ 允许（已经在水里了）。
-                    const above = surf.get(key(cur.x + dx, ny + 1, cur.z + dz));
+                    const above = surf.get(K(cur.x + dx, ny + 1, cur.z + dz));
                     const submerged = above === T.WATER;
-                    const curAbove = surf.get(key(cur.x, cur.y + 1, cur.z));
+                    const curAbove = surf.get(K(cur.x, cur.y + 1, cur.z));
                     const iAmSubmerged = curAbove === T.WATER;
                     if (submerged && !iAmSubmerged) continue;
                     // 对角线在高度差上更保守：上下超过 1 格就不走对角（容易卡）
@@ -347,7 +463,7 @@ export function plan3D(baseDir, from, to, opts = {}) {
                         const lo = Math.min(ny, cur.y), hi = Math.max(ny, cur.y);
                         let blocked = false;
                         for (let yy = lo + 1; yy < hi; yy++) {
-                            const tb = surf.get(key(cur.x + dx, yy, cur.z + dz));
+                            const tb = surf.get(K(cur.x + dx, yy, cur.z + dz));
                             if (tb !== undefined && tb !== T.LAVA && tb !== T.WATER && tb !== T.CLIMBABLE) {
                                 blocked = true;
                                 break;
@@ -378,7 +494,7 @@ export function plan3D(baseDir, from, to, opts = {}) {
                     // 判据：目标格的**正上方**是岩浆 → 这条边不生成。
                     // 岩浆只在头顶不碰身体时也可能致命（走过去就会被点燃/陷入），
                     // 所以宁可绕路。
-                    if (surf.get(key(cur.x + dx, ny + 1, cur.z + dz)) === T.LAVA) continue;
+                    if (surf.get(K(cur.x + dx, ny + 1, cur.z + dz)) === T.LAVA) continue;
 
 
                     // 水面代价 0.8（≈陆地）。
@@ -441,7 +557,7 @@ export function plan3D(baseDir, from, to, opts = {}) {
             const kx = cur.x + dx, kz = cur.z + dz;
             // 只看这一列上比 maxClimb 更高、但不超过 40 格的面（够挖到的）
             for (let dy = maxClimb + 1; dy <= 40; dy++) {
-                const k = key(kx, cur.y + dy, kz);
+                const k = K(kx, cur.y + dy, kz);
                 if (!surf.has(k)) continue;
                 const t = surf.get(k);
                 if (t === T.LAVA) continue;
@@ -453,7 +569,7 @@ export function plan3D(baseDir, from, to, opts = {}) {
                 //
                 // 判据：如果当前格或目标格在水里/上方，且落差 > 6，
                 //       这条挖通边不生成。水里的大幅垂直移动对她是不可能的。
-                const curT = surf.get(key(cur.x, cur.y, cur.z));
+                const curT = surf.get(K(cur.x, cur.y, cur.z));
                 const inWaterish = curT === T.WATER || t === T.WATER;
                 if (inWaterish && dy > 6) continue;
                 // 挖掉中间 dy 格；斜着挖略贵（要多挖一格落脚）
@@ -501,11 +617,11 @@ export function plan3D(baseDir, from, to, opts = {}) {
         //      但**向下可以一次到底**（降到不能再降）—— 减少搜索深度。
         //   3) 代价 climbPer=1.5/格：比走慢，但远比挖通(5/格)便宜。
         {
-            if (surf.get(key(cur.x, cur.y, cur.z)) === T.CLIMBABLE) {
+            if (surf.get(K(cur.x, cur.y, cur.z)) === T.CLIMBABLE) {
                 // 已在攀爬柱上：向上到顶
                 let upY = cur.y;
                 for (let d = 1; d <= 40; d++) {
-                    const t2 = surf.get(key(cur.x, cur.y + d, cur.z));
+                    const t2 = surf.get(K(cur.x, cur.y + d, cur.z));
                     if (t2 !== T.CLIMBABLE) break;
                     upY = cur.y + d;
                 }
@@ -516,7 +632,7 @@ export function plan3D(baseDir, from, to, opts = {}) {
                 // 向下一次到底
                 let downY = cur.y;
                 for (let d = 1; d <= 40; d++) {
-                    const tv = surf.get(key(cur.x, cur.y - d, cur.z));
+                    const tv = surf.get(K(cur.x, cur.y - d, cur.z));
                     if (tv !== T.CLIMBABLE) break;
                     downY = cur.y - d;
                 }
@@ -539,25 +655,25 @@ export function plan3D(baseDir, from, to, opts = {}) {
                     // 允许"站在柱顶平台边"进入：目标列在 cur.y 或 cur.y-1 是可攀爬即可
                     // （平台面 y=56 时藤蔓从 y=55 开始，差一格）。
                     let grabY = null;
-                    if (surf.get(key(kx, cur.y, kz)) === T.CLIMBABLE) grabY = cur.y;
-                    else if (surf.get(key(kx, cur.y - 1, kz)) === T.CLIMBABLE) grabY = cur.y - 1;
+                    if (surf.get(K(kx, cur.y, kz)) === T.CLIMBABLE) grabY = cur.y;
+                    else if (surf.get(K(kx, cur.y - 1, kz)) === T.CLIMBABLE) grabY = cur.y - 1;
                     if (grabY === null) continue;
 
                     // 找到这一柱的最低格
                     let botY = grabY;
                     for (let d = 1; d <= 40; d++) {
-                        if (surf.get(key(kx, botY - 1, kz)) !== T.CLIMBABLE) break;
+                        if (surf.get(K(kx, botY - 1, kz)) !== T.CLIMBABLE) break;
                         botY--;
                     }
                     // 柱子底部下方必须是实心地面，否则是悬空藤蔓 → 不可攀爬
-                    const under = surf.get(key(kx, botY - 1, kz));
+                    const under = surf.get(K(kx, botY - 1, kz));
                     if (under !== T.SOLID && under !== T.BUILT) continue;
                     // 且她必须能够到柱底（柱底不高于她太多：最多 3 格）
                     if (botY > cur.y + 3) continue;
 
                     let upY = grabY;
                     for (let d = 1; d <= 40; d++) {
-                        const t2 = surf.get(key(kx, grabY + d, kz));
+                        const t2 = surf.get(K(kx, grabY + d, kz));
                         if (t2 !== T.CLIMBABLE) break;
                         upY = grabY + d;
                     }
@@ -578,7 +694,7 @@ export function plan3D(baseDir, from, to, opts = {}) {
 
 
         for (const nb of cand) {
-            const nk = key(nb.x, nb.y, nb.z);
+            const nk = K(nb.x, nb.y, nb.z);
             const ng = cur.g + nb.cost;
             if (ng >= (seen.get(nk) ?? Infinity)) continue;
             seen.set(nk, ng);
@@ -593,6 +709,22 @@ export function plan3D(baseDir, from, to, opts = {}) {
         }
     }
 
+    // ★ r12：节点数到顶也是"预算用尽"的一种（原有语义），统一成 budgetKind，
+    //   好让返回里带上同一套诊断字段（`code` 仍是 BUDGET，行为不变）。
+    if (!budgetKind && nodes >= maxNodes) budgetKind = 'nodes';
+
+    /**
+     * 预算诊断（**只在用尽时出现**，保证"没超预算"的返回形状与改动前逐字节一致）。
+     * `ms` 含建表装载 + 搜索 —— 这是"这次调用占用了多久主线程"的诚实口径。
+     */
+    const budgetInfo = () => ({
+        kind: budgetKind,
+        nodes,
+        ms: Date.now() - t0,
+        maxMs: Number.isFinite(budgetMs) ? budgetMs : null,
+        maxNodes,
+    });
+
     // ★ 2026-10-27 修：**目标到不了时，退化成"朝目标方向走到能到的最远点"**。
     //
     // 实测：她 y=49，16 格外最近的面是 y=61（高 12 格），
@@ -605,9 +737,9 @@ export function plan3D(baseDir, from, to, opts = {}) {
         // 从已访问节点里挑：离目标最近的那个
         let best = null, bestD = Infinity;
         for (const [k, g] of seen) {
-            const [kx, ky, kz] = k.split(',').map(Number);
-            const d = Math.hypot(kx - tx, kz - tz);
-            if (d < bestD) { bestD = d; best = { x: kx, y: ky, z: kz, g }; }
+            const q = dec(k);
+            const d = Math.hypot(q.x - tx, q.z - tz);
+            if (d < bestD) { bestD = d; best = { x: q.x, y: q.y, z: q.z, g }; }
         }
         if (best && bestD < Math.hypot(sx - tx, sz - tz) - 2) {
             // 比起点更靠近目标，就用它当终点（tx/ty/tz 是 const，不改它们）
@@ -618,19 +750,25 @@ export function plan3D(baseDir, from, to, opts = {}) {
     if (!found) {
         return {
             ok: false,
-            code: nodes >= maxNodes ? 'BUDGET' : 'NO_PATH',
+            // ★ r12：节点预算与时间预算都归到 BUDGET（既有语义），
+            //   用 `budget.kind` 区分；调用方据此能分清"确实没路"与"没算完"。
+            code: budgetKind ? 'BUDGET' : 'NO_PATH',
             path: [], nodes, cost: Infinity, surfaces: surf.size,
+            ...(budgetKind ? { budget: budgetInfo() } : {}),
         };
     }
 
     // ---- 回溯路径 ----
     const path = [];
-    let ck = key(found.x, found.y, found.z);
-    while (ck) {
-        const [x, y, z] = ck.split(',').map(Number);
+    let ck = K(found.x, found.y, found.z);
+    // ★ 用 `!= null` 而不是真值：局部整数键**可以是 0**（bbox 原点那一格），
+    //   `while (ck)` 会在那里提前截断路径 —— 这类"键用整数后判据没跟着改"的坑
+    //   在 PERF-03 里最容易被漏掉，这里显式写清。
+    while (ck !== null && ck !== undefined) {
+        const q = dec(ck);
         const info = came.get(ck);
-        path.push({ x, y, z, action: info?.action ?? 'walk' });
-        ck = info?.parent;
+        path.push({ x: q.x, y: q.y, z: q.z, action: info?.action ?? 'walk' });
+        ck = info?.parent ?? null;
     }
     path.reverse();
 
@@ -639,12 +777,22 @@ export function plan3D(baseDir, from, to, opts = {}) {
         cost: found.g,
         surfaces: surf.size,
         start, goal: { x: found.x, y: found.y, z: found.z },
+        // ★ r12：预算用尽但仍退化出一条可用路径时，把诊断一并带出（只在用尽时出现）
+        ...(budgetKind ? { budget: budgetInfo() } : {}),
     };
 }
 
 /** 一行摘要（给日志/模型读）。 */
 export function describe3D(plan) {
-    if (!plan.ok) return `3D 规划失败（${plan.code}，看了 ${plan.surfaces} 个面、${plan.nodes} 节点）`;
+    if (!plan.ok) {
+        // ★ r12：预算用尽必须能一眼看出"是没算完，不是没路"，否则现场只会看到 NO_PATH
+        const b = plan.budget;
+        const budgetNote = b
+            ? `，**预算用尽**（${b.kind === 'time' ? '时间' : '节点'}：已扩展 ${b.nodes} 节点 / 用时 ${b.ms}ms`
+                + ` / 预算 ${b.kind === 'time' ? `${b.maxMs}ms` : `${b.maxNodes} 节点`}）`
+            : '';
+        return `3D 规划失败（${plan.code}，看了 ${plan.surfaces} 个面、${plan.nodes} 节点${budgetNote}）`;
+    }
     const digs = plan.path.filter(p => p.action === 'dig').length;
     const ups = plan.path.filter(p => p.action === 'jump').length;
     const downs = plan.path.filter(p => p.action === 'down').length;
