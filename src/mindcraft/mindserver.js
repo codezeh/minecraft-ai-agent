@@ -20,6 +20,10 @@ import {
     sanitizeAgentSettings, isUsableMinecraftVersion, registerCredential, credentialAgent, tokenFromHandshake, tokenEquals,
     revokeCredential, ROLE_AGENT, ROLE_PANEL,
 } from './auth_gate.js';
+// ★ t33 契约层（api/）：`state-update` 出站与地形入参的**形状**校验。
+//   契约是 zod 写的单一真源（`src/api/index.js` 的 EVENT_SCHEMAS），
+//   前端类型由 `tools/gen_api_types.mjs` 从同一份契约生成 —— 不再靠人肉对齐 types.ts。
+import { parseEvent, parseStateUpdate } from '../api/index.js';
 // 第2条：create-agent 的 profile 名复用 agent 侧同一份校验（规则只能有一个真相）
 import { validateNameFormat } from '../agent/connection_handler.js';
 // 第四轮审计 ①：玩家身份绑定（面板下发一次性码 / 查看绑定 / 解绑）
@@ -163,6 +167,15 @@ const agent_listeners = [];
 //   所以每 `STATE_BROADCAST_HEARTBEAT_MS` 至少推一次，让"我刚确认过、它没变"这件事可见。
 // ════════════════════════════════════════════════════════════════════
 const STATE_BROADCAST_HEARTBEAT_MS = 10 * 1000;
+/**
+ * ★ t33：是否对 `state-update` 的**出站**广播做契约校验。
+ *
+ * 默认 **false**（生产不校验）：这是"每个 agent × 每秒"一次的路径，
+ * 完整 zod 校验是纯 CPU 税；契约漂移属于开发期问题。
+ * 打开方式：`NODE_ENV=development` 或 `MINDCRAFT_VALIDATE_STATES=1`。
+ */
+const STATES_OUTBOUND_VALIDATE = process.env.NODE_ENV === 'development'
+    || process.env.MINDCRAFT_VALIDATE_STATES === '1';
 let lastStateFingerprint = null;
 let lastStateEmittedAt = 0;
 /** 诊断计数（供离线/真机探针断言"真的去重了"）。 */
@@ -193,7 +206,30 @@ function stateFingerprintOf(states) {
  */
 function broadcastStates(states) {
     const now = Date.now();
-    const fingerprint = stateFingerprintOf(states);
+    // ═══════════════════════════════════════════════════════════════════════
+    // ★ t33：出站**只在开发模式/开关打开时**校验（默认生产不校验）。
+    //
+    // 为什么不常在：这里是"每个 agent × 每秒"一次的路径。对 10 只 bot 做一遍
+    //   FullState 的深遍历（record + union + 40 个字段）是纯粹的 CPU 税，
+    //   而它拦下的问题是**开发期**该发现的（契约与实现漂移），生产环境靠
+    //   "契约测试 + 前端 isFullState 兜底"更像正解。
+    // 为什么仍要有：WEB-01「一条脏行整页白屏」就是因为没人能在**发出前**看见脏行。
+    //   打开开关（NODE_ENV=development 或 MINDCRAFT_VALIDATE_STATES=1）后，
+    //   脏条目会被**剔除并打印可读原因**，而不是发出去让前端崩。
+    // ═══════════════════════════════════════════════════════════════════════
+    let outStates = states;
+    if (STATES_OUTBOUND_VALIDATE) {
+        const checked = parseStateUpdate(states);
+        if (!checked.ok) {
+            console.warn(`[mindserver][dev] state-update 出站校验拦下脏数据：${checked.reason}`);
+            // 只剔除坏条目，好条目照发 —— 一个 bot 的状态坏掉不该让整块面板空掉
+            outStates = {};
+            for (const [name, st] of Object.entries(states ?? {})) {
+                if (!checked.badKeys.includes(name)) outStates[name] = st;
+            }
+        }
+    }
+    const fingerprint = stateFingerprintOf(outStates);
     const heartbeatDue = now - lastStateEmittedAt >= STATE_BROADCAST_HEARTBEAT_MS;
     if (fingerprint === lastStateFingerprint && !heartbeatDue) {
         stateBroadcastStats.skipped += 1;
@@ -205,7 +241,7 @@ function broadcastStates(states) {
     stateBroadcastStats.emitted += 1;
     for (const listener of agent_listeners) {
         try {
-            listener.emit('state-update', states);
+            listener.emit('state-update', outStates);
         } catch (e) {
             // ★ 原来这里没有 try：**一个**面板 socket 处于半断开状态就会把这轮广播打断，
             //   后面的订阅者全都收不到（"为什么我的面板不刷新了"）。
@@ -3765,6 +3801,15 @@ function registerMapRelay(socket) {
     // 3D 地形按需拉取（terrain3d.db 要扫库，给足超时；同样不进每秒 state-update）
     socket.on('request-terrain', async (agentName, opts, callback) => {
         if (typeof opts === 'function') { callback = opts; opts = {}; }
+        // ★ t33：入参先过契约（`src/api/terrain.js` 的 TerrainRequest）。
+        //   失败回**可读原因**并沿用既有的 BAD_REQUEST 协议码（不新造码）——
+        //   面板 `refreshTerrain()` 会把 `reason` 直接显示出来。
+        const checked = parseEvent('request-terrain', opts ?? {});
+        if (!checked.ok) {
+            console.warn(`[mindserver] 拒绝 request-terrain：${checked.reason}`);
+            callback({ ok: false, code: CONTROL_CODE.BAD_REQUEST, reason: checked.reason });
+            return;
+        }
         const agent = agent_connections[agentName];
         if (!agent || !agent.in_game) {
             callback({ ok: false, reason: 'agent_not_in_game' });

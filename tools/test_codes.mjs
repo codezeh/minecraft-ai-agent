@@ -31,15 +31,24 @@ check('CODES 全是大写加下划线', CODES.every(c => /^[A-Z][A-Z_]*$/.test(c
 //   本文件的职责边界见文件头：「新模块用了新错误码但忘了注册，运行时 fail() 直接 throw」——
 //   管的正是 fail() 的实参，所以只扫 fail()。同样的收窄也应用在 preflight §3（T02）。
 const SRC = 'src';
+// ★ r13 分层（2026-11-16）：本门禁只管**动作层**错误码（contract.CODES，消费者是 agent 执行链）。
+//   协议层的码（BAD_REQUEST / INTERNAL_ERROR 等）是另一套词汇表：描述"这次请求为何不合法"，
+//   消费者是面板前端，定义在 src/api/protocol_codes.js，**不进** contract.CODES。
+//   若不按层区分，两种误判都会发生：
+//     · 协议码被判"未注册"而假红（本文件引入分层时就这样红过一次）；
+//     · 有人为过门禁把协议码塞进 CODES ⇒ 动作层多出永不会被产生的码，判据被污染。
+//   所以这里显式跳过协议层目录。新增协议层目录时同步加进 PROTOCOL_LAYERS。
+const PROTOCOL_LAYERS = new Set(['api', 'controller', 'service', 'dao', 'model']);
 const files = [];
-(function walk(d) {
+(function walk(d, topLevel) {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
         if (e.name === 'node_modules' || e.name === 'bots' || e.name.startsWith('.')) continue;
+        if (topLevel && PROTOCOL_LAYERS.has(e.name)) continue;
         const p = path.join(d, e.name);
-        if (e.isDirectory()) walk(p);
+        if (e.isDirectory()) walk(p, false);
         else if (e.name.endsWith('.js')) files.push(p);
     }
-})(SRC);
+})(SRC, true);
 
 const used = new Map();   // code -> Set<file>
 const PATTERNS = [
