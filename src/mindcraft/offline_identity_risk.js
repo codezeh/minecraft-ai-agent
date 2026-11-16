@@ -108,7 +108,7 @@ export function serverPropertiesPath() {
     const override = process.env.MC_SERVER_PROPERTIES;
     if (typeof override === 'string' && override.trim()) return override.trim();
     const here = path.dirname(fileURLToPath(import.meta.url));
-    return path.join(here, '..', '..', '..', 'server', 'server.properties');
+    return path.join(here, '..', '..', '..', 'data', 'server', 'server.properties');
 }
 
 /**

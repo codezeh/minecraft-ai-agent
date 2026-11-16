@@ -153,7 +153,7 @@ export function currentWorldDir() {
     const override = String(process.env.MC_WORLD_DIR ?? '').trim();
     if (override) return resolve(override);
     const serverDir = String(process.env.MC_SERVER_DIR ?? '').trim();
-    return join(serverDir ? resolve(serverDir) : join(REPO_ROOT, 'server'), 'world');
+    return join(serverDir ? resolve(serverDir) : join(REPO_ROOT, 'data', 'server'), 'world');
 }
 
 /** 当前生效的 world_id（从当前世界目录解析，必要时生成 sidecar）。`opts.quiet` 关掉"新建世界目录"告警。 */

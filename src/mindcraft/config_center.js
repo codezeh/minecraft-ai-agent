@@ -46,7 +46,7 @@ const REPO_ROOT = join(MC_ROOT, '..');
 const NETWORK_PATH = join(REPO_ROOT, 'config', 'network.json');
 const BACKUP_PATH = join(REPO_ROOT, 'config', 'backup.json');
 const SETTINGS_PATH = join(MC_ROOT, 'settings.js');
-const BACKUP_LOG = join(REPO_ROOT, 'logs', 'backup-auto.log');
+const BACKUP_LOG = join(REPO_ROOT, 'data', 'logs', 'backup-auto.log');
 
 /** 错误码：调用方只看 code（HTTP 层映射状态码），不解析 message。 */
 export const CONFIG_ERROR = Object.freeze({

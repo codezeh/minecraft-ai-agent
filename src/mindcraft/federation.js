@@ -27,7 +27,7 @@ export const CARD_VERSION = 1;
 /** 名片 `seq` 单调：旧名片重放必须能拒（防"把上周的名片再放一遍"）。 */
 export const MAX_PEER_ID_LEN = 64;
 /** CoreProtect 库默认位置（相对工作区根；`MC_COREPROTECT_DB` 可覆盖）。 */
-export const CP_RELATIVE_PATH = 'server/plugins/CoreProtect/database.db';
+export const CP_RELATIVE_PATH = 'data/server/plugins/CoreProtect/database.db';
 /** CoreProtect 导入游标在 `import_cursors` 里的 source 名。 */
 export const CP_IMPORT_SOURCE = 'coreprotect';
 

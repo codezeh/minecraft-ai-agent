@@ -45,7 +45,7 @@ services:
       - ./profiles:/app/profiles
       - ./bots:/app/bots
       # 必须挂：否则 sidecar 落在容器可写层，重建容器 = 新 world_id（数据看起来被清空）。
-      - ../server/world:/app/world
+      - ../data/server/world:/app/world
       #
       # ★ OPS-20（2026-11-15 审计）：容器以 **uid 1000**（Dockerfile 的 `USER node`）写这两个
       #   rw bind mount。Docker Desktop（Windows/macOS）上 bind mount 走 9p/virtiofs，属主被

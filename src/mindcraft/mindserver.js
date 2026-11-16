@@ -2642,7 +2642,7 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
         //   报告的处置是三选一、需用户拍板），而是**让风险在每次启动时可见**。
         //   读不到配置就静默跳过 —— 这条告警不该成为启动失败的原因。
         try {
-            const propsPath = path.join(__dirname, '..', '..', '..', 'server', 'server.properties');
+            const propsPath = path.join(__dirname, '..', '..', '..', 'data', 'server', 'server.properties');
             if (existsSync(propsPath)) {
                 const txt = readFileSync(propsPath, 'utf8');
                 const owners = [];
