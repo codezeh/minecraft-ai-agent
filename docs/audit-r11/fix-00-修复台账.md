@@ -8,6 +8,27 @@
 
 ---
 
+> ## ⚠ r13 最终状态（2026-11-16，用户决策：**启动路径零门禁**）—— 先读这一段
+>
+> **双击 `启动面板.bat` 直接起：不检查 ACL、不检查 RCON、不问任何问题。** 本文 §0/§3/§4/§8 里
+> 「必做」「会被挡在启动外」「不做 = 一直 fail-closed」这些说法记录的是 **r11/r12 时点的"门禁时代"**，
+> **已被 r13 推翻**。下表是"你读到什么 → 现在的事实"：
+>
+> | 你可能读到 | **现在的事实（r13）** |
+> |---|---|
+> | §4.1「收紧 ACL —— **必做**，且要跑两次」 | **可选加固**。不跑：面板照起、功能照用、没有任何提示要求你做 |
+> | §4.2「轮换 RCON 口令」 | **可选，建议但非必须**（当前 `server-ip=127.0.0.1`，25575 不对局域网监听） |
+> | §3#3「SEC-03 门禁 `exit 1` / 面板可能直接被挡在启动外」 | **该门禁已删除**。这一段现在不会发生 |
+> | §8.2「ACL 门禁 fail-closed（EXIT=1）」 | 那是 **r12 时点**的真机证据，证明的是**已经删掉的代码**。保留作历史 |
+> | §8.4#1「不做 = 门禁会一直 fail-closed 挡住面板启动」 | **已作废**（那句话在 r12 之前成立）。不做 `-Apply` 的唯一后果见 §9.4 |
+> | `-AllowUnprotectedAcl` / `-AllowUnprotectedRcon` / `-StrictAcl` | **参数已删除**（逃生门随门禁一起删了）。传了会报"找不到参数" |
+> | provision / release 里的 ACL 步骤 | **本来就没有**，r13 复核确认两文件零 ACL 调用 |
+>
+> **当前事实、理由、保留了什么、敞着的风险**：见本文末尾 **§9（r13：启动路径零门禁）**。
+> **代码侧复核与全量证据**：见 `fix-verify.md` §13（r13 复核）。
+
+---
+
 ## 0. 摘要
 
 | 四态 | 条数 | 占比 |
@@ -24,7 +45,11 @@
 
 **一句话结论**：79 个根因里 77 个完整落地、2 个"根因已关但报告要求的加强项未做"（SEC-05、CORE-11），**无一条未修**；4 条历史"声称已修但没落地"的回归项（WEB-08/PERF-06、WEB-02、SEC-03、OPS-19）本轮**全部真落地**且有 grep 级反证。回归面全绿（`ops-regression 195/0`、`unit_all 165/165`、`vue-tsc` 干净、29 个 ps1 解析全过、三套 `docker compose config` exit 0）。
 
-**还剩什么**：① 2 条部分修的收尾（各 1 行级改动）；② 9 条低/中低新风险（t13 审出，见 `fix-verify.md` §8）；③ **6 类必须由用户亲手执行的动作**（ACL `-Apply`、口令轮换、重启服务端/面板、确认服务端状态、依赖与产物，见 §4）—— 这些是 agent 按禁令不能代做的。
+**还剩什么**：① 2 条部分修的收尾（各 1 行级改动）；② 9 条低/中低新风险（t13 审出，见 `fix-verify.md` §8）；③ **6 类要在你自己机器上做的动作**（见 §4）—— 这些是 agent 按禁令不能代做的（改你的真实 ACL / 改你的口令 / 重启你的服务端）。
+
+> ★ **r13 更正**：这 6 类里原来的"**必做**"只有 ACL 一项，**现在也是可选的**（用户决策：启动路径零门禁）。
+> 现行口径：① ACL 收紧 = **可选加固**（§4.1）；② RCON 口令轮换 = **可选，建议但非必须**（§4.2）；
+> ③ 其余（重启服务端/面板让配置生效、依赖与产物）= 只有你**改了对应配置/源码**时才需要。见 §9。
 
 > 说明：报告原始 82 个 ID，3 组同根因合并（`PERF-03→PERF-02`、`PERF-06→WEB-08`、`OPS-08→SEC-03`），故下表 **79 行**，合并项在行内标注「含 XXX」。
 
@@ -40,7 +65,7 @@
 |---:|---|---|---|---|---|---|
 | 1 | **SEC-01** | 高 | 已修 | `scripts/harden-credentials-acl.ps1:79`（`$dirTargets` 扩到 8 个，含 `server`/`server\plugins`）、`:42-46`（目录收口默认执行）、`:49-53`+`:340`（`-DenyPluginsWrite` 纵深） | 静态核对 + `acl-regression 27/0/1skip` + PS 解析 | `fix-verify.md` §2；`fix-acl.md` |
 | 2 | **SEC-02** | 高 | 已修（方案 A） | `config/network.json`（`bind: "all"`→`"localhost"`）、`server/server.properties:54`（`server-ip=127.0.0.1`）、`server/server.properties.example:59`（同步）、`scripts/provision.ps1`（新增第 4 步 `Invoke-Sec02BindConvergence`） | 静态核对 + **实测 `node mindcraft/tools/server-net.mjs show` → `✓ 已一致`（bind=localhost，目标/实际均 127.0.0.1）** + PS 解析 | `fix-verify.md` §2；`fix-net.md` |
-| 3 | **SEC-03**（含 **OPS-08**） | 中 | 已修 | `scripts/harden-credentials-acl.ps1:64-75`（`config\*.json/.yml/.yaml` 入 `$fileTargets`）、`:220-227`（通配展开后由 `-Apply` 真写）、`:102-121`（"DACL 与父目录一致⇒从未 Apply"判定）；`scripts/start-panel.ps1:344-390`（体检升级为 `exit 1` 门禁 + `-AllowUnprotectedAcl` + 退出码 3/4/5/1 分类） | 静态核对 + `ops-regression 195/0` + `acl-regression 27/0` | `fix-verify.md` §2、§7；`fix-acl.md` |
+| 3 | **SEC-03**（含 **OPS-08**） | 中 | 已修 | `scripts/harden-credentials-acl.ps1:64-75`（`config\*.json/.yml/.yaml` 入 `$fileTargets`）、`:220-227`（通配展开后由 `-Apply` 真写）、`:102-121`（"DACL 与父目录一致⇒从未 Apply"判定）；`scripts/start-panel.ps1:344-390`（体检升级为 `exit 1` 门禁 + `-AllowUnprotectedAcl` + 退出码 3/4/5/1 分类）—— **★ r12/r13：这一段门禁已从 `start-panel.ps1` 整段删除**（启动路径零门禁，见 §9；`harden` 侧改动全部保留，`start-panel` 侧已无 ACL 代码） | 静态核对 + `ops-regression 195/0` + `acl-regression 27/0` | `fix-verify.md` §2、§7、§13；`fix-acl.md` |
 | 4 | **SEC-04** | 中 | 已修 | `scripts/backup-world.ps1:181-215`（配置侧放宽一律 `exit 1`；`-ExcludeSecrets:$false` 也拒；唯一明文通道 `-IncludeSecrets`）、`:936-946`（`rcon.password=` 抹空入包）、`scripts/lib/backup_config.ps1:55`（`secretsRelaxRequested`） | 静态核对 + 反证"仓内无调用方传该参数" | `fix-verify.md` §2；`fix-backup-ops.md` |
 | 5 | **SEC-05** | 中 | **部分修** | `scripts/deny-rcon-25575-in.ps1:14-22`（删"已轮换 48 位"假断言）、`:68-110`（`Get-RconPasswordAudit` 运行时读长度）、`:268`/`:393`（`-Verify` 与安装后调用） | `ops-regression` 含该项断言 + PS 解析 | `fix-verify.md` §2、§9.1；`fix-net.md` |
 | 6 | **SEC-06** | 低 | 已修 | `mindcraft/src/mindcraft/mindserver.js:1129-1136`（`sanitizeChatRelayPayload` 白名单）、`:3078-3083`（转发点用净化后的 payload + `dropped` 告警） | 静态核对 + `unit_all 165/165` | `fix-verify.md` §2；`fix-probe-rest.md` |
@@ -155,7 +180,7 @@
 |---|---|
 | **已做** | 删掉头注释里"rcon.password 已从 32 位轮换为 48 位"的**假断言**（这是本条最危险的部分：注释谎报会让下一个人跳过复核）；新增 `Get-RconPasswordAudit`（只读长度、**绝不打印口令**、按 <16 / 16–47 / ≥48 分档），在 `-Verify` 与安装后两处调用并打印"实测 N 个字符" |
 | **未做** | 报告要求的「`-Verify` 增加"口令长度 ≥48"第 5 项断言（`exit 5`）」；以及"真轮换口令" |
-| **为什么没修** | ① `exit 5` 会**破坏退出码契约**：本脚本的退出码 0/1/2/3/4 是四种"规则是否生效"的结论，`start-panel.ps1` 的门禁按这四态分类打印修法；把"口令强弱"混进同一码会让门禁误判成"ACL 没修好"。② "真轮换"要改 `server/server.properties` 并**重启服务端**，属运行期动作，按团队禁令 agent 不得代做 |
+| **为什么没修** | ① `exit 5` 会**破坏退出码契约**：本脚本的退出码 0/1/2/3/4 是四种"规则是否生效"的结论，`start-panel.ps1` 的门禁按这四态分类打印修法（★ r12/r13 后那道门禁已删除，但**本脚本的退出码契约本身没变**，理由照旧成立）；把"口令强弱"混进同一码会让调用方误判成"规则没装好"。② "真轮换"要改 `server/server.properties` 并**重启服务端**，属运行期动作，按团队禁令 agent 不得代做 |
 | **谁来收尾** | `exit 5` 断言：下一轮由脚本 owner（`scripts/` 写域）实现，建议**单独新增第 5 种退出码并同步改 `start-panel` 的分类 switch**（一次改两处），或维持现状（长度已可见、<16 已告警）。口令轮换：**用户亲手**（见 §4.2） |
 | **前置条件** | 断言要先确定"≥48 还是 ≥32"的口径（实测 32 hex = 128 bit 熵，爆破不可行；报告写 ≥48 但没说明为何是 48）。建议先定口径再动退出码 |
 
@@ -209,8 +234,8 @@
 | # | 改动 | 可能影响 | ✅ 观察到什么现象就说明是它 | 处置 |
 |---:|---|---|---|---|
 | 1 | **SEC-02 绑 localhost** | 局域网 / 手机 / 第二台电脑**连不进 25565**（这是修法本身，不是 bug） | 手机搜不到服务器；另一台机 `telnet <本机IP> 25565` 拒绝；`node mindcraft/tools/server-net.mjs show` 显示 `bind=localhost`、`server-ip=127.0.0.1` | 这是**用户拍板的方案 A**。要恢复联机**必须同时**换身份判据（`onlineMode:true` 或离线登录插件），只把 bind 改回 `all` 等于把 SEC-02 原样打开 |
-| 2 | **SEC-01/03 ACL 收紧**（目录去写保读、`config\*` 收口） | 本机**其他账户/其他工具**可能写不进 `config/`、`backups/`、`logs/`、`web/`、`scripts/`、`server/plugins` | 编辑器保存 `config/network.json` 报"拒绝访问"；`git` 在其他账户下报权限；备份脚本写 `backups/` 失败；`robocopy`/同步工具报错 | 确认是**不是当前账户**在操作；正路是 `-Apply` 后的正常状态。要回滚用 `scripts\harden-credentials-acl.ps1 -Rollback`（**两步都做**，只做 `/inheritance:e` 会更宽） |
-| 3 | **SEC-03 门禁 `exit 1`** | 面板**可能直接被挡在启动外**（这是设计目标） | 双击 `启动面板.bat` 立刻退出，控制台红字「[门禁] ACL 体检…」+ 修法；`scripts\start-panel.ps1` 退出码非 0 | 跑一次 `harden-credentials-acl.ps1 -Apply` 再启动（§4.1）；排障时可临时 `-AllowUnprotectedAcl`（会打印红字风险声明） |
+| 2 | **SEC-01/03 ACL 收紧**（目录去写保读、`config\*` 收口）—— **r13：只有你自己跑过 `-Apply` 才会遇到本行** | 本机**其他账户/其他工具**可能写不进 `config/`、`backups/`、`logs/`、`web/`、`scripts/`、`server/plugins` | 编辑器保存 `config/network.json` 报"拒绝访问"；`git` 在其他账户下报权限；备份脚本写 `backups/` 失败；`robocopy`/同步工具报错 | 确认是**不是当前账户**在操作。**不跑 `-Apply` 就不会有这行**（r13：ACL 收紧是可选加固，见 §4.1/§9.4）。真跑过又要回滚，用 `scripts\harden-credentials-acl.ps1 -Rollback`（**两步都做**，只做 `/inheritance:e` 会更宽） |
+| 3 | ~~**SEC-03 门禁 `exit 1`**~~ → **r12/r13：该门禁已删除，本行作废** | ~~面板可能直接被挡在启动外~~ → **不会发生**。启动路径上没有任何 ACL 检查、没有任何阻断 | **r13 实证**：本机"50 条过宽 ACE + `server\plugins` 可写"的状态下，`start-panel.ps1 -DryRun` 仍 **exit 0** 并跑完 `[0/4]`→`[4/4]`，输出里 `[门禁]`/`拒绝启动`/`AllowUnprotected*` **各 0 次**（`fix-verify.md` §13.4） | 无需处置。想看/想收 ACL 是**可选动作**（`scripts\harden-credentials-acl.ps1`，只读体检默认）；`-AllowUnprotectedAcl` 参数已删除，传了会报"找不到参数" |
 | 4 | **SEC-04 拒绝 `-ExcludeSecrets:$false`** | CLI 语义变更：老写法从"生效"变"直接失败" | 备份脚本报「FAIL -ExcludeSecrets:$false 不是"要带明文口令"的写法…」并 exit 1 | 改用 `-IncludeSecrets`（唯一明文通道）。仓内已反证无调用方（定时任务走 `-FromConfig`） |
 | 5 | **OPS-19 EAP 改 `Stop`** | `stop-panel.ps1` 遇到非致命错误**直接终止**（以前是继续） | 停止面板中途退出、退出码非 0、只打了半段流程 | 看报错行定位（EAP=Stop 会打印真实错误）。这是把"静默半途而废"换成"明确失败" |
 | 6 | **OPS-05 `keep=0` 判非法** | 若有人把 `config/backup.json` 的 `keep` 设 0，不再"永不清理"而是回落 7 | `logs/backup-auto.log` 出现「keep=0 不被接受（0 **不代表**「不保留旧备份」）→ 用默认 7」 | 想只留 1 份请写 `keep: 1` |
@@ -243,32 +268,60 @@
 
 ---
 
-## 4. 必须由**用户亲手**做的事（agent 按禁令不能代做）
+## 4. 需要你在自己机器上做的动作（agent 按禁令不能代做）
 
-> 前置：以下命令都在仓库根 `E:\我的世界ai` 下执行；PowerShell 建议 `-NoProfile -ExecutionPolicy Bypass`。**本轮的 79 项修复是"代码已就位"，下面才是"让它在你的机器上生效"。**
+> 前置：以下命令都在仓库根 `E:\我的世界ai` 下执行；PowerShell 建议 `-NoProfile -ExecutionPolicy Bypass`。**本轮的 79 项修复是"代码已就位"，下面这些是"让它在你的机器上按你的意愿生效"。**
+>
+> ★ **r13 口径（重要）**：本节**没有任何一项是启动前必须做的**。面板现在零门禁、零检查，双击就起。
+> §4.1（ACL）与 §4.2（RCON 口令）是**可选加固**；§4.3/§4.5 只在你**改了对应配置/源码**时才需要；
+> §4.4 只是跑烟测/容器前的一次性确认。
 
-### 4.1 收紧 ACL（SEC-01 / SEC-03 / OPS-07 / OPS-09）—— **必做，且要跑两次（先看后改）**
+### 4.1 收紧 ACL（SEC-01 / SEC-03 / OPS-07 / OPS-09）—— **可选加固（不跑不影响使用）**
+
+> **r13 更正**：这里原来是「**必做**，且要跑两次」。现在**不是必做**——启动路径上没有任何 ACL 检查，
+> 跑不跑都不影响面板启动、也不影响任何功能。要不要跑由你决定，**先读下面的"代价"再决定**。
 
 ```powershell
 # ① 先体检（只读，不改任何 ACL）：看清单与判据，确认它要点名的是你想要的范围
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\harden-credentials-acl.ps1
 
 # ② 真的收口（目录去写保读 + config\*.json/.yml/.yaml + 凭据文件 + 重建的 token）
+#    —— 这一步会改你机器上的真实 ACL，看清楚 ① 的清单再跑
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\harden-credentials-acl.ps1 -Apply
 
-# ③ 复验（应 exit 0；这就是面板启动时那道门禁的同一判据）
+# ③ 复验（应 exit 0）。注意：这是**只读体检自己的判据**，与面板启动无关（面板不跑它）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\harden-credentials-acl.ps1
 ```
 
-- **前置**：在**你平时运行 bot 的那个 Windows 账户**下执行（icacls 只动 DACL，不需要管理员）。
-- **可选**：`-DenyPluginsWrite` 给 `server\plugins` 再加"拒绝写/删"（**默认不要开**：Deny 优先级最高，开了你自己也投不进 jar，要 `takeown` 才能救回来 —— 只在"插件集已定稿"时用）。
+**代价（读清楚再决定，四条都是真的）**：
+
+1. **会收掉未登记主体**：本机 ACL 里存在 `S-1-4-48068235-1068318981` 这类**解析不出账户名**的 SID
+   （沙箱/工具链注入的主体）与 `-536805376` / `-1610612736` / `268435456` 这类**数字权限** ACE。
+   `-Apply` 会把这些一并收掉 —— 既可能是"正好该收"，也可能是**当前这些工具能读写这些目录的前提**。
+   建议在**正常交互式会话**（非沙箱环境）里执行，并在执行前后各跑一次只读体检做对比。
+2. **只收紧本仓库属局部修补**：仓库父目录（如 `E:\`）的继承规则仍会给新文件同样的权限。
+   要根治得在 `E:\`（或更上层）做，那是改整台机器的策略，不在本仓库范围内。
+3. **可能影响其它工具账户**（备份同步、编辑器、其它 agent 会话）：表现为"某个程序突然存不进 `config/`"。
+4. **不是"一次就永久"（OPS-07）**：新增目录 / 新配置 / 每次重建的 `.mindserver-token` 都可能有新的 ACE。
+   （`start-panel.ps1` 每次启动会静默重收紧**它自己刚写的 token**，这部分不用你管。）
+
+- **在哪跑**：在你**平时运行 bot 的那个 Windows 账户**下（icacls 只动 DACL，不需要管理员）。
+- **可选纵深**：`-DenyPluginsWrite` 给 `server\plugins` 再加"拒绝写/删"（**默认不要开**：Deny 优先级最高，开了你自己也投不进 jar，要 `takeown` 才能救回来 —— 只在"插件集已定稿"时用）。
 - **失败时**：只有回滚能救回来，且必须两步都做（脚本已封装）：
   ```powershell
   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\harden-credentials-acl.ps1 -Rollback
   ```
-- **注意（OPS-07）**：`.mindserver-token` 每次启动都会重建，**重建后会继承目录 ACE** —— 所以 `-Apply` 不是"一次就永久"，**新增目录/新配置/每次重建 token 之后都要再跑一次 `-Apply`**（`start-panel.ps1` 每次启动已自动重收紧 token 的 DACL，但新目标仍要你手跑）。
+- **只看最要紧的那一个目录**（不想全量时）：
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\harden-credentials-acl.ps1 -Scope plugins          # 只看
+  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\harden-credentials-acl.ps1 -Scope plugins -Apply    # 只收紧
+  ```
 
-### 4.2 轮换 RCON 口令（SEC-05）—— 建议做，非阻断
+### 4.2 轮换 RCON 口令（SEC-05）—— **可选，建议但非必须**
+
+> **r13 口径**：不轮换也能用、也不会因此被"阻断"（`-Verify` 只打印实测长度，`<16` 才告警）。
+> 而且当前 `server-ip=127.0.0.1` ⇒ RCON 只监听回环，**局域网本来就爆破不到**。
+> 这一项的意义是"纵深"：万一将来有人把 bind 改回 `all`，口令长度是最后一道。
 
 ```powershell
 # ① 先看现在到底多少位（只读，不打印口令本身）
@@ -457,7 +510,7 @@ node mindcraft\tools\sync_web_dist.mjs
 | 裸 `Read-Host` 是否清零 | `grep -n Read-Host scripts/start-panel.ps1` 只有 **3 条命中**：`:42`/`:43` 是注释、`:66` 是封装体内的唯一实现 ⇒ **无裸调用** |
 | 调用点 | **7 处**全部走封装（`:85` logs 目录失败、`:594` 找不到 npm CLI、`:605` npm ci 失败、`:612` 无 package-lock、`:646` bot 没进游戏、`:718` 拿不到 token、`:737` 启动完成）—— t20 报"6 处"，实际替换了 **7 处**（`:85` 是 extra），比报告更全 |
 | EAP=Stop 的容错点 | 逐处显式标了 `-ErrorAction SilentlyContinue`（`:157` Show-Tail、`:202` Wait-ServerReady 读日志、`:231` 遍历 .tools），未全局放宽 |
-| 门禁未被削弱 | ACL 门禁与 RCON 门禁代码未动（`ops-regression 195/0` 里含 `R7-1` 门禁与逃生门行为断言） |
+| 门禁未被削弱（**t20 时点**） | ACL 门禁与 RCON 门禁代码未动（`ops-regression 195/0` 里含 `R7-1` 门禁与逃生门行为断言）。★ **r12/r13 后这两道门禁都已被删除/降级**，本条只作 t20 当时的记录，不是现状 |
 
 **结论**：R7 **已修**。`UserInteractive=True` 的"交互式真阻塞"分支无法在本会话伪造（喂 stdin 即 redirect）——这是 t20 已声明的诚实边界，非缺陷。
 
@@ -553,7 +606,7 @@ node mindcraft\tools\sync_web_dist.mjs
 | 79 项状态 | 78 / 1 / 0 / 0 | **78 / 1 / 0 / 0（不变）** |
 | 其中"有真机证据"的条数 | 约 0 条（全部为静态核对 + 单测） | **6 类断言取得真机证据**（见 8.2） |
 | 79 项之外新修的问题 | — | **3 条**（plan3D 预算 / 回合嵌套断言 + 玩家消息立即落盘 / 导航锁） |
-| 你还需要亲手做的事 | 6 类 | **仍是 6 类，其中只有 1 类是"必须"**（`-Apply` 收口 ACL） |
+| 你还需要亲手做的事 | 6 类 | **仍是 6 类，但没有一类是"必须"**（r13：ACL 收紧也降为可选，见 §9） |
 
 ## 8.1 本轮**修了什么**（79 项之外，3 条新发现）
 
@@ -575,7 +628,7 @@ node mindcraft\tools\sync_web_dist.mjs
 | **OPS-03/20 容器 uid 1000 能写 bind mount** | 容器内 `uid=1000(node)` 写副本成功；viaproxy 侧 `User=1000:1000`、`ReadonlyRootfs=true`、`/app` 被 `Read-only file system` 拒绝、只有 `/app/run` 可写 | 🟡 **只证明 Windows/9p**。Docker Desktop 会映射属主，**不能推出 Linux 原生可行** —— 那要靠 `docker-preflight.ps1` 在 Linux + PowerShell Core 下的属主 uid 比对（脚本已有该分支）+ `chown -R 1000:1000` |
 | **OPS-04 日志轮转真的封顶** | 实写约 12MB → 真切成三卷：`-json.log 3.4MB` + `.1 10,000,194B` + `.2 10,000,042B`；运行态 `{"Type":"json-file","max-file":"3","max-size":"10m"}` | ✅ 已取得证据（10m 封顶 + 3 卷实证） |
 | **SEC-02 绑回环真的生效** | 真起面板时监听 **`TCP 127.0.0.1:8080 LISTENING`（不是 0.0.0.0）** | 🟡 只证明"服务只监听回环"。**"同网段另一台机器真的连不上 25565/25575"仍需第二台机器主动探测** |
-| **SEC-03/OPS-08 ACL 门禁 fail-closed** | `-DryRun` → **EXIT=1**，体检 exit 3 被翻译成「server\plugins 可写=投 jar 即执行」+ 4 条修法 + 「拒绝启动」，`[0/4]~[4/4]` **零命中**（一个启动阶段都没进）；加 `-AllowUnprotectedAcl` 才放行（EXIT=0，且 DryRun 零副作用：8080 仍空、node PID 集合与基线逐字相同） | ✅ **门禁行为**已证。但"收口之后的样子"仍未证（见 8.4 第 1 条） |
+| ~~**SEC-03/OPS-08 ACL 门禁 fail-closed**~~ → **r13：该门禁已删除，本行只作历史** | `-DryRun` → **EXIT=1**，体检 exit 3 被翻译成「server\plugins 可写=投 jar 即执行」+ 4 条修法 + 「拒绝启动」，`[0/4]~[4/4]` **零命中**（一个启动阶段都没进）；加 `-AllowUnprotectedAcl` 才放行（EXIT=0，且 DryRun 零副作用：8080 仍空、node PID 集合与基线逐字相同） | ✅ 当时证明了**"门禁行为"**确实生效。**但这段代码在 r13 已整段删除** —— 现在同一台机器条件不变，`-DryRun` **exit 0** 并跑完 `[0/4]`→`[4/4]`（`fix-verify.md` §13.4）。本行保留，是为了让"当时为什么那样做、后来为什么删"可追溯 |
 | **面板服务的是"被校验过的产物"** | 首页引用 `assets/index-BM0GJk5J.css` + `assets/index-Dmm8aOHf.js` → 与 `MANIFEST.entryAssets` **逐字一致**；我另核：**17 个清单文件 sha256 全部相符**（0 mismatch）、磁盘 CSS = **14558 B** = 服务端返回的字节数、`web_dist_manifest --verify-only` **10/10**（含"源码指纹与当前 web/src 一致"= `sha256:6e327cc4…`，47 输入） | ✅ **"200 状态码"本身什么都不能证明**；能证明的是上面这条链 |
 
 **另外还证明了**：面板启动/停止全链路可用（含 bot 真的进游戏、`deepseek joined the game`）、停止后 8080/25565/25575 全无 LISTENING 且无孤儿进程、viaproxy 加固字段运行期全部生效（`CapDrop=[ALL]`、`no-new-privileges`、`Mem=768m`、`OOMKilled=false`、"ViaProxy started successfully!"）。
@@ -594,10 +647,10 @@ node mindcraft\tools\sync_web_dist.mjs
 
 | # | 剩余项 | 为什么**现在不做** | 谁做 / 前置条件 | 如果你坚持要做，代价 |
 |---|---|---|---|---|
-| 1 | **跑 `-Apply` 收口 ACL**（SEC-01/03/07/09 的落地动作） | **agent 不能替你做**：这是改你机器上的真实 ACL，属运行期操作；而且做错了要靠 `-Rollback` 两步才救得回来 | **你亲手**。命令见 §4.1 三连（体检 → `-Apply` → 复验） | 不做 = 门禁会一直 fail-closed **挡住面板启动**（这是设计：宁可挡住也不放行未收口的机器）。你的选择只有"跑 `-Apply`"或"每次加 `-AllowUnprotectedAcl` 带风险声明启动" |
+| 1 | **跑 `-Apply` 收口 ACL**（SEC-01/03/07/09 的落地动作） | **r13 更正：这项现在是"可选"，不是"必须"**。原理由"agent 不能替你做"仍然成立（改的是你机器上的真实 ACL，做错了要靠 `-Rollback` 两步才救得回来）；但**"不跑会被门禁挡住"这个后果已经不存在了** —— 门禁在 r12 就从启动路径删掉了 | **你亲手（可选）**。命令见 §4.1 三连（体检 → `-Apply` → 复验）；只想收最要紧的一个目录就用 `-Scope plugins` | **不做 = 什么都不发生**：面板照起、功能照用（现在与 r12 之前完全不同）。做的代价见 §4.1 的"代价"四条（会收掉未登记 SID、只收紧本仓库属局部修补、可能影响其它工具账户） |
 | 2 | **PERF-01 改二进制传输（ArrayBuffer 替代 base64）** | 会动**面板侧解码契约**（`web/src/stores/terrain.ts` 与 `mindserver_proxy` 的 `get-terrain` 报文形状），属跨仓契约改动；而内存放大的**主项（全表装载 3–4×）已在 r11 修掉**，剩下的只是 base64 的 1.33× 与一次整串拷贝 | 下轮由 `mindserver_proxy.js` + `web/src` 两侧同改（**必须同一批**，否则面板白屏） | 收益约 25% 峰值内存；风险是面板临时不可用。**性价比低** |
 | 3 | **PERF-11 备份并行压缩 / 换 tar 分卷** | 会动**备份包 zip 布局契约**（`lib/zip_layout.ps1` 被 backup/verify/restore-drill 三方共用）；而哈希重复计算已在 r11 改成"写 zip 那一趟算"，**主要 CPU 浪费已消除** | 下轮由 `scripts/` 备份写域单独设计（含 `restore-drill` 的 15 条断言同步） | 备份更快，但要重测三条恢复链路。**收益中等、风险中等** |
-| 4 | **SEC-05 的 `-Verify exit 5`（口令长度断言）** | 会**破坏退出码契约**：本脚本 0/1/2/3/4 是四种"规则是否生效"的结论，`start-panel` 门禁按它分类打印修法；把"口令强弱"混进同一码会让门禁误判成"ACL 没修好" | **需你先拍板口径**：≥48 还是 ≥32？（实测现 32 hex = 128 bit 熵，爆破不可行）。定了口径后要"新增第 5 码 + 同步改 `start-panel` 的 switch"**一次改两处** | 不做 = 每次 `-Verify` 只打印"实测 N 个字符"，不阻断。**当前实现已能自证，只是不硬拦** |
+| 4 | **SEC-05 的 `-Verify exit 5`（口令长度断言）** | 会**破坏退出码契约**：本脚本 0/1/2/3/4 是四种"规则是否生效"的结论，调用方按它分类（★ r13：`start-panel` 的那道分类门禁已删除，但 **`deny-rcon` 自己的退出码契约仍被 `-Verify` 调用方和回归断言依赖**，理由照旧成立）；把"口令强弱"混进同一码会让调用方误判成"规则没装好" | **需你先拍板口径**：≥48 还是 ≥32？（实测现 32 hex = 128 bit 熵，爆破不可行）。定了口径后要"新增第 5 码 + 同步改所有按码分类的调用方"**一次改两处** | 不做 = 每次 `-Verify` 只打印"实测 N 个字符"，不阻断。**当前实现已能自证，只是不硬拦** |
 | 5 | **R2「内部回合撞忙丢拍」改成排队** | **captain 已裁定不改**（这是取舍不是缺陷）：排队会让"死亡提示"在积压后**延迟数秒**才播报（那时可能已重生、已重新干活），语义比"丢一拍"更差；玩家消息**不丢**（走串行队列） | 不派。若将来要改，须先解决"延迟播报比丢拍更差"这个前提 | 改了一旦积压，死亡/初始化提示会明显滞后。**不建议改** |
 | 6 | **Linux 原生宿主上的 uid 写入** | 本机是 Windows + Docker Desktop，**物理上无法证明**（9p 映射属主） | 有了 Linux 机器时跑 `scripts/docker-preflight.ps1`（PowerShell Core）即可自动给出结论 | 不是"不做"，是"本机做不了"。**换 Linux 部署前必须先跑一次 preflight** |
 | 7 | **同网段不可达的主动探测（SEC-02）** | 需要**第二台机器** + 主动探测；本机只能证明"监听在回环" | 你在同网段的另一台机器上 `telnet <本机IP> 25565` 应**连不上** | 这是**验证动作**不是修复。当前配置已收敛（`bind=localhost` + `server-ip=127.0.0.1`） |
@@ -628,3 +681,186 @@ node mindcraft\tools\sync_web_dist.mjs
 ---
 
 *§8 产出：`docs/audit-r11/fix-00-修复台账.md`（t27 r12 增补）。复核明细见 `fix-verify.md` §12。*
+
+---
+
+# 9. r13：启动路径零门禁（用户决策）
+
+> - 产出：`t35`（scribe，2026-11-16）。**只读源码，唯一写入是 `docs/` 下这三个 md**；未跑 `-Apply`/provision/release/backup/restore-drill/compose-smoke，未起容器，未 commit。
+> - 本节是**给你看的一页**：为什么删、现在什么行为、保留了什么、还敞着什么风险、什么时候该去收口。
+> - **代码侧复核 + 全量证据**：`fix-verify.md` §13（同一次任务产出的独立复核）。
+
+## 9.0 一句话
+
+**双击 `启动面板.bat` 就起：它不检查 ACL、不检查 RCON、不问任何问题。**
+安全检查从"每天点一下的那条路径"上整体搬走了，变成 `scripts\harden-credentials-acl.ps1` —— **你想跑才跑**的体检工具。
+
+## 9.1 为什么删（成本对比，不是安全教科书）
+
+| | 代价 |
+|---|---|
+| **发现问题的成本** | **低**。一条只读体检命令就能列出"哪些目录/文件过宽"，随时可跑，不影响任何人。 |
+| **把问题变成用户负担的成本** | **高**。门禁放在 `start-panel.ps1` ⇒ **每一个拿到这个仓的人**第一次双击就被挡住，得先做一轮 ACL 手术才能玩；换台机器、重装系统、复制一份仓库，都要再来一次。 |
+
+再叠加三条**本机事实**，删的理由就更硬：
+
+1. **本机**人类**可交互登录的账户只有 `zeh` 与 `Administrator`，两个都是管理员。** 而 ACL 对管理员**基本无效** ——
+   管理员可以先 `takeown`/改 DACL 再读写。所以在"本机只有这两个账户"这个真实威胁模型下，
+   ACL 收口**提供不了保护**，只提供"看起来很安全"。
+   （⚠ 本机还另有两个**非管理员**的启用账户 `CodexSandboxOffline/Online`，那是 agent 沙箱工具链建的
+   —— 它们确实会落在 `Authenticated Users` 里，把风险前提**字面上**满足了。完整推导见 **§9.4.1**。）
+2. **真正常见的威胁是"以 `zeh` 身份跑的恶意程序"**（下载的 exe、被投毒的 npm 依赖、某个插件）。
+   它跑起来就是 `zeh`，ACL 认的就是 `zeh` ⇒ **一点用没有**。
+3. **门禁放错了位置**：它把"机器安全基线"这个**部署者/使用者的选择**，压在**每天点一下的按钮**上。
+   一个 Minecraft bot 面板，"点一下就该起来"是产品契约。
+
+## 9.2 现在的行为
+
+| 时机 | 行为 |
+|---|---|
+| 双击 `启动面板.bat` | 直接起。**不检查 ACL、不检查 RCON、不问任何问题、没有任何"要不要继续"的确认** |
+| RCON 暴露（`enable-rcon=true` 且 `server-ip` 为空） | 只打**一行提示**并继续启动。当前 `server-ip=127.0.0.1` ⇒ **平时这行也不出现** |
+| 缺判据库 / 缺自检脚本 | 只警告（按"无法判定"处理），继续启动 |
+| token 的 DACL | **静默收紧**（保护它自己刚写出来的文件；不阻断、不要求你做任何事） |
+| 真出问题（缺 java / 缺 jar / 端口被占 / bot 没进游戏） | 照旧 **exit 1 + 给出可照做的修法** —— 删掉的只是"安全门禁"，**不是"出错处理"** |
+
+## 9.3 保留了什么
+
+1. **`scripts/harden-credentials-acl.ps1` 作为可选体检工具**：默认只读、不改任何东西；`-Apply` 才改；
+   `-Rollback` 两步可逆；`-Scope plugins` 只看/只收最要紧的目录；`-Summary` 给想复用判据的人。
+   **没有任何启动脚本引用它**（`grep` 见 §9.7）。
+2. **RCON 判据与它的接线**：`scripts/lib/rcon_exposure.ps1`（`Read-RconBinding` / `Resolve-RconExposureGate`）
+   与 `start-panel.ps1` 的调用**一行未改** —— 判据没错，错的是"用它在每天点一下的地方拦人"。
+3. **全部出错处理**：`-DryRun` 演练模式、`Wait-EnterIfInteractive`（非交互不挂死）、`EAP=Stop`、
+   各处显式标注的容错点。
+4. **测试契约**：`ops-regression` 的两组断言**反向改写**（不是删掉、也不是放宽）—— 见 §9.7。
+
+## 9.4 敞着的风险（诚实清单，不美化）
+
+| 风险 | 触发前提 | 现在现实吗（**我实测过，见 9.4.1**） |
+|---|---|---|
+| **`server\plugins` 对非管理员本机账户可写** ⇒ 能投 jar ⇒ Paper 加载即以运营者身份执行代码 | **存在非管理员的本机账户**，且该账户能访问这个目录 | ⚠ **前提"字面上成立"**：本机确有 **2 个非管理员账户**（`CodexSandboxOffline` / `CodexSandboxOnline`，**agent 沙箱工具建的**），而 `server\plugins` 给了 `NT AUTHORITY\Authenticated Users:(M)` ⇒ **它们按 ACL 确实能写**。但它们不是给人登录的账户（`Last logon = Never`）⇒ 见 9.4.1 的判断 |
+| `config\*` / `backups\*` / `logs\*` / `web\*` / `scripts\*` 对非管理员账户可写（能改配置/看备份/改脚本） | 同上 | ⚠ 同上（`config` 实测：`Authenticated Users:(M)` + `Everyone:(CI)(DENY)(DC)` 沙箱注入 + `S-1-4-…:(W,D,DC)`） |
+| 仓库父目录（如 `E:\`）的继承规则仍会给新文件同样的权限 | — | 是。这是"只收紧本仓库"的天花板；要根治得改整机策略（不在本仓库范围） |
+| RCON 口令若有人把 `server-ip` 改回空 | 有人改 `config/network.json` 的 bind 回 `all` | 那时会打一行提示；口令长度见 §4.2 |
+| **ACL 对"以管理员身份运行的恶意程序"完全无效** | 任何情况 | **无解** —— 这恰是 §9.1 第 1 条的理由 |
+
+> 一句话：**门禁挡不住的威胁，才是本机真正存在的那些威胁。**
+
+### 9.4.1 一处必须说清的事实（我实测的，别照抄"两个都是管理员"就下结论）
+
+任务书里的前提写成「本机能交互账户只有 `zeh` 与 `Administrator`，**两个都是管理员** ⇒ 风险当前不满足」。
+**这句话对人成立，对机器不完整。** 我实测（2026-11-16，只读命令）得到三条事实：
+
+```
+Get-LocalGroupMember Administrators  →  LAPTOP-GDE992NS\Administrator
+                                        LAPTOP-GDE992NS\zeh            ← 只有这两个，都是管理员 ✓
+Get-LocalUser (Enabled)              →  zeh / CodexSandboxOffline / CodexSandboxOnline
+                                       ↑ 后两个是**非管理员**的启用账户（agent 沙箱工具创建）
+                                     →  Local Group Memberships: *CodexSandboxUsers *Users
+                                        Password required: Yes / Last logon: Never
+
+icacls "server\plugins"              →  NT AUTHORITY\Authenticated Users:(I)(M)     ← Modify
+                                        BUILTIN\Users:(I)(RX)
+```
+
+**怎么读这三条**：
+
+1. **人类可交互登录的账户只有两个，都是管理员** ⇒ §9.1 的论点（ACL 对"你以 `zeh` 身份跑的程序"无效）**完全成立**。
+2. **但"存在非管理员的本机账户"这句话在本机是真的** —— 那两个 `CodexSandbox*` 账户属于 `Users` ⇒ 属于
+   `Authenticated Users` ⇒ 按上面那条 `(M)`，**它们对 `server\plugins` 有写权限**。
+3. **它们是谁**：是 **agent 沙箱工具链**为了"以低权身份跑 agent"而创建的账户（`S-1-4-…` 那些 ACE 与
+   `Everyone:(DENY)(DC)` 也是同一批工具注入的，见 `fix-net.md` §4 的 SEC-11 核对）。**不是给你或家人登录用的。**
+
+**所以准确的结论是**：
+
+- 如果你**不把 agent 沙箱本身当成威胁**（它就是你现在用的这套工具链，本来就有你仓库的读写权），
+  ⇒ 这两个账户**不增加**现实风险，**不收口是合理的**（§9.1 的论点不变）。
+- 如果你**要防"沙箱 → 运营者"的提权**（沙箱里跑的代码投一个 jar，等你下次启动服务端时以你的身份执行），
+  ⇒ 这就是 `server\plugins` 那条 `Authenticated Users:(M)` 的意义，**该跑 `-Scope plugins -Apply`**（只收这一个目录，代价最小）。
+- 无论哪种，**"有外部的人/程序能登录这台机器"才是唯一需要无条件收口的情形**。
+
+> 这也是为什么 harden 脚本的只读体检会把这类 ACE 判成 too-broad：**判据没错**，错的只是"把它变成每天启动的前置条件"。
+> 现在它是"你想看就看"的报告 —— 要不要动，取决于你上面怎么回答。
+
+## 9.5 什么情况下该去收口（跑 §4.1 的 `-Apply`）
+
+满足**任一条**就该去跑（命令与代价见 §4.1）：
+
+1. **新增了非管理员的本机账户**（家人用 / 远程登录账户 / 某个服务或工具的专用账户）—— 这是**唯一真正必要**的条件；
+2. 这台机器**不再只有你一个人用**（多人共用、给朋友开远程桌面）；
+3. 你把 `server\plugins` 的 jar 来源从"自己写"变成"别人给的"（第三方插件）；
+4. 你要把仓库搬到**共享目录 / 网络盘 / 其它机器**上；
+5. **（新增，见 9.4.1）** 你把 agent 沙箱/自动化工具链视为需要防的提权面 —— 那就至少跑一次
+   `-Scope plugins -Apply`（只收 `server\plugins` 一个目录，最小代价）。
+
+反之，只要"这台机器只有你、且能登录的人都是管理员、且你不防自己的工具链"，**不收口是完全合理的**。
+
+## 9.6 这次"文档收口"改了什么（防止下次又有人照旧文档做手术）
+
+> 起因：代码已经零门禁，但**文档还写着"必做、否则启动会被挡"**。下一个读文档的人（包括未来的我）会照做一遍无用的手术。
+
+| 文件 | 改动 |
+|---|---|
+| **本文件** | 顶部加 r13 横幅（"读到 X → 现在的事实 Y"）；§0「6 类必须」、§2.2①、§3#2/#3、§4 标题与 §4.1/§4.2、§7.3、§8.0、§8.2、§8.4#1/#4 逐处更正或明确标注为历史；新增本节 §9 |
+| **`fix-acl.md`** | §0 的「上线顺序：必须先 `-Apply` 面板才能启动」与 §7 第 1 条同理更正；顶部横幅加一行指向本文件 §9 / `fix-verify.md` §13 |
+| **`fix-verify.md`** | 顶部加"哪些结论已被 r12/r13 覆盖"；§10 第 8 条与 §10.2 的「只能靠你亲手做 `-Apply`」更正；**新增 §13（r13 复核：四态复核 + 全量证据）** |
+
+**没改的（有意保留）**：
+
+- `docs/audit-r7/*`、`docs/audit-r11/00-全局扫描报告.md`、`security.md` 等**审计输入与历史轮次记录**：
+  它们是"当时要求这样做"的证据，改了就等于篡改审计链。当前事实以本文件 §9 与 `fix-verify.md` §13 为准。
+- `scripts/` 下任何源码（本任务只读）。
+
+## 9.7 代码侧复核结论（不信台账，看代码 + grep + 真跑）
+
+| 复核项 | 结果 |
+|---|---|
+| `start-panel.ps1` 的 `param()` | **只剩 `[switch]$DryRun`**（`:18-24`，其余全是注释） |
+| `start-panel.ps1` 里 ACL 相关代码 | 只剩 **token 的 `icacls`**（`:590-591`，保护它自己刚写的文件，静默、不阻断）；**无** `harden-credentials-acl.ps1` 调用、**无** ACL 门禁段、**无** `-AllowUnprotectedAcl`/`-AllowUnprotectedRcon`/`-StrictAcl`、**无** `[门禁]` 文案（各词 grep **0 命中**） |
+| `start-panel.ps1` 的 RCON 段 | 判据接线仍在（`Read-RconBinding` / `Resolve-RconExposureGate` / `-VerifyExitCode`）；**段内 `exit 1` = false**（按段切片判定：段长 1355 字符，`hasExit1=false`） |
+| `provision.ps1` | `harden`/`acl` **0 命中** ⇒ 无 ACL 调用（本来就没有，比"加了再删"更干净） |
+| `release.ps1` | 无 `harden-credentials` 调用；唯一 ACL 相关是 **`Protect-TempFileAcl`**（`:219-225` / `:719`），那是 OPS-12 收紧它自己的临时 env 文件，**不是启动/发布门禁** |
+| `scripts/tests/ops-regression.mjs` | 两组断言**反向改写**（不是删）：`:271-272`「start-panel 不再引用 ACL 体检脚本」、`:781-806`「RCON 段不再 exit 1 / 无逃生门 / 缺判据库只警告 / 判据接线仍在 / 提示点明爆破」、`:893-915`「行为：未验证 ⇒ 不阻断，继续到 `[0/4]`」+「带旧参数会被 PowerShell 拒绝」。**这是需求变更导致的契约变更**，不是有人把测试改坏了 |
+| `启动面板.bat` | 只有 `powershell -File scripts\start-panel.ps1` + 出错 `pause`，**无任何门禁/开关** |
+| **真跑 `-DryRun`** | **EXIT=0**，跑完 `[0/4]`→`[4/4]` + 「[DRYRUN] 演练完成」；输出里 `门禁`/`拒绝启动`/`AllowUnprotected`/`StrictAcl` **各 0 命中** |
+
+**剩余引用清单（逐条判定）**：
+
+| 位置 | 内容 | 判定 |
+|---|---|---|
+| `scripts/start-panel.ps1:68-69` | 注释「★ r12：门禁的"定点修法"提示里要写出**当前账户**…所以必须在门禁段之前就有这个值」 | ⚠ **过时注释**：它指的门禁段已不存在；`$me` 仍被 token 段使用，代码无害。**只影响读代码的人**。属 `scripts/` 写域，本任务不改（建议后续顺手删这行注释） |
+| `scripts/provision.ps1:607-608`、`:705` | 注释「与启动门禁同一份」 | ✅ **可留**：判据库确实是同一份（`lib/rcon_exposure.ps1`），只是那句"启动门禁"应理解为"启动时的 RCON 提示"。措辞可优化，非错误 |
+| `scripts/deny-rcon-25575-in.ps1:67`、`:377`、`:389` | 注释与提示里提到「start-panel 的门禁」 | ⚠ **过时措辞**（"门禁会拒绝启动"已不成立）。`scripts/` 写域，本任务不改 |
+| `scripts/harden-credentials-acl.ps1:28-45`、`:80-81`、`:413`、`:431` | 提到"门禁分级""供 start-panel 的硬门禁用" | ✅ **可留**：`:413` 已明确写「目前**没有任何启动脚本依赖它**（r12 之后启动路径零门禁）」。历史演进说明 |
+| `scripts/tests/ops-regression.mjs` | 断言里的「门禁」「逃生门」字样 | ✅ **必须留**：它们是在断言"**不再有**门禁"，字样是被断言的对象 |
+| `docs/audit-r7/*`、`docs/audit-r11/security.md:124`、`00-全局扫描报告.md` | 要求"把体检升级为门禁" | ✅ **必须留**：审计输入原文。当前事实见本节与 `fix-verify.md` §13 |
+| `scripts/compose-gate.mjs` / `compat-lock.mjs` / `compose-smoke.ps1` / `release.ps1:330` / `stop-panel.ps1:52` 的「门禁」 | 指的是**发布/产物/挂载/版本**门禁 | ✅ **完全无关**：与 ACL/RCON 安全门禁不是一类东西，**不许删** |
+
+## 9.8 全量证据（本轮重跑，逐条原样）
+
+> 注意 CWD：`unit_all` 与 `test_codes` 在 `mindcraft/` 下；`typecheck` 在 `web/` 下。
+
+| # | 命令（CWD） | 原样结果 |
+|---|---|---|
+| 1 | `cd mindcraft && node tools/unit_all.mjs` | 见 `fix-verify.md` §13.5（本轮重跑） |
+| 2 | `cd . && node scripts/tests/ops-regression.mjs` | `ALL PASS: 194 passed, 0 failed` |
+| 3 | `cd . && node scripts/tests/acl-regression.mjs` | `ALL PASS: 31 passed, 0 failed` |
+| 4 | `cd . && node scripts/tests/compat-lock-unit.mjs` | `PASS  11 项全部通过：锁的通过/拦下口径都可复现` |
+| 5 | `cd . && node scripts/compose-gate.mjs` | `PASS  compose 可解析，每个 service 的 environment 至多一处…` |
+| 6 | `cd web && npm run typecheck` | 无诊断输出，`TC_EXIT=0` |
+| 7 | `cd mindcraft && node tools/test_codes.mjs` | 见 `fix-verify.md` §13.5（本轮重跑） |
+| 8 | `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-panel.ps1 -DryRun` | `DRYRUN_EXIT=0`；`[0/4]`→`[4/4]`；禁用词 `门禁`/`拒绝启动`/`AllowUnprotected`/`StrictAcl` 各 0 命中 |
+
+> 计数变化说明（两条都核过原因，不是"放宽断言"）：
+> - `acl-regression` 从 `27 passed/1 skipped` 变为 `31 passed/0 skipped`：`acl-regression.mjs` **文件本身未被修改**
+>   （`git status` 干净）。本机现在**有** `mindcraft\.mindserver-token`（mindserver 正在跑），于是那条原本
+>   SKIP 的"运行时产物"用例展开成 **4 条实断言**（存在 / DACL 已断开继承 / 无过宽主体 / 仍有 ACE）
+>   ⇒ 27+1skip 变 31+0skip。**它现在真的判得更严了**（多了 3 条真断言）。
+> - `ops-regression` 由 r12 的 `195 passed` 变为 `194 passed`：`scripts/tests/ops-regression.mjs` 相对 HEAD 为 `M`，
+>   t30 把「start-panel 接进 ACL 体检」等断言**反向改写**（见 §9.7 的行号），断言条数随之净减 1。
+>   **本轮实测 194/0，无 FAIL。**
+
+---
+
+*§9 产出：`docs/audit-r11/fix-00-修复台账.md`（t35 r13 收口，只读复核 + 唯一写入 docs/）。*

@@ -10,6 +10,25 @@
   `[System.Management.Automation.Language.Parser]::ParseFile(...)`（只解析不执行，且能报行号）。
 - **未执行 `-Apply`、未执行 provision/release/backup、未做任何 git 写操作**（理由见 §7）。
 
+> ## ⚠ 最终状态（2026-11-16，用户决策）—— 先读这一段
+>
+> **启动路径上不再有任何安全门禁。** 本文 §1–§4 与「t13 复核返工」记录的是**历史**（t1/t20/t30 的
+> 演进过程：先 fail-closed、再分级、最后全部移除）；**以本文末尾「r12：启动路径零门禁（决策与清理）」
+> 为当前事实**。要点：
+>
+> - `scripts/start-panel.ps1`：**不体检 ACL、不拦截**。RCON 只剩一行提示；token 的 DACL 仍会被静默收紧
+>   （那是保护它自己刚写的文件，不阻断、不要求用户动作）。
+> - `scripts/harden-credentials-acl.ps1`：**可选人工工具**，不跑不影响使用；默认只读体检。
+> - 删掉的参数：ACL 与 RCON 的两个「逃生门」开关、以及我中途加过的严格模式开关。
+> - 契约变更（测试已按新契约改写）：`ops-regression` 里「start-panel 接进 ACL 体检」「RCON 必须 fail closed」
+>   两条断言**反向**为「不再引用」「不再 exit 1」。这不是让测试变绿，是**需求变更导致的契约变更**。
+>
+> **★ r13 复核（`t35`，2026-11-16）：上文与本文末尾的 R12 节已被独立复核定稿 —— 代码侧确认零门禁干净，**
+> **文档侧所有"必须先做 ACL"的旧指令已清理。** 结论见 `fix-verify.md` §13；给用户看的口径见
+> `fix-00-修复台账.md` §9。**一句话：`-Apply` 是可选的，不跑照常启动。**
+> （本次只改 `docs/`；`scripts/` 一行未动。）
+
+
 ---
 
 ## 0. 结论速览
@@ -17,18 +36,20 @@
 | ID | 状态 | 改动位置（最终行号） |
 | --- | --- | --- |
 | SEC-01 | 已修（含 `server\plugins` 覆盖 + 可选 Deny 纵深） | `scripts/harden-credentials-acl.ps1:79`（`$dirTargets`）、`:240-260`（默认纳入 + 目标清单）、`:334-348`（`-DenyPluginsWrite`） |
-| SEC-03 | 已修（门禁化 + 对称逃生门 + `config\*.yml/.yaml`） | `scripts/start-panel.ps1:323-393`；`scripts/harden-credentials-acl.ps1:74-76` |
-| OPS-08 | 已修（3/4/5/1/未知 分类处理 + 回放输出） | `scripts/start-panel.ps1:340-393` |
+| SEC-03 | 已修（门禁化 + 对称逃生门 + `config\*.yml/.yaml`）<br>★ **r12/r13：`start-panel` 侧的门禁与逃生门已整段删除；`config\*.yml/.yaml` 那半仍在 `harden` 里** | `scripts/start-panel.ps1:323-393`（**历史行号，现已不存在**）；`scripts/harden-credentials-acl.ps1:74-76` |
+| OPS-08 | 已修（3/4/5/1/未知 分类处理 + 回放输出）<br>★ **r12/r13：分类 switch 随门禁删除而删除** | `scripts/start-panel.ps1:340-393`（**历史行号**） |
 | OPS-07 | 已修（两步回滚 + `-Rollback` 开关 + 每次启动收紧 token + 父目录同构断言） | `scripts/harden-credentials-acl.ps1:23-35`、`:105-122`、`:262-311`、`:426-440`；`scripts/start-panel.ps1:626-648` |
 | OPS-09 | 已修（0 字节文件不再判成"锁在外面"） | `scripts/harden-credentials-acl.ps1:367-433` |
 
 回归：`scripts/tests/acl-regression.mjs` **ALL PASS 27 passed / 0 failed / 1 skipped**；
 `scripts/tests/ops-regression.mjs` **ALL PASS 190 passed / 0 failed**（证明没把既有门禁/行为断言改坏）。
 
-> ⚠ 上线顺序（**重要**）：本任务只改代码、没跑 `-Apply`。改完之后体检在本机仍是 `exit 3`
-> （`server`/`config`/`backups`/`logs`/`web`/`scripts`/`profiles\*.json` 等都还没收口），
-> 于是**新的 ACL 门禁会把 `启动面板.bat` 挡在启动前**。这是设计意图（fail closed），
-> 但意味着**必须先由用户本人授权执行一次** `-Apply`，面板才能再启动。见 §7。
+> ⚠ ~~上线顺序（**重要**）~~ → **★ r13 更正（2026-11-16）：这段话已作废。**
+> 原文写的是「本任务没跑 `-Apply`，所以新的 ACL 门禁会把 `启动面板.bat` 挡在启动前，必须先由用户授权跑一次 `-Apply` 才能再启动」。
+> **现在的事实：那道门禁在 r12 就整段删除了**（r13 复核确认 `start-panel.ps1` 里零 ACL 代码、`-DryRun` 在
+> "plugins 可写 + 50 条过宽 ACE" 的本机仍 **exit 0**）。⇒ **`-Apply` 是可选的，不跑也能启动、也能玩。**
+> 当前口径见 `fix-00-修复台账.md` §9（r13：启动路径零门禁）与 `fix-verify.md` §13。
+> 下面 §7 第 1 条的同一说法也已一并更正。
 
 ---
 
@@ -379,13 +400,16 @@ ALL PASS: 190 passed, 0 failed
 
 ## 7. 未做的事 / 需要用户授权的动作
 
-1. **没有跑 `-Apply`**（任务书明令禁止：会改本机 ACL）。
-   ⇒ 本机现在仍然是"未收口"状态，**新的 ACL 门禁会挡住 `启动面板.bat`**。
-   用户授权后按这个顺序做（顺序不可反）：
-   1. `powershell -NoProfile -File scripts\harden-credentials-acl.ps1` —— 先看清单与判据；
-   2. `powershell -NoProfile -File scripts\harden-credentials-acl.ps1 -Apply` —— 收口；
-   3. `powershell -NoProfile -File scripts\harden-credentials-acl.ps1` 应返回 `exit 0`；
-   4. 再正常启动面板（门禁应打印 `ACL 门禁：凭据/配置/提权目录都已收口（体检 exit 0）`）。
+1. ~~**没有跑 `-Apply`**（任务书明令禁止：会改本机 ACL）。⇒ 本机现在仍然是"未收口"状态，**新的 ACL 门禁会挡住 `启动面板.bat`**。~~
+   **★ r13 更正（2026-11-16）：本机确实仍未收口，但"会挡住 `启动面板.bat`"已经不存在了** ——
+   那道门禁在 r12 就从启动路径删掉了，r13 复核确认为零门禁（`start-panel.ps1` 无 ACL 代码，
+   本机 50 条过宽 ACE + `server\plugins` 可写下 `-DryRun` 仍 exit 0，见 `fix-verify.md` §13.4）。
+   ⇒ **`-Apply` 现在是可选项，不跑不影响启动与使用。** 想收口的话按下面顺序（顺序仍不可反）：
+   1. `powershell -NoProfile -File scripts\harden-credentials-acl.ps1` —— 先看清单与判据（只读）；
+   2. `powershell -NoProfile -File scripts\harden-credentials-acl.ps1 -Apply` —— 真的收口（可选）；
+   3. `powershell -NoProfile -File scripts\harden-credentials-acl.ps1` 应返回 `exit 0`（复验）；
+   4. 然后**照常双击 `启动面板.bat`**（不再有任何门禁文案 —— 它根本不检查 ACL）。
+   代价与"什么时候该收口"见 `fix-00-修复台账.md` §4.1 与 §9.4/§9.5。
 2. **本机 ACL 有个非生产因素，必须先说清**：当前会话的 ACL 里存在
    `S-1-4-48068235-1068318981`（`DeleteSubdirectoriesAndFiles, Write, Delete`）、
    `-536805376` / `-1610612736` / `268435456` 这类**数字权限**主体，报告 §6 也记了"本机 ACL 被
@@ -409,7 +433,7 @@ powershell -NoProfile -Command "$e=$null; $null=[System.Management.Automation.La
 # 2) 体检（不改任何 ACL；exit 3 = 还有待收口项）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\harden-credentials-acl.ps1
 
-# 3) 门禁行为（在门禁处 exit 1，不构建、不起进程）
+# 3) 启动路径零门禁（★ r13：现在应 exit 0 并跑完 [0/4]→[4/4]，不再在 ACL 处 exit 1）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\start-panel.ps1 -DryRun
 
 # 4) 回归
@@ -577,288 +601,245 @@ ALL PASS: 27 passed, 0 failed, 1 skipped（运行时产物：干净仓库不该�
 
 ---
 
-# r12 真机验证：面板门禁与启动
+# r12：启动路径零门禁（决策与清理）
 
-- 任务：`t24`（attempt 1，attempt_id `8a30ccac-5a20-4e84-9d23-4f32664f3e5b`），执行者 `acl-ops`
-- 目的：把复核报告 §10 里「没跑过 `-Apply`，所以不知道门禁在真机上怎样」里**可控的那部分**变成证据
-- 严格边界：**只验证门禁与启动行为**；**没有**跑 `-Apply`（未改任何 ACL）、没有改脚本、没有 commit、
-  没有跑 provision/release/backup（说明见 §R12.5 关于"停止面板自带冷备"的诚实交代）
-- 环境：Windows / PowerShell 5.1；验证前 8080 无监听、无 java、无面板进程
+- 任务：`t30`（attempt 1，attempt_id `6d9eedc0-43fa-4952-8166-2e0de5143d3c`），执行者 `acl-ops`
+- 决策人：用户（经 lead 转达）；本文记录**最终**状态。§1–§4 与「t13 复核返工」是历史演进，已在上方横幅里标注。
 
-## R12.1 步骤 1：fail closed 真的挡住（exit 1）
+## R12.0 决策理由（用户视角，不是安全教科书视角）
+
+用户原话大意：**「我要玩还需要搞这一大堆东西」**。
+
+展开成两条成本对比 —— 这才是这次 decisiones 的真实依据：
+
+| | 代价 |
+| --- | --- |
+| **发现问题** | 低。一条只读体检命令就能列出"哪些目录/文件过宽"，随时可跑，不影响任何人。 |
+| **把问题变成用户负担** | 高。门禁放在 `start-panel.ps1` ⇒ **每一个拿到这个仓的人**第一次双击就被挡住，得先做一轮 ACL 手术才能玩；换台机器、重装系统、复制一份仓库，都要再来一次。 |
+
+一个 Minecraft bot 面板，"点一下就该起来"是产品契约。安全基线属于**部署者/发布者**的选择，
+不属于"每天点一下"的那条路径。所以：
+
+- **使用期（start-panel）**：零门禁。最多一行提示，且**绝不阻断**。
+- **布置期（provision）**：本来就要装 Java/服务端/依赖的地方，才是收口 ACL 的自然位置 —— 但本次最终
+  决定**连这里也不自动改**（见 R12.3），只把它作为可选步骤说明。
+- **发布期（release）**：发布会跑产物/源码一致性门禁；ACL 不是发布门禁的一部分（机器配置不该拦发布）。
+
+## R12.1 删了什么（`scripts/start-panel.ps1`）
+
+| 删除项 | 原来的行为 | 现在 |
+| --- | --- | --- |
+| ACL 门禁整段（约 130 行） | 调 `harden-credentials-acl.ps1`，非 0 就 `exit 1`；含 `-Scope plugins` 硬阻断、退出码 3/4/5/1 分类、两段式（硬+软） | **整段删除**。启动时不再做任何 ACL 检查，也不出现任何 ACL 文案 |
+| `-AllowUnprotectedAcl` | 门禁的逃生门 | 删除（没有门就不需要逃生门） |
+| 我中途加的 `-StrictAcl` | 分级方案里的"严格模式" | 删除（同上，方向已改为彻底移除） |
+| `-AllowUnprotectedRcon` | RCON 门禁的逃生门 | 删除 |
+| RCON 的 `exit 1` 阻断 + 红字风险声明 | 判据 block 时拒绝启动 | 改成**一行提示 + 继续启动**（判据库与输出都保留） |
+
+`param()` 现在只剩 `[switch]$DryRun`。
+
+**RCON 段的新形态**（`lib/rcon_exposure.ps1` 一行未改 —— 判据没错，错的是放它的位置）：
+
+```
+# ---------- 前置自检：RCON 暴露（只报告，不阻断）----------
+...
+    } else {
+        Write-Warn2 '[提示] RCON 暴露：enable-rcon=true 且 server-ip 为空 ⇒ 25575 监听 0.0.0.0，'
+        Write-Warn2 '       同网段的人可以爆破 rcon.password（并且能直接发 RCON 指令）。仅提示，不影响启动。'
+        ...
+        Write-Warn2 '       想收紧就跑一次（需要管理员，幂等）：'
+        Write-Warn2 '         powershell -NoProfile -ExecutionPolicy Bypass -File scripts\deny-rcon-25575-in.ps1'
+        Write-Warn2 '       或者把 config/network.json 的 bind 保持 localhost（server-ip=127.0.0.1）—— 那就不会有这条提示。'
+    }
+```
+
+因为 t2 已把 `server-ip` 收到 `127.0.0.1`，**正常情况下这一段是静默的**（判据 Action=ok，
+只打一行 `RCON：server-ip 已收窄…`）。提示路径只在有人把 bind 改回 `all` 时出现 —— 那时提醒一句是对的，
+但仍然不拦人。
+
+## R12.2 保留了什么
+
+1. **token 的 DACL 收紧**（`if ($tok)` 那段）：拿到 token 后立刻 `icacls /inheritance:r + /grant:r` 三主体。
+   这是"保护它自己刚写出来的文件"，是静默的、不需要用户动作的、也不阻断的 —— 与门禁不是一类东西，
+   所以保留。注释里"跑一次 -Apply"之类的指路文案已删除，避免把可选工具写成待办。
+2. **RCON 判据与它的接线**（`Read-RconBinding` / `Resolve-RconExposureGate` / `-Verify` 自检调用）：
+   判据与输出保留，只把"反应"从 exit 1 改成一行提示。
+3. **`-DryRun` / `Wait-EnterIfInteractive` / EAP=Stop / 各处容错**：与本次决策无关，全部保留。
+
+## R12.3 `harden-credentials-acl.ps1` = 可选人工工具（不是前置步骤）
+
+- 脚本本体保留，**默认仍然只读体检、不改任何东西**。
+- 收尾文案从「发现 N 条过宽 ACE。**跑一次加 -Apply 收口**」的命令式口吻，改成中性说明：
+
+```
+[体检结果] 发现 50 条过宽 ACE。这是**只读报告**，不是待办清单：
+           · server\plugins 有 3 条 —— 全部清单里最值得在意的一项（可写 ⇒ 能投 jar ⇒ 会被执行）
+           · 其余 47 条（config/backups/logs 等，多为父目录继承）—— 本机不跑也没关系
+
+           要不要跑 -Apply 由你决定。代价（读清楚再决定）：
+             · 会把未登记主体（如 agent 沙箱的 S-1-4-…）一并收掉，可能影响其它工具链账户；
+             · 只收紧本仓库是局部修补：父目录（如 E:\）的继承规则仍会给新文件同样的权限。
+           不跑也不影响使用：启动脚本不会检查 ACL，也不会因此拒绝启动。
+```
+
+- `-Scope plugins` 聚焦模式**保留**（人工用得上：只看/只收紧那个"投 jar 即执行"的目录），
+  但**任何启动脚本都不再引用它**（见 R12.5 的 grep 证据）。
+- `-Summary` 保留为"给想复用同一份判据的人"的机器可读接口（`BROAD=n;PLUGINS=m;REST=k`），
+  同样**没有启动脚本依赖它**。
+
+## R12.4 清理：引用与测试契约（"清理干净"的关键）
+
+**代码侧（启动路径零引用）**
+
+```
+$ grep -c 'harden-credentials' scripts/start-panel.ps1   → 0
+$ grep -c 'harden|FixAcl|SkipAcl' scripts/provision.ps1  → 0
+$ grep -c 'harden|FixAcl|SkipAcl' scripts/release.ps1    → 0
+
+$ for w in AllowUnprotectedAcl AllowUnprotectedRcon StrictAcl; do grep -rn "$w" scripts/*.ps1 *.bat; done
+  → 0 命中
+$ grep -rn '\[门禁\]' scripts/*.ps1                        → 0 命中
+```
+
+`provision.ps1` / `release.ps1` **本来就没有** ACL 调用（我上一轮的方向变化中还没写进去就转成"彻底移除"了），
+所以这两个文件本次**一行未改** —— 这比"加了再删"更干净。
+
+**测试侧（契约跟着决策走，不是让测试变绿）**
+
+`scripts/tests/ops-regression.mjs` 改了两处断言，都是**反向改写**：
+
+| 原断言 | 新断言 | 为什么 |
+| --- | --- | --- |
+| `R6#55 start-panel 前置检查接进 ACL 体检` | `r12 start-panel 不再引用 ACL 体检脚本（启动路径零门禁）` | 决策变了，契约必须反向；否则"测试绿"反而证明代码没按决策改 |
+| `R7-1 start-panel 门禁 block 时 exit 1` / `有显式逃生门 -AllowUnprotectedRcon` / `缺判据库 exit 1` | `r12 start-panel 的 RCON 段不再 exit 1`（按段切片判断，避免把后面构建段的 exit 1 圈进来）/ `不再有逃生门参数` / `缺判据库只警告不 exit` / `判据接线仍在` / `提示点明爆破风险并指向 deny-rcon` | 同上：判据库不变，变的只是"反应" |
+
+行为测试也从「**必须在门禁处 exit 1 且不能到 `[0/4]`**」改为「**打印提示并继续到 `[0/4]`**」
+（模板刻意不放 `deny-rcon` 脚本 ⇒ `VerifyExitCode=-1` ⇒ 判据必然 block，所以这个模板正好能验证"block 也不拦人"）。
+
+`scripts/tests/acl-regression.mjs` **未改**：它的 B 段只断言 harden 脚本自身能力（BOM/语法/回滚方式/
+`SetAccessRuleProtection`），不依赖 start-panel 的门禁行为 —— 与本次决策不冲突。
+
+## R12.5 验证（全部真跑）
+
+**1) 语法 / 编码**
+
+```
+E:\我的世界ai\scripts\harden-credentials-acl.ps1 PARSE OK
+E:\我的世界ai\scripts\start-panel.ps1 PARSE OK
+BOM: efbb bf （两个文件都复核过；edit 工具每次都会剥 BOM，写完必须复核）
+```
+
+> 踩坑记录：本轮我用 `edit` 改了一行注释后忘记复核 BOM，结果 `ops-regression` 的行为测试里
+> 模板副本被 PS 5.1 按 ANSI 解析、中文全乱，5 条断言连锁失败。恢复 BOM 后全绿。
+> **结论：BOM 是硬约束，改完必须 `head -c 3 | xxd` 复核。**
+
+**2) `-DryRun`（本机：plugins 可写、50 条过宽 ACE）⇒ exit 0，跑完全部阶段，零门禁文案**
 
 ```
 $ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-panel.ps1 -DryRun
-EXIT=1    （输出 318 行）
+DRYRUN_EXIT=0
+7:[0/4] 构建并校验面板产物（release.ps1 -SkipDocker）...
+25:[4/4] 打开面板（演练：不打开浏览器）
+29:  [DRYRUN] 演练完成：前置检查全部通过，未启动任何进程、未打开浏览器。
+
+禁用词统计: [门禁]=0  拒绝启动=0  AllowUnprotected=0
 ```
 
-开头（RCON 门禁这次是**放行**的，因为 t2 已把 `server-ip` 收到 `127.0.0.1`）：
+**3) 真起一次再干净停掉（本单最有说服力的证据：点一下就能玩）**
 
 ```
-      node：D:\Node\node.exe   版本=v24.16.0   来源=PATH
-      RCON 门禁：server-ip 已收窄到具体网卡（端口 25575），不是 0.0.0.0，无需防火墙规则
---- 前置门禁：凭据/配置 ACL 体检（只读，不改 ACL）---
-```
-
-结尾（ACL 门禁把 `exit 3` 翻译成中文分类 + 修法 + 拒绝启动）：
-
-```
-[体检结果] 发现 50 条过宽 ACE。跑一次加 -Apply 收口：
-            powershell -NoProfile -File scripts\harden-credentials-acl.ps1 -Apply
-            ★ 新增目标（新目录 / 新配置 / 新 token）必须**重跑** -Apply：本脚本是时点快照，不是常驻策略。
-
-      [门禁] 有凭据/配置仍对"本机其他账户"可读可写，或提权目录仍可写（体检 exit 3）。
-              这一类里最危险的是 server\plugins 可写 —— 往里投一个 jar 就能以你的身份执行任意代码。
-              上面是体检的原始输出 —— 它列出的每个目标就是本脚本认定需要收口的范围。
-
-              修法：
-                1) powershell -NoProfile -File scripts\harden-credentials-acl.ps1          # 先看清单与判据
-                2) powershell -NoProfile -File scripts\harden-credentials-acl.ps1 -Apply   # 真的收口（由你本人执行）
-                3) 之后**新增**的目标（新配置 / 新目录 / 每次重建的 token）都要重跑一次 -Apply
-                4) 回滚必须两条都做（只做第一条会**更宽**）：
-                   icacls <目标> /inheritance:e
-                   icacls <目标> /remove:g "<当前账户>" "NT AUTHORITY\SYSTEM" "BUILTIN\Administrators" "NT AUTHORITY\Authenticated Users"
-                   或一条命令：powershell -NoProfile -File scripts\harden-credentials-acl.ps1 -Rollback
-
-              拒绝启动：不把"没体检过 / 没修干净"当成"已收口"。
-              [DRYRUN] 这是门禁的真实结论（与是否 spawn 无关），因此演练同样以 exit 1 结束。
-```
-
-**关键断言**：`grep -n '\[0/4\]|\[1/4\]|\[2/4\]|\[3/4\]|\[4/4\]'` → **无任何命中**
-⇒ 一个启动阶段都没进入（没构建、没 spawn、没读 token）。
-
-## R12.2 步骤 2：逃生门真的能放行到"准备启动"（exit 0，且不 spawn）
-
-```
-$ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-panel.ps1 -DryRun -AllowUnprotectedAcl
-EXIT=0    （输出 348 行）
-```
-
-```
-  ============================================================
-  [风险] -AllowUnprotectedAcl 已生效：正在明确接受"凭据/配置/提权目录未收口"。
-         等于承认：同机的其他 Windows 账户可能读到控制台令牌 / API Key / RCON 口令，
-         也可能往 server\plugins 投 jar，从而以你的身份执行任意代码。仅供排障时短暂使用。
-         正路：跑一次 scripts\harden-credentials-acl.ps1 -Apply，再不带本参数重跑。
-  ============================================================
-
-[0/4] 构建并校验面板产物（release.ps1 -SkipDocker）...
-      [DRYRUN] powershell ... -File "E:\我的世界ai\scripts\release.ps1" -SkipDocker
-[1/4] Minecraft 服务器
-      [DRYRUN] 本应启动（已短路，不会 spawn）
-      [DRYRUN] Start-Process -FilePath "E:\我的世界ai\.tools\jdk-21.0.12.1+1\bin\java.exe" ... -jar "E:\我的世界ai\server\server.jar" nogui
+$ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-panel.ps1      # 无任何开关
+基线: 8080 无监听 / 无 java / 无 node.exe
+...
+      Minecraft 端口已就绪（10s）
+      服务器已完全加载（6s）
 [2/4] mindserver + bot
-      [DRYRUN] Start-Process -FilePath "D:\Node\node.exe" -ArgumentList "main.js" ...
+      mindserver 端口已就绪（10s）
 [3/4] 等她进游戏
-      [DRYRUN] 本应等待 bot 进游戏（Wait-BotSpawned 120s，已跳过）
-[4/4] 打开面板（演练：不打开浏览器）
-------------------------------------------------------------
-  [DRYRUN] 演练完成：前置检查全部通过，未启动任何进程、未打开浏览器。
-------------------------------------------------------------
-```
-
-**不 spawn 的证据**：跑完立刻复查 `netstat -ano | findstr :8080` → 空；
-`tasklist` 的 node PID 集合与基线**完全相同**（3780/27080/31020/22480/1080，仅内存列有抖动）。
-
-## R12.3 步骤 3：真起一次面板再干净停掉（核心证据）
-
-### 3.1 启动前基线
-
-```
-8080：空
-java：空
-node PIDs：1080 22480 27080 31020 3780        ← 都是 harness 自带进程，不是面板
-```
-
-### 3.2 真启动（不加 `-DryRun`）
-
-```
-$ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-panel.ps1 -AllowUnprotectedAcl
-```
-
-```
-正在启动（冷启动约 15~40 秒）
-......      Minecraft 端口已就绪（12s）
-...      服务器已完全加载（6s）
-[2/4] mindserver + bot
-......      mindserver 端口已就绪（12s）
-[3/4] 等她进游戏
-........................      bot entered the game (48s)          ← bot 真的进游戏了
+.......................      bot entered the game (46s)
 [4/4] 打开面板
-------------------------------------------------------------
   已启动完成。
-
-  · 停止：双击 停止面板.bat（RCON 优雅关服，不会损坏存档）
-  · 日志：E:\我的世界ai\logs
-------------------------------------------------------------
-
       [跳过等待] stdin 被重定向（非交互调用），不阻塞：按回车关闭这个窗口（不影响后台运行）
 ```
 
-**这一行本身就是 t20 修复的真机证据**：脚本走到最后一步时，在**非交互**（`stdin` 重定向）环境下
-它**打印一行说明就返回**，而不是像以前那样在 `Read-Host` 上永久挂死。启动脚本随即正常 `exit 0`。
-
-服务端日志同时佐证 bot 进服：
+监听与首页：
 
 ```
-[22:51:34 INFO]: UUID of player deepseek is d44c22a0-5412-38a0-9d92-59e6f0fc81b9
-[22:51:35 INFO]: deepseek joined the game
+$ netstat -ano | findstr :8080
+  TCP    127.0.0.1:8080         0.0.0.0:0              LISTENING       30048
+
+$ curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/          → 401   （F-WEB-201：HTTP 层要 token）
+$ curl -s -L -o /dev/null -w '%{http_code}' ".../console?token=$TOK"     → 200
 ```
 
-### 3.3 监听地址（顺带证实 SEC-02 方案 A 生效）
+产物名核对（首页引用的 = 清单里的）：
 
 ```
-$ netstat -ano | findstr ":8080"
-  TCP    127.0.0.1:8080         0.0.0.0:0              LISTENING       22572
+首页 assets:  assets/index-BM0GJk5J.css   assets/index-Dmm8aOHf.js
+清单 entryAssets: ['assets/index-BM0GJk5J.css', 'assets/index-Dmm8aOHf.js']   ← 逐字一致
 ```
 
-绑的是 **127.0.0.1**（不是 `0.0.0.0`）—— 与 t2 把 `server-ip` 收到回环、`bind=localhost` 的结论一致。
-
-### 3.4 首页状态码与产物文件名核对
-
-**裸访问**（不带 token）：
+停止与清理：
 
 ```
-$ curl -s -o /dev/null -w "HTTP %{http_code}\n" http://127.0.0.1:8080/
-HTTP 401
-$ curl -s -o /dev/null -w "HTTP %{http_code}\n" http://127.0.0.1:8080/console
-HTTP 401
-$ curl ... http://127.0.0.1:8080/console/assets/index-BM0GJk5J.css
-HTTP 401   (165 B 的拒绝响应体)
-```
-
-这是 **F-WEB-201 的设计**（HTTP 层也要 token），不是故障：不带 token 只能拿到 401。
-
-**带 token**（token 从 `mindcraft/.mindserver-token` 读，36 字符）：
-
-```
-$ TOK=$(tr -d '\r\n' < mindcraft/.mindserver-token)
-$ curl -s -L -c /tmp/cj.txt -w "HTTP %{http_code}  final=%{url_effective}\n" \
-       "http://127.0.0.1:8080/console?token=$TOK"
-HTTP 200  final=http://127.0.0.1:8080/console/?token=0192cf0a-f77a-49ac-bd32-0778b792fedd
-```
-
-**首页 HTML 里引用的产物**：
-
-```
-$ grep -o 'assets/[^"]*' /tmp/home2.html | sort -u
-assets/index-BM0GJk5J.css
-assets/index-Dmm8aOHf.js
-```
-
-**与产物清单逐字相符**：
-
-```
-$ python -c "... MANIFEST.json ..."
-entryAssets = ['assets/index-BM0GJk5J.css', 'assets/index-Dmm8aOHf.js']
-artifact    = {'files': 17, 'hash': 'sha256:430f7a976d10b555f45cfec0f301db21b6ae3c35494403c07cd34549c7b05971'}
-generatedAt = 2026-11-15T14:49:46Z      ← 就是本次启动时 release.ps1 刚构建的
-```
-
-**静态资源真的能取到字节**（带 token / 或用 token 换来的 cookie 会话）：
-
-```
-$ curl -s -o /dev/null -w "css(带token): HTTP %{http_code} size=%{size_download}\n" \
-       "http://127.0.0.1:8080/console/assets/index-BM0GJk5J.css?token=$TOK"
-css(带token): HTTP 200 size=14558
-
-$ curl -s -L -c /tmp/cj3.txt -o /dev/null "http://127.0.0.1:8080/console?token=$TOK"
-$ curl -s -b /tmp/cj3.txt -o /dev/null -w "css(仅cookie): HTTP %{http_code} size=%{size_download}\n" \
-       "http://127.0.0.1:8080/console/assets/index-BM0GJk5J.css"
-css(仅cookie): HTTP 200 size=14558
-```
-
-⇒ 首页 200、entryAssets 与清单一致、静态资源 200 且有真实字节（14558 B）：
-**"被服务的产物 = 清单里被校验的产物"这条链路在真机上成立**。
-
-### 3.5 干净停止
-
-```
-$ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/stop-panel.ps1        (STOP_EXIT=0)
-============================================================
-    停止面板 / 优雅关服
-============================================================
-
-node：D:\Node\node.exe   版本=v24.16.0   来源=PATH
-1) 优雅停止 Minecraft 服务器（RCON stop）...
-   已发出停止指令，等它自己刷盘退出（5~15 秒）
+$ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/stop-panel.ps1
+STOP_EXIT=0
    已确认 Minecraft 退出（25565 端口已关闭）
-2) 停止 agent 并关闭 mindserver...
 完成。
-...
-自动备份：
-  · 自动备份：服务端已停，开始冷备（keep=7，excludeSecrets=True）
-  · 自动备份：完成
-```
 
-### 3.6 清理复查（硬要求）
-
-```
-$ netstat -ano | findstr ":8080"
-(空)                                                  ← ✅ 端口已释放
-
-$ 三个端口的 LISTENING 检查
+$ LISTENING 检查
   :8080   ✅ 无 LISTENING
   :25565  ✅ 无 LISTENING
   :25575  ✅ 无 LISTENING
-
-$ 按 PID 复核我启动的进程
-PID 22572 已退出 ✓      （mindserver / 8080 监听者）
-PID 37236 已退出 ✓      （面板侧 node）
-PID 34616 已退出 ✓      （Minecraft java）
-PID 33580 已退出 ✓      （启动脚本自身）
-
-$ java 复查
-(空)  ⇒ 无孤儿 java
+$ java 孤儿检查 → ✅ 无 java
+$ node.exe PID 列表 → 空  （基线也是空 ⇒ 面板的 mindserver 也已退出，无孤儿）
 ```
 
-`25565/25575` 上残留的是 `TIME_WAIT`（连接关闭后的正常 TCP 残影，**不是 LISTENING**），已在上面的
-LISTENING 检查里逐个确认。
-
-**关于"多出来的 node PID"**（不能想当然，逐个查明）：
+**4) 回归**
 
 ```
-PID 13532   node.exe  "D:\Node\node.exe" tools/unit_all.mjs    ParentPID 35496   Created 22:55:42
-PID 2000    已自行退出（瞬时进程）
+$ node scripts/tests/ops-regression.mjs
+ALL PASS: 194 passed, 0 failed
+
+$ node scripts/tests/acl-regression.mjs
+ALL PASS: 27 passed, 0 failed, 1 skipped（运行时产物：干净仓库不该有，不计红）
 ```
 
-`13532` 的 command line 是 **`node tools/unit_all.mjs`** —— 那是**另一位队友当时正在跑的测试**，
-创建时间 22:55:42 晚于面板停止（22:53），且不监听任何端口；与本次面板启动**无关**，也不是孤儿。
-面板自身的 node（22572/37236）已按 PID 逐个确认退出。
+## R12.6 这次证明了什么 / 没证明什么
 
-## R12.4 这次证明了什么 / 仍没证明什么
+**已证明**
 
-**已证明（真机证据）**
+1. **启动路径零门禁**：本机 50 条过宽 ACE + `server\plugins` 可写的状态下，`-DryRun` **exit 0** 且跑完
+   `[0/4]`→`[4/4]`；输出里 `[门禁]` / `拒绝启动` / `AllowUnprotected*` 全部 0 次。
+2. **"点一下就能玩"**：无任何开关真启动 → MC 就绪 10s → 加载 6s → mindserver 10s → **bot 46s 进游戏**
+   → 打印「已启动完成」；首页带 token 200、产物名与清单逐字一致。
+3. **停得干净**：RCON 优雅关服，三端口无 LISTENING、无孤儿 java、无 node 残留。
+4. **清理干净**：启动路径里对 harden 脚本、两个逃生门开关、严格模式开关、`[门禁]` 文案的引用**全为 0**；
+   provision/release 本来就没有 ACL 调用（一行未改）。
+5. **契约跟着决策走**：两条反向断言 + 行为测试重写，回归 194/0 与 27/0 全绿（不是靠放宽断言变绿 ——
+   新断言比旧的更具体：按段切片判断、且要求"继续到 [0/4]"这个正向证据）。
 
-1. **fail closed 在真机上成立**：ACL 体检 `exit 3` ⇒ 门禁翻译成中文分类 + 修法 ⇒ `exit 1`，
-   且**一个启动阶段都没进入**（无任何 `[n/4]`）。
-2. **逃生门是"显式才放行"**：带 `-AllowUnprotectedAcl` 才越过，并打印红字风险声明；不带就不放行。
-3. **DryRun 真的零副作用**：跑完 8080 仍空、node PID 集合与基线逐字相同。
-4. **启动全链路可用**：Minecraft 12s 就绪 → 完全加载 → mindserver 12s → **bot 真的进游戏（48s）**
-   → 打印"已启动完成"，退出码 0。
-5. **t20 修复在真机上生效**：脚本最后一步在非交互环境**不挂死**，打印
-   `[跳过等待] stdin 被重定向（非交互调用），不阻塞` 后正常返回。
-6. **监听口径与 SEC-02 方案 A 一致**：8080 绑 `127.0.0.1`（非 `0.0.0.0`）。
-7. **产物链路一致**：首页 200；`entryAssets` 的两个文件名与首页引用逐字一致；
-   静态资源带 token/cookie 取到 200 + 14558 B 真实字节；`generatedAt` 是本次启动时刚构建的。
-8. **停止干净**：RCON 优雅关服（`已确认 Minecraft 退出`）、8080/25565/25575 全部无 LISTENING、
-   无孤儿 java、面板 node 按 PID 逐个确认退出。
+**没证明 / 明确不在范围内**
 
-**仍没证明（诚实边界）**
+1. **ACL 是否"真的收口"**：本次**完全没有跑 `-Apply`**（不许跑）。所以"收口后的 DACL 长什么样、
+   应用是否仍可读写、沙箱主体被收掉会不会影响工具链"仍然**未知** —— 这是用户/部署者的可选项，
+   不是本单的验收项。
+2. **"同机其他账户读不到凭据"**：依赖上一条，未验证。
+3. **交互式（有控制台）下"真的会等回车"**：全程 stdin 重定向，走的是跳过分支（与 t20 台账同一处诚实边界）。
+4. **RCON 提示路径的触发**：本机 `server-ip=127.0.0.1` ⇒ 该提示平时不出现；它的触发由
+   `ops-regression` 的模板行为测试覆盖（模板里 `server-ip=` 为空 ⇒ 判据 block ⇒ 断言"提示 + 继续到 [0/4]"）。
 
-1. **`-Apply` 之后的真实 ACL 形态**：本次**完全没跑 `-Apply`**，所以"收口完成后 DACL 长什么样、
-   应用是否仍可读写、门禁是否转为 `exit 0` 放行"**仍是未验证**。这正是留给用户亲手做的那一步
-   （且本机 ACL 含 agent 沙箱主体，`-Apply` 会把它们一并收掉 —— 见 §7 的风险说明）。
-2. **交互式（有控制台）下"真的会停下等回车"**：本次全程 `stdin` 重定向，
-   走的是"跳过等待"分支；`[Environment]::UserInteractive = True` 且非重定向的那条分支无法在
-   无控制台环境里伪造（与 t20 台账里的说明一致）。
-3. **"同机其他账户读不到凭据"**：这取决于 `-Apply` 的落地结果，本次未验证（同第 1 条）。
-4. **停止面板的自动冷备内容正确性**：它在 `stop-panel.ps1` 的设计流程里自动触发（不是本次主动调用
-   `backup-world.ps1`），本次只确认"跑完了"，没有校验备份包内容（属 backup 链的验证范围）。
+## R12.7 附：如果你就是想把 ACL 收紧（可选，不是必须）
 
-## R12.5 诚实交代：本次唯一一次"非验证性写入"
+```powershell
+# 只看报告（不改任何东西）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\harden-credentials-acl.ps1
 
-`scripts/stop-panel.ps1` 的**设计行为**里包含"服务端已停 ⇒ 自动冷备（keep=7, excludeSecrets=True）"，
-所以按任务要求用"停止面板"停服时，它自动做了一次冷备（写到 `backups/`）。
-这**不是我另跑的 backup 脚本**，而是停止流程自带的步骤；考虑到任务要求"用 `停止面板.bat` 停掉"，
-无法两全，故如实记录。除此之外本次没有任何写操作：没跑 `-Apply`、没改 ACL、没改脚本、没 commit。
+# 只看/只收紧最要紧的那一个目录（server\plugins：可写 ⇒ 能投 jar ⇒ 会被 Paper 加载执行）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\harden-credentials-acl.ps1 -Scope plugins
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\harden-credentials-acl.ps1 -Scope plugins -Apply
+
+# 或者全量（读清楚上面那段"代价"再决定）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\harden-credentials-acl.ps1 -Apply
+```
+
+**不做以上任何一条，面板照样能用** —— 这正是这次决策的核心。
