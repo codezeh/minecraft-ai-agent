@@ -12,7 +12,7 @@
  *   宁可抛错，让人一眼看到"还没接上"。
  *
  * ══ 迁入时的顺序（写在这里，免得下次重新想）══
- *   1. 先把 SQL 抽到 `dao/board_dao.js`（dao 是 SQL 唯一出口；board_store.js 里那份删掉）；
+ *   1. 先把 SQL 抽到 `dao/board.js`（dao 是 SQL 唯一出口；board_store.js 里那份已删，P2 完成）；
  *   2. 再把状态机/事务边界搬进本文件（logic 层）；
  *   3. 最后把 `board_store.js` 的对外函数改成本 service 的调用方，或直接删掉旧路径；
  *      在那之前**旧路径是唯一真相**，别让两套实现同时活着（ADR-0002「迁移边界」）。
@@ -40,7 +40,7 @@ export function createLocalBoardImpl(deps) {
             throw new NotImplementedError(
                 'board/local.listJobs',
                 '现役实现在 src/agent/library/board_store.js 的查询路径。迁移前置：先把其中的 SQL 抽到 '
-                + 'src/dao/board_dao.js（dao 是 SQL 唯一出口，见 ADR-0002），再把状态机搬到这里。'
+                + 'src/dao/board.js（dao 是 SQL 唯一出口，见 ADR-0002；P2 已迁完 SQL），再把状态机搬到这里。'
                 + `本单（t32）只建骨架，不搬业务代码。本次入参：${JSON.stringify(q ?? {})}${modeNote}`
             );
         },
@@ -55,7 +55,7 @@ export function createLocalBoardImpl(deps) {
             throw new NotImplementedError(
                 'board/local.countJobs',
                 '现役计数在 board_store.js（jobs 表按 state 分组）与面板统计路径。迁移前置同上'
-                + `（先有 dao/board_dao.js）。本次入参：${JSON.stringify(q ?? {})}`
+                + `（dao/board.js 已在 P2 落地）。本次入参：${JSON.stringify(q ?? {})}`
             );
         },
     };

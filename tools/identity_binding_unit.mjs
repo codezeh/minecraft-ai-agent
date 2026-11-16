@@ -451,18 +451,27 @@ const now = Date.now();
 {
     const read = (p) => readFileSync(path.join(__dirname, p), 'utf8');
     const ms = read('../src/mindcraft/mindserver.js');
+    // ★ P1（controller 拆分，move-only）：身份事件搬到 controller/identity_controller.js，
+    //   `disconnect` 里"作废本会话未核销码"那段搬到 controller/channel_controller.js。
+    //   断言判据一字未改，只是抽查对象跟着代码走；"在 token 门后"改用**装配关系**证明（见 D3）。
+    const idCtl = read('../src/controller/identity_controller.js');
+    const chSrc = read('../src/controller/channel_controller.js');
     check('D1 mindserver 提供 identity-issue-code / identity-status / identity-unbind 三个事件',
-        /socket\.on\('identity-issue-code'/.test(ms)
-        && /socket\.on\('identity-status'/.test(ms)
-        && /socket\.on\('identity-unbind'/.test(ms));
+        /socket\.on\('identity-issue-code'/.test(idCtl)
+        && /socket\.on\('identity-status'/.test(idCtl)
+        && /socket\.on\('identity-unbind'/.test(idCtl));
     check('D1b 生成码走限流（不能让面板刷出一堆码）',
-        /identity-issue-code'[\s\S]{0,900}takeToken\(socket, 'identity-issue-code'/.test(ms));
+        /identity-issue-code'[\s\S]{0,900}takeToken\(socket, 'identity-issue-code'/.test(idCtl));
     check('D1b2 三个身份事件都只允许面板连接（agent 通道不能自己给自己发码）',
-        (ms.match(/panel_only/g) || []).length >= 3 && /isPanelConnection\(\)/.test(ms));
+        (idCtl.match(/panel_only/g) || []).length >= 3 && /isPanelConnection\(\)/.test(idCtl));
     check('D2 面板断开时作废它签发的未核销码',
-        /revokeSessionCodes\(/.test(ms));
+        /revokeSessionCodes\(/.test(chSrc));
     check('D3 三个事件都注册在 io.on(\'connection\') 里（= 在 token 门后）',
-        ms.indexOf("socket.on('identity-issue-code'") > ms.indexOf("io.on('connection', (socket) =>"));
+        // 事件本身在 identity_controller；必须是"由 io.on('connection') 里的注册调用装上"的，
+        // 否则就绕过了握手门 —— 这两件事合起来才等价于原来的"handler 写在 connection 回调里"。
+        /socket\.on\('identity-issue-code'/.test(idCtl)
+        && ms.indexOf('registerIdentityController(socket, controllerDeps)')
+            > ms.indexOf("io.on('connection', (socket) =>"));
     const spec = JSON.parse(read('../src/mindcraft/public/settings_spec.json'));
     check('D3b 启动时若"从未绑定过任何身份"会打一次可照做的提示（升级影响）',
         /还没有任何玩家身份绑定/.test(ms) && /!claim <码>/.test(ms)

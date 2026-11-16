@@ -31,6 +31,11 @@ import { join } from 'node:path';
 // ★ BOARD-003：`attemptSeqOfJob` —— "这张单现在是第几次尝试"的**唯一口径**
 //   （收尾归属校验 attemptGuardSql / 保留序号 / 客户端都读它，避免各判一遍）。
 import { claimsConflict, normalizeClaimKeys, parseClaimKey, attemptSeqOfJob } from './board_claims.js';
+// ★ P2 dao 收口：board 域的 SQL 已经搬进 `src/dao/board.js`（SQL 唯一出口）。
+//   本文件保留**全部业务判断**与**事务边界**，只把"按条件取/写哪些行"交给 dao。
+//   纪律：SQL 文本零变化 —— 搬迁前后用 `node tools/board_dao_parity.mjs --sql-trace`
+//   抓"实际执行的 SQL 集合"逐条比对（迁移前 sha256 见 docs/audit-r11/fix-probe-rest.md）。
+import * as boardDao from '../../dao/board.js';
 
 /** 任务单状态（06 §4 原表，别自造）。 */
 export const JOB_STATE = Object.freeze({
@@ -100,145 +105,17 @@ export const BOARD_RESULT_CODES = Object.freeze({
     ORPHAN_PARENT: 'ORPHAN_PARENT',
 });
 
-/** 默认最大尝试次数。 */
-export const DEFAULT_MAX_ATTEMPTS = 3;
+/** 默认最大尝试次数（★ 与 DDL 的 `DEFAULT` 同源：真的那份在 `model/entity/board_job.js`）。 */
+export const DEFAULT_MAX_ATTEMPTS = boardDao.DEFAULT_MAX_ATTEMPTS;
 
 // ───────────────────────────────────────────────────────────────────────────
 // 建库 / 打开
 // ───────────────────────────────────────────────────────────────────────────
 
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS jobs (
-    id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL DEFAULT 'personal',
-    parentId TEXT,
-    title TEXT, skill TEXT, args TEXT,
-    why TEXT, priority INTEGER NOT NULL DEFAULT 5,
-    source TEXT, assignee TEXT,
-    requires TEXT, claims TEXT,
-    state TEXT NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    maxAttempts INTEGER NOT NULL DEFAULT ${DEFAULT_MAX_ATTEMPTS},
-    lease_owner TEXT, lease_until INTEGER,
-    progress TEXT, checkpoint TEXT, result TEXT,
-    interrupted TEXT,
-    notBefore INTEGER, repeat_ms INTEGER,
-    dependsOn TEXT,
-    createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state, priority, createdAt);
-CREATE INDEX IF NOT EXISTS idx_jobs_lease ON jobs(lease_until);
-
--- 预约表（06 §9.2）。B1 建表未填，B3 起真正使用：
---   id    = 持有它的任务单 id
---   key   = block:x,y,z / area:x,y,z:r / container: / station: / entity: / item:
---   owner = 哪只 bot（冲突判定按 owner 区分"自己"与"别人"）
---   until = TTL 到期时刻；跟着 heartbeat 续期，过期由 expireClaims 清掉
-CREATE TABLE IF NOT EXISTS claims (
-    id TEXT NOT NULL, key TEXT NOT NULL, owner TEXT, until INTEGER,
-    PRIMARY KEY (id, key)
-);
--- ★★★ R6 #5：(id,key) 主键**挡不住**"同一个 key 属于不同 id"（两个分身各插一行 ⇒ 双占同一资源）。
---   所以 key 上加**唯一索引**：同一资源同一时刻只允许有一行；有第二个写者时，
---   数据库层只会让一个赢家落库（另一方拿到 changes=0 → 返回 CLAIM_CONFLICT）。
---   老库可能**已经**有重复 key（正是这个 bug 的现场）→ 建索引前必须先跑迁移去重，
---   见 migrateBoardSchema → ensureClaimsUniqueKey（保留到期最晚的一行，删掉其余重复）。
-CREATE UNIQUE INDEX IF NOT EXISTS uq_claims_key ON claims(key);
--- 共享数据（B4，06 §9.3）：地标 / 危险点 / 箱子内容。三种 kind 共用一张表。
---   kind = 'landmark' | 'danger' | 'chest'
---   key  = 名字（地标）/ "x,z"（危险）/ "x,y,z"（箱子）
---   value= JSON（形状按 kind 不同，读的人自己知道）
-CREATE TABLE IF NOT EXISTS shared (
-    kind TEXT NOT NULL,
-    key TEXT NOT NULL,
-    value TEXT,
-    owner TEXT,
-    updatedAt INTEGER NOT NULL,
-    PRIMARY KEY (kind, key)
-);
-CREATE INDEX IF NOT EXISTS idx_claims_until ON claims(until);
-
--- 队伍（ADR D6/D13）：随存档重置。UNIQUE(world_id,name) 让"同一个存档里两个同名队"在库层就不存在。
-CREATE TABLE IF NOT EXISTS team (
-    id TEXT PRIMARY KEY,
-    world_id TEXT NOT NULL,
-    name TEXT NOT NULL,
-    created_by TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    UNIQUE(world_id, name)
-);
-CREATE INDEX IF NOT EXISTS idx_team_world ON team(world_id);
--- 队员。uq_team_member_avatar 是"一 avatar 同时只在一个队"的唯一落点（先建表再建索引）。
-CREATE TABLE IF NOT EXISTS team_member (
-    team_id TEXT NOT NULL,
-    avatar_id TEXT NOT NULL,
-    role TEXT NOT NULL DEFAULT 'member',
-    joined_at INTEGER NOT NULL,
-    PRIMARY KEY (team_id, avatar_id)
-);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_team_member_avatar ON team_member(avatar_id);
--- 队伍共享仓：**只有**这些坐标进共享账本（D13）。WG 区域必须逐格覆盖这组坐标，见 docs/audit-r6/fixes4/team.md。
-CREATE TABLE IF NOT EXISTS team_chest (
-    world_id TEXT NOT NULL,
-    team_id TEXT NOT NULL,
-    x INTEGER NOT NULL,
-    y INTEGER NOT NULL,
-    z INTEGER NOT NULL,
-    added_by TEXT,
-    added_at INTEGER NOT NULL,
-    PRIMARY KEY (world_id, team_id, x, y, z)
-);
-
--- 共享库存（ADR D7）：一行 = 一张**还占着**的数量券。结算改 status=consumed，过期改 status=void。
--- ★ status 不是"多出来的字段"：D7-3 的"预占转消耗"与 D7-2 的"过期作废"要能区分，只能落在它上面；
---   行**不删**，否则"结算幂等"（同一个 reservationId 重复结算）无从判断。
-CREATE TABLE IF NOT EXISTS inventory_reservation (
-    id TEXT PRIMARY KEY,
-    world_id TEXT NOT NULL,
-    item TEXT NOT NULL,
-    qty INTEGER NOT NULL,
-    holder TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL,
-    status TEXT NOT NULL DEFAULT 'held',
-    consumed_qty INTEGER,
-    closed_at INTEGER
-);
-CREATE INDEX IF NOT EXISTS idx_inv_res_open ON inventory_reservation(world_id, item, status);
--- 库存账本（D7-3/D7-4）：只记**物理上真的动了**的数量（取用为负、对账修正为差额），见 docs/audit-r6/fixes4/inventory.md
-CREATE TABLE IF NOT EXISTS inventory_ledger (
-    id TEXT PRIMARY KEY,
-    world_id TEXT NOT NULL,
-    item TEXT NOT NULL,
-    delta INTEGER NOT NULL,
-    holder TEXT,
-    reason TEXT NOT NULL,
-    at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_inv_ledger ON inventory_ledger(world_id, item, at);
--- 容器缓存（D7-1）：真实箱子的**最近一次观测**；dirty=1 表示"取用结果不确定，别拿它当账"
-CREATE TABLE IF NOT EXISTS container_cache (
-    world_id TEXT NOT NULL,
-    x INTEGER NOT NULL,
-    y INTEGER NOT NULL,
-    z INTEGER NOT NULL,
-    items_json TEXT NOT NULL DEFAULT '{}',
-    updated_at INTEGER NOT NULL,
-    dirty INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (world_id, x, y, z)
-);
--- 访客审计（D7-6）：访客活动**不进本机账本**，只在这里留痕（append-only，不参与任何库存计算）
-CREATE TABLE IF NOT EXISTS inventory_audit (
-    id TEXT PRIMARY KEY,
-    world_id TEXT NOT NULL,
-    actor TEXT,
-    action TEXT NOT NULL,
-    item TEXT,
-    qty INTEGER,
-    detail TEXT,
-    at INTEGER NOT NULL
-);
-`;
+// ★ 建库脚本（`SCHEMA`）已经搬进 `dao/board.js` 的 `BOARD_SCHEMA` —— SQL 唯一出口。
+//   这里**不再留副本**：两份 DDL 必然漂移，而 DDL 漂移的表现是"新建库有这列、老库没有"，
+//   只在换机器/换存档那天炸，且看起来像数据损坏。
+//   本文件只保留"什么时候建、先迁移还是先建"这个**顺序判断**（见 `openBoard`）。
 
 // ───────────────────────────────────────────────────────────────────────────
 // 库结构版本与幂等迁移（第24条）
@@ -268,7 +145,7 @@ CREATE TABLE IF NOT EXISTS inventory_audit (
 //   ★ 为什么多一张 audit 表：D7-6 要求"访客不写本机账本但留审计"；
 //     审计若塞进 ledger 就成了账（delta=0 的行会污染"账本 = 物理移动"这个语义），
 //     所以单独一张 append-only 表 —— 它**不是**第二个账本，不参与任何库存计算。
-export const BOARD_SCHEMA_VERSION = 5;
+export const BOARD_SCHEMA_VERSION = boardDao.BOARD_SCHEMA_VERSION;
 
 /**
  * 从 `SCHEMA` 里抽出 `jobs` 表的列定义（`[{name, def}]`）。
@@ -277,7 +154,7 @@ export const BOARD_SCHEMA_VERSION = 5;
  *   （这正是全仓反复出现的"两个地方都以为自己在管同一件事"）。
  *   以后往 `SCHEMA` 里加一列，迁移**自动**纳管。
  */
-export function jobColumnDefs(schema = SCHEMA) {
+export function jobColumnDefs(schema = boardDao.BOARD_SCHEMA) {
     const head = 'CREATE TABLE IF NOT EXISTS jobs (';
     const start = typeof schema === 'string' ? schema.indexOf(head) : -1;
     if (start < 0) return [];
@@ -304,22 +181,20 @@ export function jobColumnDefs(schema = SCHEMA) {
  * @returns {{duplicateKeys:number, removed:number, status?:string}}
  */
 export function ensureClaimsUniqueKey(db) {
-    const dups = db.prepare('SELECT key FROM claims GROUP BY key HAVING COUNT(*) > 1').all();
+    const dups = boardDao.duplicateClaimKeys(db);
     let removed = 0;
     for (const row of dups) {
         const key = String(row.key);
-        const rows = db.prepare(
-            'SELECT rowid AS rid FROM claims WHERE key=? ORDER BY (until IS NULL) ASC, until DESC, rowid ASC',
-        ).all(key);
+        const rows = boardDao.claimRowidsForKey(db, key);
         for (const drop of rows.slice(1)) {
-            db.prepare('DELETE FROM claims WHERE rowid=?').run(drop.rid);
+            boardDao.deleteClaimByRowid(db, drop.rid);
             removed++;
         }
     }
     // 旧的**非唯一**索引留着没有用处（唯一索引同样能服务 `WHERE key=?`），
     // 而且名字会让人误以为"按 key 查"就是它 → 直接换掉，不留两个真相。
-    db.exec('DROP INDEX IF EXISTS idx_claims_key');
-    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS uq_claims_key ON claims(key)');
+    boardDao.dropLegacyClaimsKeyIndex(db);
+    boardDao.ensureUniqueClaimsKeyIndex(db);
     return { duplicateKeys: dups.length, removed };
 }
 
@@ -329,20 +204,20 @@ export function ensureClaimsUniqueKey(db) {
  * @returns {{added:string[], from:number, to:number, claims:object}} 无事可做时 `added` 为空数组
  */
 export function migrateBoardSchema(db) {
-    // ★ R6 #5：唯一索引必须在 `db.exec(SCHEMA)` **之前**建好 ——
+    // ★ R6 #5：唯一索引必须在 `dao.execSchema(db)` **之前**建好 ——
     //   否则 SCHEMA 里的 `CREATE UNIQUE INDEX` 会因为老库的重复 key 直接失败。
-    const claimsTable = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'claims'").get();
+    const claimsTable = boardDao.claimsTableExists(db);
     const claims = claimsTable
         ? ensureClaimsUniqueKey(db)
         : { duplicateKeys: 0, removed: 0, status: 'no-table' };
     // ★ 表还不存在（全新库）→ 无事可做：`SCHEMA` 会一次建全，不需要"补列"。
     //   （而且 `ALTER TABLE jobs` 对不存在的表必然报错。）
-    const exists = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'jobs'").get();
+    const exists = boardDao.jobsTableExists(db);
     if (!exists) {
-        const from0 = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
+        const from0 = Number(boardDao.readUserVersionRow(db)?.user_version ?? 0);
         return { added: [], from: from0, to: BOARD_SCHEMA_VERSION, claims, skipped: 'no-table' };
     }
-    const have = new Set(db.prepare('PRAGMA table_info(jobs)').all().map((r) => String(r.name)));
+    const have = new Set(boardDao.jobTableInfoRows(db).map((r) => String(r.name)));
     const added = [];
     for (const { name, def } of jobColumnDefs()) {
         if (have.has(name)) continue;
@@ -350,11 +225,11 @@ export function migrateBoardSchema(db) {
         //   这种列只能退化成**可空**：老行本来就没这个值，硬塞一个默认值等于编造数据。
         let ddl = def;
         if (/NOT NULL/i.test(ddl) && !/DEFAULT/i.test(ddl)) ddl = ddl.replace(' NOT NULL', '');
-        db.exec(`ALTER TABLE jobs ADD COLUMN ${ddl}`);
+        boardDao.addJobColumn(db, ddl);
         added.push(name);
     }
-    const from = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
-    if (from !== BOARD_SCHEMA_VERSION) db.exec(`PRAGMA user_version = ${BOARD_SCHEMA_VERSION}`);
+    const from = Number(boardDao.readUserVersionRow(db)?.user_version ?? 0);
+    if (from !== BOARD_SCHEMA_VERSION) boardDao.writeUserVersion(db, BOARD_SCHEMA_VERSION);
     return { added, from, to: BOARD_SCHEMA_VERSION, claims };
 }
 
@@ -399,7 +274,7 @@ function applyTuningPragmas(db, { wal = true } = {}) {
     if (wal) {
         let mode = null;
         try {
-            const row = db.prepare('PRAGMA journal_mode = WAL').get();
+            const row = boardDao.setJournalModeWal(db);
             mode = String(row?.journal_mode ?? '').trim().toLowerCase() || null;
         } catch (e) {
             warnings.push(`PRAGMA journal_mode = WAL 执行失败：${String(e?.message ?? e)}`);
@@ -412,7 +287,7 @@ function applyTuningPragmas(db, { wal = true } = {}) {
         }
     }
     try {
-        const row = db.prepare('PRAGMA busy_timeout = 5000').get();
+        const row = boardDao.setBusyTimeout(db);
         const ms = Number(row?.timeout ?? row?.busy_timeout ?? NaN);
         if (!Number.isFinite(ms) || ms <= 0) {
             warnings.push(`PRAGMA busy_timeout 未生效（读回 ${JSON.stringify(row)}）`);
@@ -438,7 +313,7 @@ function proveBoardCorruption(path) {
     let probe = null;
     try {
         probe = new DatabaseSync(path, { readOnly: true });
-        const rows = probe.prepare('PRAGMA quick_check(1)').all();
+        const rows = boardDao.quickCheckRows(probe);
         const text = rows.map((r) => String(Object.values(r ?? {})[0] ?? '')).join('; ').trim();
         return { ok: /^ok$/i.test(text), opened: true, detail: text.slice(0, 300) || '(空)' };
     } catch (e) {
@@ -512,7 +387,7 @@ export function openBoard(dir, opts = {}) {
             // ★ 只读打开是**惰性**的：SQLite 不在这里校验文件头，坏文件要等第一次查询才报错
             //   ⇒ 工具会先拿到一个"看起来正常"的句柄，跑到一半才炸（实测探针就是这样）。
             //   这里做一次纯只读校验，把失败提前到打开点。
-            db.prepare('SELECT count(*) FROM sqlite_master').get();
+            boardDao.sqliteMasterCount(db);
             return { db, migration: null, warnings };
         }
         // WAL + busy 超时：mindserver 是唯一写者，但读可能并发（面板/别的查询）
@@ -525,11 +400,11 @@ export function openBoard(dir, opts = {}) {
         //   于是"补列"永远等不到执行的机会（实测踩到）。
         //   顺序：① 老库补列 → ② 建表（IF NOT EXISTS，存在即 no-op）→ ③ 建索引。
         const migration = migrateBoardSchema(db);
-        db.exec(SCHEMA);
+        boardDao.execSchema(db);
         // 无条件写一次版本号：① 全新库也要落版本（否则运维体检永远报"落后"，是假信号）；
         // ② 这一句同时是"库**可写**"的探针 —— 库被别的进程 BEGIN EXCLUSIVE 持锁时，
         //    这里当场抛（openBoard 会原样抛给调用方），而不是拿到一个能读、写不进去的句柄继续跑。
-        db.exec(`PRAGMA user_version = ${BOARD_SCHEMA_VERSION}`);
+        boardDao.writeUserVersion(db, BOARD_SCHEMA_VERSION);
         return { db, migration, warnings };
     };
 
@@ -735,11 +610,7 @@ export function addJob(db, job, opts = {}) {
 
 /** 真正执行 INSERT 的那一步（addJob 里唯一会因撞号失败的地方）。 */
 function insertJobRow(db, job, id, state, now) {
-    db.prepare(`INSERT INTO jobs
-        (id, kind, parentId, title, skill, args, why, priority, source, assignee, requires, claims,
-         state, attempts, maxAttempts, lease_owner, lease_until, progress, checkpoint, result, interrupted,
-         notBefore, repeat_ms, dependsOn, createdAt, updatedAt)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+    boardDao.insertJobRow(db, [
         id,
         job.kind ?? 'personal',
         job.parentId ?? null,
@@ -764,13 +635,13 @@ function insertJobRow(db, job, id, state, now) {
         job.repeat?.everyMs ?? null,
         j(job.dependsOn ?? null),
         now, now,
-    );
+    ]);
     return getJob(db, id);
 }
 
 /** 读一张单。 */
 export function getJob(db, id) {
-    return rowToJob(db.prepare('SELECT * FROM jobs WHERE id = ?').get(id));
+    return rowToJob(boardDao.selectJobById(db, id));
 }
 
 /**
@@ -803,11 +674,8 @@ export function listJobs(db, filter = {}) {
     //   （同族事故：t141/t142 在 `convergeOrphanParents` 上踩的是同一个坑。）
     //   → 过滤必须在 SQL 里：结果集天然小，LIMIT 永远不会被历史垃圾占满。
     if (filter.openOnly) { where.push("state NOT IN ('done','failed','cancelled')"); }
-    const sql = `SELECT * FROM jobs ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-                 ORDER BY priority DESC, createdAt ASC
-                 LIMIT ?`;
-    params.push(normalizeListLimit(filter.limit));
-    return db.prepare(sql).all(...params).map(rowToJob);
+    // ★ 条件片段仍在这里组装（哪些条件算"没终结"是业务），SQL 文本与 LIMIT 落在 dao。
+    return boardDao.selectJobRows(db, { where, params, limit: normalizeListLimit(filter.limit) }).map(rowToJob);
 }
 
 /** `board:list` 的默认/最大窗口（R6 #16）。 */
@@ -838,7 +706,7 @@ export function normalizeListLimit(raw) {
 
 /** 未终结单数（R6 #16：`board:add` 的"未终结单上限"判据）。 */
 export function countOpenJobs(db) {
-    const r = db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE state NOT IN ('done','failed','cancelled')").get();
+    const r = boardDao.countOpenJobsRow(db);
     return Number(r?.n ?? 0);
 }
 
@@ -904,11 +772,9 @@ function convergeIfSatisfied(db, id, now, reason = 'satisfied') {
     if (isTerminal(job.state)) return job;                    // 已是终态
     if (!canTransition(job.state, JOB_STATE.DONE)) return null;
 
-    db.prepare(`UPDATE jobs
-        SET state=?, lease_owner=NULL, lease_until=NULL, result=?, updatedAt=?
-        WHERE id=? AND state=?`).run(
-        JOB_STATE.DONE,
-        j({
+    boardDao.convergeJobToDone(db, {
+        state: JOB_STATE.DONE,
+        result: j({
             ok: true, code: 'OK',
             message: isCraft
                 ? `产出账已达标（本单已产出 ${count}/${want}），直接收敛为 done —— 不再重跑（不重复扣料）`
@@ -916,8 +782,8 @@ function convergeIfSatisfied(db, id, now, reason = 'satisfied') {
             reason, at: now,
             ...(isCraft ? { craftLedger: { producedTotal: count } } : {}),
         }),
-        now, id, job.state,
-    );
+        now, id, fromState: job.state,
+    });
     return getJob(db, id);
 }
 
@@ -939,13 +805,9 @@ function convergeIfSatisfied(db, id, now, reason = 'satisfied') {
  * @returns {{sql:string, params:Array}} 可直接拼进 `WHERE id=?` 之后
  */
 function attemptGuardSql(attemptSeq) {
-    const n = Number(attemptSeq);
-    if (attemptSeq == null || attemptSeq === '' || !Number.isFinite(n)) return { sql: '', params: [] };
-    return {
-        sql: " AND (json_extract(checkpoint,'$.attemptSeq') IS NULL"
-            + " OR CAST(json_extract(checkpoint,'$.attemptSeq') AS INTEGER) = ?)",
-        params: [n],
-    };
+    // ★ 片段文本 + "null/非法序号 ⇒ 空片段" 的规则都在 `dao/board.js`（SQL 只从 dao 出）；
+    //   本层只决定**什么时候**要加守卫（同名重领后的迟到写入 / 迟到 checkpoint）。
+    return boardDao.attemptGuard(attemptSeq);
 }
 
 /**
@@ -982,13 +844,7 @@ export function claimFor(db, bot, opts = {}) {
     //   第 1 张就结束）。`MAX_SCAN` 只是防御病态积压（10 万张单不该让一次 claim 卡住），
     //   不是调度窗口 —— 它比原来的 16 大三个数量级，不会重新引入饿死。
     const MAX_SCAN = 5000;
-    const cands = db.prepare(`
-        SELECT id FROM jobs
-        WHERE state = 'ready'
-          AND (assignee IS NULL OR assignee = ?)
-          AND (notBefore IS NULL OR notBefore <= ?)
-        ORDER BY (assignee = ?) DESC, priority DESC, createdAt ASC
-        LIMIT ?`).all(bot, now, bot, MAX_SCAN);
+    const cands = boardDao.selectClaimCandidates(db, bot, now, MAX_SCAN);
 
     for (const c of cands) {
         // ★ 先看"是不是已经跑够了"：跑够的直接收敛成 done，**不派发**（t20 修的就是这里）
@@ -1014,9 +870,9 @@ export function claimFor(db, bot, opts = {}) {
             attemptSeq: (Number(candJob.checkpoint?.attemptSeq) || 0) + 1,
         });
         // 原子抢：**这一条**就是全部关键。changes===1 → 我抢到了；0 → 别人先抢走了，试下一个
-        const r = db.prepare(`
-            UPDATE jobs SET state='claimed', assignee=?, lease_owner=?, lease_until=?, checkpoint=?, updatedAt=?
-            WHERE id = ? AND state = 'ready'`).run(bot, bot, now + leaseMs, cpForClaim, now, c.id);
+        const r = boardDao.claimJobRow(db, {
+            bot, leaseUntil: now + leaseMs, checkpoint: cpForClaim, now, id: c.id,
+        });
         if (r.changes === 1) return getJob(db, c.id);
         // 没抢到（被别人抢先/状态已变）→ 继续试下一个候选
     }
@@ -1049,9 +905,10 @@ export function heartbeat(db, id, bot, opts = {}) {
     //   旧尝试还能继续给新尝试续租/写进度，把新租约的 until 往前推、把进度覆盖。
     const hbGuard = attemptGuardSql(opts.attemptSeq);
     // R6 #22：租约归属与"租约还没过期"都作为 SQL 条件，不靠上面那次读快照
-    const hb = db.prepare(`UPDATE jobs SET lease_until=?, state=?, progress=?, updatedAt=?
-        WHERE id=? AND lease_owner=? AND (lease_until IS NULL OR lease_until >= ?)${hbGuard.sql}`)
-        .run(now + leaseMs, nextState, j(merged.progress), now, id, bot, now, ...hbGuard.params);
+    const hb = boardDao.heartbeatJobRow(db, {
+        leaseUntil: now + leaseMs, state: nextState, progress: j(merged.progress),
+        now, id, bot, guard: hbGuard,
+    });
     if (hb.changes === 0) return { ok: false, code: 'LEASE_LOST' };
 
     // ★ 2026-11-02（t20，captain 要求）：心跳报到"已达标"就当场收敛成 done，**别等 finish**。
@@ -1234,7 +1091,7 @@ export function finish(db, id, result = {}, opts = {}) {
     //   正确语义（04 §6.3「策略不自己做动作，只拆子单、等子单结果」）：
     //     父单有**活着的子单** → 它就该保持 `running`，**不消耗 attempts**，
     //     等 `rollupParent` 在子单全部结束后决定 done/blocked。
-    const kids = db.prepare('SELECT state FROM jobs WHERE parentId = ?').all(id);
+    const kids = boardDao.selectChildStates(db, id);
     const kidsAlive = kids.some((c) => [
         JOB_STATE.READY, JOB_STATE.CLAIMED, JOB_STATE.RUNNING, JOB_STATE.PAUSED,
     ].includes(c.state));
@@ -1316,7 +1173,6 @@ export function finish(db, id, result = {}, opts = {}) {
             };
         }
     }
-    const leaseGuard = bot == null ? '' : ' AND (lease_owner IS NULL OR lease_owner = ?)';
     // ★★★ BOARD-003：同名不同尝试也要能区分（租约只看名字是不够的）。
     const aGuard = attemptGuardSql(opts.attemptSeq);
 
@@ -1351,13 +1207,10 @@ export function finish(db, id, result = {}, opts = {}) {
         return { ...(base ?? {}), attemptSeq: curSeq };
     })();
 
-    const r = db.prepare(`UPDATE jobs
-        SET state=?, attempts=?, lease_owner=NULL, lease_until=NULL,
-            progress=?, checkpoint=?, result=?, interrupted=?, updatedAt=?
-        WHERE id=? AND state=? AND attempts=?${leaseGuard}${aGuard.sql}`).run(
+    const r = boardDao.finishJobRow(db, {
         next, attempts,
-        j(progressForWrite),
-        j(checkpointForWrite),
+        progress: j(progressForWrite),
+        checkpoint: j(checkpointForWrite),
         // ★★★ 2026-11-04（t105）：**必须存 `result.data` —— 这是 diag() 加了 4 次还看不见的真因。**
         //
         //   verify 报了 **4 次**「`craft` 失败时 `data={}`」，我改了 3 处转发：
@@ -1368,7 +1221,7 @@ export function finish(db, id, result = {}, opts = {}) {
         //   → 前面每一层都传对了，**最后一层不存**。这和今晚那些"中间层丢字段"是同一族的**终点版本**：
         //     **一路传到底，最后一步扔了。**
         //   → 也说明我前三次修的都是"看起来最像"的那一层，而没从"数据最终落在哪"往下查。
-        j({
+        result: j({
             ok: okFlag, code, message: result.message ?? '', at: now, data: result.data ?? null,
             // ★ 第15条：产出账也留一份在 `result` 里（`checkpoint` 是账本，`result` 是这次的快照）。
             //   这样"这张单总共扣了几次料"不用 join 也能一眼读出来：
@@ -1377,11 +1230,12 @@ export function finish(db, id, result = {}, opts = {}) {
         }),
         // 回到 ready 时清掉 interrupted（与 control.js 的 requeue 语义一致）；
         // 其它状态保留（paused 时要留着"被打断的原因/时刻"）
-        next === JOB_STATE.READY ? null : j(result.interrupted ?? job.interrupted),
+        interrupted: next === JOB_STATE.READY ? null : j(result.interrupted ?? job.interrupted),
         // R6 #22：state 与 attempts 也作为条件 —— 两个收尾同时到，只有一个的 changes=1
         //   （另一个返回 LEASE_STALE，不会把 attempts 写成同一个数而"丢一次计数"）
-        now, id, job.state, job.attempts, ...(bot == null ? [] : [bot]), ...aGuard.params,
-    );
+        now, id, fromState: job.state, fromAttempts: job.attempts,
+        withLeaseGuard: bot != null, bot, attemptGuard: aGuard,
+    });
 
     // ★★★ 第4条：`changes === 0` = **租约已不属于调用者** → 一字不写，直接拒。
     //   判据必须落在 UPDATE 的 `changes` 上，不能只靠上面那次 `getJob` 的读快照 ——
@@ -1408,10 +1262,7 @@ export function finish(db, id, result = {}, opts = {}) {
  * @returns {string[]} 被回收的单 id
  */
 export function expireLeases(db, now = Date.now()) {
-    const expired = db.prepare(`
-        SELECT id FROM jobs
-        WHERE state IN ('claimed','running') AND lease_until IS NOT NULL AND lease_until < ?`)
-        .all(now).map((r) => r.id);
+    const expired = boardDao.selectExpiredLeaseIds(db, now).map((r) => r.id);
 
     const out = [];
     for (const id of expired) {
@@ -1448,12 +1299,9 @@ export function expireLeases(db, now = Date.now()) {
             }
             : job.result;
         // 同样用"条件 UPDATE + changes"的写法，避免把刚刚续过租的单误回收
-        const r = db.prepare(`
-            UPDATE jobs SET state=?, attempts=?, assignee=NULL, lease_owner=NULL,
-                            lease_until=NULL, result=?, updatedAt=?
-            WHERE id=? AND state IN ('claimed','running')
-              AND lease_until IS NOT NULL AND lease_until < ?`)
-            .run(next, attempts, j(result ?? null), now, id, now);
+        const r = boardDao.expireLeaseRow(db, {
+            next, attempts, result: j(result ?? null), now, id,
+        });
         if (r.changes === 1) out.push(id);
     }
     return out;
@@ -1482,9 +1330,9 @@ export function setState(db, id, state, opts = {}) {
     //   兼容：不传 attemptSeq（老客户端/控制层离线工具）时行为完全不变。
     const stGuard = attemptGuardSql(opts.attemptSeq);
     // R6 #22：合法的起点状态也进 SQL 条件（并发转移时 changes=0，而不是按旧快照硬写）
-    const st = db.prepare(`UPDATE jobs SET state=?, updatedAt=?${clearLease ? ', lease_owner=NULL, lease_until=NULL' : ''}
-        WHERE id=? AND state=?${stGuard.sql}`)
-        .run(state, now, id, job.state, ...stGuard.params);
+    const st = boardDao.setJobStateRow(db, {
+        state, now, id, fromState: job.state, clearLease, guard: stGuard,
+    });
     if (st.changes === 0) {
         return {
             ok: false, code: BOARD_RESULT_CODES.LEASE_STALE,
@@ -1567,9 +1415,10 @@ export function updateJob(db, id, patch = {}, opts = {}) {
     //   报告回归验收明确要求"迟到 checkpoint 不得修改新尝试字段"。
     const ujGuard = attemptGuardSql(opts.attemptSeq);
     // R6 #22：改 state 时把"起点状态"也落进 SQL 条件（并发转移 → changes=0，不硬写旧快照）
-    const stateGuard = patch.state == null ? '' : ' AND state=?';
-    const uj = db.prepare(`UPDATE jobs SET ${sets.join(', ')} WHERE id=?${stateGuard}${ujGuard.sql}`)
-        .run(...params, ...(patch.state == null ? [] : [job.state]), ...ujGuard.params);
+    const stateGuard = patch.state == null ? '' : boardDao.STATE_GUARD;
+    const uj = boardDao.patchJobRow(db, {
+        sets, params, stateGuard, fromState: job.state, guard: ujGuard,
+    });
     if (uj.changes === 0) {
         return {
             ok: false, code: BOARD_RESULT_CODES.LEASE_STALE,
@@ -1581,9 +1430,7 @@ export function updateJob(db, id, patch = {}, opts = {}) {
 
 /** 库里共有多少张单（诊断用）。 */
 export function countJobs(db, state = null) {
-    const r = state
-        ? db.prepare('SELECT COUNT(*) AS n FROM jobs WHERE state=?').get(state)
-        : db.prepare('SELECT COUNT(*) AS n FROM jobs').get();
+    const r = state ? boardDao.countJobsByStateRow(db, state) : boardDao.countAllJobsRow(db);
     return Number(r?.n ?? 0);
 }
 
@@ -1622,7 +1469,7 @@ function isBusyError(e) {
 function beginImmediate(db) {
     if (db?.isTransaction === true) return { ok: true, nested: true };
     try {
-        db.exec('BEGIN IMMEDIATE');
+        boardDao.beginImmediate(db);
         return { ok: true, nested: false };
     } catch (e) {
         return {
@@ -1648,7 +1495,7 @@ export function runInImmediateTx(db, body) {
     try {
         out = body();
     } catch (e) {
-        if (!tx.nested) { try { db.exec('ROLLBACK'); } catch { /* 回滚失败也别吞原始错误 */ } }
+        if (!tx.nested) { try { boardDao.rollback(db); } catch { /* 回滚失败也别吞原始错误 */ } }
         return {
             ok: false,
             code: isBusyError(e) ? 'BOARD_BUSY' : 'INTERNAL',
@@ -1657,10 +1504,10 @@ export function runInImmediateTx(db, body) {
     }
     if (tx.nested) return out;
     try {
-        db.exec(out?.ok === false ? 'ROLLBACK' : 'COMMIT');
+        if (out?.ok === false) boardDao.rollback(db); else boardDao.commit(db);
         return out;
     } catch (e) {
-        try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+        try { boardDao.rollback(db); } catch { /* ignore */ }
         return { ok: false, code: 'INTERNAL', message: `事务收尾失败（已尝试回滚）：${String(e?.message ?? e)}` };
     }
 }
@@ -1703,9 +1550,7 @@ export function reserve(db, jobId, owner, keys, opts = {}) {
         expireClaims(db, now);
 
         // 查"别人持有的未过期预约"，逐个跟我要的 key 比（**跨类型**也比）
-        const live = db.prepare(
-            'SELECT id, key, owner, until FROM claims WHERE until > ? AND (owner IS NULL OR owner <> ?)',
-        ).all(now, owner);
+        const live = boardDao.selectLiveClaims(db, now, owner);
 
         const conflicts = [];
         for (const want of norm.keys) {
@@ -1733,13 +1578,9 @@ export function reserve(db, jobId, owner, keys, opts = {}) {
         // ★ 兜底（跨进程/判据漏网的最后一格）：`ON CONFLICT(key)` 只有在**自己**的行上才更新。
         //   别人的行 → `WHERE` 不成立 → `changes = 0` → 回来报 `CLAIM_CONFLICT`（不抛异常，
         //   上层按"换目标"处理）。同一 owner 换单持有同一 key 时，行迁移到新单（幂等）。
-        const stmt = db.prepare('INSERT INTO claims (id, key, owner, until) VALUES (?,?,?,?) '
-            + 'ON CONFLICT(key) DO UPDATE SET id=excluded.id, owner=excluded.owner, until=excluded.until '
-            + 'WHERE claims.owner IS NULL OR claims.owner = excluded.owner');
         const taken = [];
-        for (const k of norm.keys) {
-            const r = stmt.run(jobId, k, owner, until);
-            if (Number(r?.changes ?? 0) === 0) taken.push(k);
+        for (const row of boardDao.upsertClaimRows(db, { id: jobId, keys: norm.keys, owner, until })) {
+            if (row.changes === 0) taken.push(row.key);
         }
         if (taken.length) {
             return {
@@ -1779,13 +1620,12 @@ export function release(db, jobId, owner, keys = null, opts = {}) {
             const list = norm.ok ? norm.keys : [];
             let n = 0;
             for (const k of list) {
-                const r = db.prepare('DELETE FROM claims WHERE id=? AND (owner IS NULL OR owner = ?) AND key=?')
-                    .run(id, me, k);
+                const r = boardDao.deleteClaimByKey(db, id, me, k);
                 n += Number(r.changes ?? 0);
             }
             return { ok: true, released: n, noJobRow: true };
         }
-        const r0 = db.prepare('DELETE FROM claims WHERE id=? AND (owner IS NULL OR owner = ?)').run(id, me);
+        const r0 = boardDao.deleteClaimsOfJob(db, id, me);
         return { ok: true, released: Number(r0.changes ?? 0), noJobRow: true };
     }
     const holder = job.lease?.owner ?? null;
@@ -1802,13 +1642,12 @@ export function release(db, jobId, owner, keys = null, opts = {}) {
         const list = norm.ok ? norm.keys : [];
         let n = 0;
         for (const k of list) {
-            const r = db.prepare('DELETE FROM claims WHERE id=? AND (owner IS NULL OR owner = ?) AND key=?')
-                .run(id, me, k);
+            const r = boardDao.deleteClaimByKey(db, id, me, k);
             n += Number(r.changes ?? 0);
         }
         return { ok: true, released: n };
     }
-    const r = db.prepare('DELETE FROM claims WHERE id=? AND (owner IS NULL OR owner = ?)').run(id, me);
+    const r = boardDao.deleteClaimsOfJob(db, id, me);
     return { ok: true, released: Number(r.changes ?? 0) };
 }
 
@@ -1817,9 +1656,9 @@ export function release(db, jobId, owner, keys = null, opts = {}) {
  * @returns {string[]} 被清掉的 key（诊断用）
  */
 export function expireClaims(db, now = Date.now()) {
-    const rows = db.prepare('SELECT key FROM claims WHERE until IS NOT NULL AND until <= ?').all(now);
+    const rows = boardDao.selectExpiredClaimKeys(db, now);
     if (!rows.length) return [];
-    db.prepare('DELETE FROM claims WHERE until IS NOT NULL AND until <= ?').run(now);
+    boardDao.deleteExpiredClaims(db, now);
     return rows.map((r) => r.key);
 }
 
@@ -1853,8 +1692,8 @@ export function renewClaims(db, jobId, opts = {}) {
     if (!job) {
         const until = now + ttlMs;
         const r0 = owner == null
-            ? db.prepare('UPDATE claims SET until=? WHERE id=?').run(until, id)
-            : db.prepare('UPDATE claims SET until=? WHERE id=? AND (owner IS NULL OR owner=?)').run(until, id, owner);
+            ? boardDao.renewClaimsOfJob(db, until, id)
+            : boardDao.renewClaimsOfJobForOwner(db, until, id, owner);
         return { ok: true, code: 'OK', renewed: Number(r0.changes ?? 0), until, noJobRow: true };
     }
     if (![JOB_STATE.CLAIMED, JOB_STATE.RUNNING].includes(job.state)) {
@@ -1874,16 +1713,14 @@ export function renewClaims(db, jobId, opts = {}) {
     }
     const until = now + ttlMs;
     const r = owner == null
-        ? db.prepare('UPDATE claims SET until=? WHERE id=?').run(until, id)
-        : db.prepare('UPDATE claims SET until=? WHERE id=? AND (owner IS NULL OR owner=?)').run(until, id, owner);
+        ? boardDao.renewClaimsOfJob(db, until, id)
+        : boardDao.renewClaimsOfJobForOwner(db, until, id, owner);
     return { ok: true, code: 'OK', renewed: Number(r.changes ?? 0), until };
 }
 
 /** 列预约（诊断/断言用）。 */
 export function listClaims(db, jobId = null) {
-    const rows = jobId
-        ? db.prepare('SELECT * FROM claims WHERE id=? ORDER BY key').all(jobId)
-        : db.prepare('SELECT * FROM claims ORDER BY id, key').all();
+    const rows = jobId ? boardDao.selectClaimsOfJob(db, jobId) : boardDao.selectAllClaims(db);
     return rows.map((r) => ({
         id: r.id,
         key: r.key,
@@ -2005,9 +1842,7 @@ export function reopenOrphanBlocked(db, opts = {}) {
     try {
         // ★ 状态过滤放在 SQL 里（不是拿回来再 continue）—— 这是 t141 的教训：
         //   `WHERE state='blocked'` 让结果集天然小，LIMIT 不会被历史垃圾占满。
-        rows = db.prepare(
-            "SELECT id FROM jobs WHERE state = 'blocked' ORDER BY rowid DESC LIMIT ?",
-        ).all(limit);
+        rows = boardDao.selectBlockedJobIdsNewestFirst(db, limit);
     } catch { return out; }
 
     for (const { id } of rows) {
@@ -2033,8 +1868,8 @@ export function reopenOrphanBlocked(db, opts = {}) {
 export function reopenBlockedWithSatisfiedDeps(db, parentId = null, opts = {}) {
     const now = opts.now ?? Date.now();
     const rows = parentId == null
-        ? db.prepare("SELECT id FROM jobs WHERE state = 'blocked'").all()
-        : db.prepare("SELECT id FROM jobs WHERE state = 'blocked' AND parentId = ?").all(parentId);
+        ? boardDao.selectBlockedJobIds(db)
+        : boardDao.selectBlockedChildIds(db, parentId);
     const out = [];
     for (const { id } of rows) {
         const job = getJob(db, id);
@@ -2105,14 +1940,7 @@ export function convergeOrphanParents(db, opts = {}) {
     //   `LIMIT` 永远不会被"历史垃圾"占满；再按 rowid 倒序，保证新的优先。
     let rows = [];
     try {
-        rows = db.prepare(`
-            SELECT DISTINCT p.id AS parentId
-              FROM jobs p
-              JOIN jobs c ON c.parentId = p.id
-             WHERE p.state IN (?, ?)
-             ORDER BY p.rowid DESC
-             LIMIT ?
-        `).all(JOB_STATE.RUNNING, JOB_STATE.READY, limit);
+        rows = boardDao.selectOrphanParentIds(db, JOB_STATE.RUNNING, JOB_STATE.READY, limit);
     } catch { return out; }
 
     const terminal = new Set([JOB_STATE.DONE, JOB_STATE.FAILED, JOB_STATE.BLOCKED, JOB_STATE.CANCELLED]);
@@ -2128,13 +1956,13 @@ export function convergeOrphanParents(db, opts = {}) {
         //   否则它永远 ready（既不终态、又永远领不到）→ 下面的
         //   `kids.some(!terminal)` 恒真 → **父单永久 running**。
         //   现场那张卡了 166 分钟的单就是这个形态。
-        for (const kid of db.prepare('SELECT id, state FROM jobs WHERE parentId = ?').all(parentId)) {
+        for (const kid of boardDao.selectChildIdStates(db, parentId)) {
             if (terminal.has(kid.state)) continue;
             const kidJob = getJob(db, kid.id);
             if (!kidJob || !depDead(db, kidJob)) continue;
             markDepDeadBlocked(db, kid.id, { now });
         }
-        const kids = db.prepare('SELECT state FROM jobs WHERE parentId = ?').all(parentId);
+        const kids = boardDao.selectChildStates(db, parentId);
         if (!kids.length) continue;
         // 有活着的子单 → 还没到收敛时机
         if (kids.some((c) => !terminal.has(c.state))) continue;
@@ -2164,9 +1992,7 @@ const DEAD_DEP_STATES = new Set([JOB_STATE.FAILED, JOB_STATE.BLOCKED, JOB_STATE.
 export function depDead(db, job) {
     const deps = Array.isArray(job?.dependsOn) ? job.dependsOn : [];
     if (!deps.length) return false;
-    const rows = db.prepare(
-        `SELECT id, state FROM jobs WHERE id IN (${deps.map(() => '?').join(',')})`,
-    ).all(...deps);
+    const rows = boardDao.selectJobIdStates(db, deps);
     const stateOf = new Map(rows.map((r) => [String(r.id), r.state]));
     return deps.some((d) => DEAD_DEP_STATES.has(stateOf.get(String(d))));
 }
@@ -2213,12 +2039,7 @@ export function sweepDeadDepJobs(db, opts = {}) {
     const out = [];
     let rows = [];
     try {
-        rows = db.prepare(`
-            SELECT id FROM jobs
-             WHERE state = ? AND dependsOn IS NOT NULL
-               AND dependsOn <> '[]' AND dependsOn <> 'null'
-             ORDER BY rowid DESC
-             LIMIT ?`).all(JOB_STATE.READY, limit);
+        rows = boardDao.selectReadyWithDepsIds(db, JOB_STATE.READY, limit);
     } catch { return out; }
     for (const { id } of rows) {
         const job = getJob(db, id);
@@ -2265,15 +2086,9 @@ export function blockOrphanParents(db, opts = {}) {
     const out = [];
     let rows = [];
     try {
-        rows = db.prepare(`
-            SELECT id FROM jobs j
-             WHERE j.state IN (?, ?)
-               AND (j.skill IS NULL OR TRIM(j.skill) = '')
-               AND j.createdAt < ?
-               AND (j.lease_until IS NULL OR j.lease_until <= ?)
-               AND NOT EXISTS (SELECT 1 FROM jobs c WHERE c.parentId = j.id)
-             ORDER BY j.rowid DESC
-             LIMIT ?`).all(JOB_STATE.RUNNING, JOB_STATE.READY, now - idleMs, now, limit);
+        rows = boardDao.selectOrphanParentCandidateIds(
+            db, JOB_STATE.RUNNING, JOB_STATE.READY, now - idleMs, now, limit,
+        );
     } catch { return out; }
     for (const { id } of rows) {
         const job = getJob(db, id);
@@ -2301,7 +2116,7 @@ export function rollupParent(db, parentId, opts = {}) {
         return { changed: false, reason: 'parent-terminal' };
     }
 
-    const children = db.prepare('SELECT * FROM jobs WHERE parentId = ?').all(parentId).map(rowToJob);
+    const children = boardDao.selectChildRows(db, parentId).map(rowToJob);
     if (!children.length) return { changed: false, reason: 'no-children' };
 
     const allDone = children.every((c) => c.state === JOB_STATE.DONE);
@@ -2456,23 +2271,23 @@ export function putShared(db, kind, key, value, opts = {}) {
     if (!SHARED_KINDS.includes(kind)) return { ok: false, code: 'INTERNAL', message: `未知共享种类 ${kind}` };
     if (key == null || String(key) === '') return { ok: false, code: 'NO_TARGET', message: '共享数据需要 key' };
     const owner = opts.owner ?? null;
-    db.prepare(`INSERT INTO shared (kind, key, value, owner, updatedAt) VALUES (?,?,?,?,?)
-        ON CONFLICT(kind, key) DO UPDATE SET value=excluded.value, owner=excluded.owner, updatedAt=excluded.updatedAt`)
-        .run(String(kind), String(key), JSON.stringify(value ?? null), owner, now);
+    boardDao.upsertSharedRow(db, {
+        kind: String(kind), key: String(key), value: JSON.stringify(value ?? null), owner, now,
+    });
     return { ok: true, kind, key: String(key) };
 }
 
 /** 读一条（没有返回 null）。 */
 export function getShared(db, kind, key) {
-    const row = db.prepare('SELECT * FROM shared WHERE kind=? AND key=?').get(String(kind), String(key));
+    const row = boardDao.selectSharedRow(db, String(kind), String(key));
     return row ? sharedRowToObj(row) : null;
 }
 
 /** 列某一类的全部（`kind` 为空则全部）。 */
 export function listShared(db, kind = null) {
     const rows = kind
-        ? db.prepare('SELECT * FROM shared WHERE kind=? ORDER BY updatedAt DESC').all(String(kind))
-        : db.prepare('SELECT * FROM shared ORDER BY kind, updatedAt DESC').all();
+        ? boardDao.selectSharedRowsByKind(db, String(kind))
+        : boardDao.selectAllSharedRows(db);
     return rows.map(sharedRowToObj);
 }
 
@@ -2556,7 +2371,7 @@ export function mergeSharedChest(db, key, delta, owner = null, opts = {}) {
 
 /** 删一条。 */
 export function delShared(db, kind, key) {
-    const r = db.prepare('DELETE FROM shared WHERE kind=? AND key=?').run(String(kind), String(key));
+    const r = boardDao.deleteSharedRow(db, String(kind), String(key));
     return { ok: true, deleted: Number(r.changes ?? 0) };
 }
 
@@ -2615,7 +2430,7 @@ export function migrateLocalToBoard(db, bot, reader, opts = {}) {
     const skipped = [];
     const now = opts.now ?? Date.now();
     const hasAny = (kind) => {
-        const r = db.prepare('SELECT COUNT(*) AS n FROM shared WHERE kind=?').get(kind);
+        const r = boardDao.countSharedByKindRow(db, kind);
         return Number(r?.n ?? 0) > 0;
     };
 
@@ -2720,10 +2535,7 @@ function noWorldDimension() {
 export function teamOfAvatar(db, avatar) {
     const who = String(avatar ?? '').trim();
     if (!who) return null;
-    const row = db.prepare(
-        'SELECT t.id, t.world_id, t.name, t.created_by, t.created_at, m.role, m.joined_at '
-        + 'FROM team_member m JOIN team t ON t.id = m.team_id WHERE m.avatar_id = ?',
-    ).get(who);
+    const row = boardDao.selectTeamOfAvatar(db, who);
     if (!row) return null;
     return { team: teamRowToObj(row), role: String(row.role), joined_at: Number(row.joined_at) };
 }
@@ -2750,16 +2562,18 @@ export function createTeam(db, { worldId, name, avatar, now = Date.now() } = {})
         if (held) {
             return { ok: false, code: 'OCCUPIED', message: `「${who}」已经在队伍「${held.team.name}」里了：先离队再建新队` };
         }
-        const clash = db.prepare('SELECT id FROM team WHERE world_id = ? AND name = ?').get(wid, norm.name);
+        const clash = boardDao.selectTeamIdByWorldName(db, wid, norm.name);
         if (clash) {
             return { ok: false, code: 'CLAIM_CONFLICT', message: `这个存档里已经有叫「${norm.name}」的队伍（id=${String(clash.id)}）` };
         }
         const id = randomUUID();
         try {
-            db.prepare('INSERT INTO team (id, world_id, name, created_by, created_at) VALUES (?, ?, ?, ?, ?)')
-                .run(id, wid, norm.name, who, Number(now));
-            db.prepare('INSERT INTO team_member (team_id, avatar_id, role, joined_at) VALUES (?, ?, ?, ?)')
-                .run(id, who, TEAM_ROLE.LEADER, Number(now));
+            boardDao.insertTeamRow(db, {
+                id, worldId: wid, name: norm.name, createdBy: who, createdAt: Number(now),
+            });
+            boardDao.insertTeamMemberRow(db, {
+                teamId: id, avatarId: who, role: TEAM_ROLE.LEADER, joinedAt: Number(now),
+            });
         } catch (e) {
             // 并发下唯一约束才是最终裁决：把"库里不让写"翻译成和预检同一个码，别漏成 INTERNAL。
             if (/UNIQUE constraint failed/i.test(String(e?.message ?? e))) {
@@ -2767,7 +2581,7 @@ export function createTeam(db, { worldId, name, avatar, now = Date.now() } = {})
             }
             throw e;
         }
-        return { ok: true, team: teamRowToObj(db.prepare('SELECT * FROM team WHERE id = ?').get(id)), role: TEAM_ROLE.LEADER };
+        return { ok: true, team: teamRowToObj(boardDao.selectTeamById(db, id)), role: TEAM_ROLE.LEADER };
     });
 }
 
@@ -2789,8 +2603,8 @@ export function joinTeam(db, { worldId, teamId = null, name = null, avatar, now 
 
     return runInImmediateTx(db, () => {
         const target = tid
-            ? db.prepare('SELECT * FROM team WHERE id = ? AND world_id = ?').get(tid, wid)
-            : db.prepare('SELECT * FROM team WHERE world_id = ? AND name = ?').get(wid, nameNorm.name);
+            ? boardDao.selectTeamByIdInWorld(db, tid, wid)
+            : boardDao.selectTeamByWorldName(db, wid, nameNorm.name);
         if (!target) return { ok: false, code: 'NO_TARGET', message: tid ? '这个存档里没有这个队伍' : `这个存档里没有叫「${nameNorm.name}」的队伍` };
         const held = teamOfAvatar(db, who);
         if (held) {
@@ -2800,8 +2614,9 @@ export function joinTeam(db, { worldId, teamId = null, name = null, avatar, now 
             return { ok: false, code: 'OCCUPIED', message: `「${who}」已经在队伍「${held.team.name}」里了：一只能同时只在一个队，先离队` };
         }
         try {
-            db.prepare('INSERT INTO team_member (team_id, avatar_id, role, joined_at) VALUES (?, ?, ?, ?)')
-                .run(String(target.id), who, TEAM_ROLE.MEMBER, Number(now));
+            boardDao.insertTeamMemberRow(db, {
+                teamId: String(target.id), avatarId: who, role: TEAM_ROLE.MEMBER, joinedAt: Number(now),
+            });
         } catch (e) {
             if (/UNIQUE constraint failed/i.test(String(e?.message ?? e))) {
                 return { ok: false, code: 'OCCUPIED', message: `「${who}」刚被另一条连接加进了某个队：一只能同时只在一个队` };
@@ -2823,20 +2638,17 @@ export function leaveTeam(db, { avatar, now = Date.now() } = {}) {
         const held = teamOfAvatar(db, who);
         if (!held) return { ok: false, code: 'NO_TARGET', message: `「${who}」不在任何队伍里` };
         const tid = held.team.id;
-        db.prepare('DELETE FROM team_member WHERE team_id = ? AND avatar_id = ?').run(tid, who);
-        const rest = db.prepare(
-            'SELECT avatar_id, role, joined_at FROM team_member WHERE team_id = ? ORDER BY joined_at ASC, avatar_id ASC',
-        ).all(tid);
+        boardDao.deleteTeamMemberRow(db, tid, who);
+        const rest = boardDao.selectTeamMembers(db, tid);
         if (!rest.length) {
-            db.prepare('DELETE FROM team_chest WHERE team_id = ?').run(tid);
-            db.prepare('DELETE FROM team WHERE id = ?').run(tid);
+            boardDao.deleteTeamChestsOfTeam(db, tid);
+            boardDao.deleteTeamRow(db, tid);
             return { ok: true, team: held.team, disbanded: true, promoted: null };
         }
         let promoted = null;
         if (held.role === TEAM_ROLE.LEADER) {
             promoted = String(rest[0].avatar_id);
-            db.prepare('UPDATE team_member SET role = ? WHERE team_id = ? AND avatar_id = ?')
-                .run(TEAM_ROLE.LEADER, tid, promoted);
+            boardDao.updateTeamMemberRole(db, { role: TEAM_ROLE.LEADER, teamId: tid, avatarId: promoted });
         }
         return { ok: true, team: held.team, disbanded: false, promoted };
     });
@@ -2846,13 +2658,12 @@ export function leaveTeam(db, { avatar, now = Date.now() } = {}) {
 export function listTeams(db, { worldId } = {}) {
     const wid = String(worldId ?? '').trim();
     if (!wid) return noWorldDimension();
-    const rows = db.prepare('SELECT * FROM team WHERE world_id = ? ORDER BY created_at ASC, id ASC').all(wid);
+    const rows = boardDao.selectTeamsByWorld(db, wid);
     const teams = rows.map((r) => {
         const team = teamRowToObj(r);
-        const members = db.prepare(
-            'SELECT avatar_id, role, joined_at FROM team_member WHERE team_id = ? ORDER BY joined_at ASC, avatar_id ASC',
-        ).all(team.id).map((m) => ({ avatar_id: String(m.avatar_id), role: String(m.role), joined_at: Number(m.joined_at) }));
-        const chests = Number(db.prepare('SELECT COUNT(*) AS n FROM team_chest WHERE world_id = ? AND team_id = ?').get(wid, team.id)?.n ?? 0);
+        const members = boardDao.selectTeamMembers(db, team.id)
+            .map((m) => ({ avatar_id: String(m.avatar_id), role: String(m.role), joined_at: Number(m.joined_at) }));
+        const chests = Number(boardDao.countTeamChestsRow(db, wid, team.id)?.n ?? 0);
         return { ...team, members, chests };
     });
     return { ok: true, teams };
@@ -2892,12 +2703,14 @@ export function addTeamChest(db, { worldId, teamId = null, avatar, x, y, z, now 
         if (held.role !== TEAM_ROLE.LEADER) {
             return { ok: false, code: 'NO_PERMISSION', message: '只有队长才能登记共享仓（避免队员各圈一块，账对不上）' };
         }
-        const dup = db.prepare(
-            'SELECT 1 AS hit FROM team_chest WHERE world_id = ? AND team_id = ? AND x = ? AND y = ? AND z = ?',
-        ).get(wid, held.team.id, pt.x, pt.y, pt.z);
+        const dup = boardDao.selectTeamChestDup(db, {
+            worldId: wid, teamId: held.team.id, x: pt.x, y: pt.y, z: pt.z,
+        });
         if (dup) return { ok: false, code: 'OCCUPIED', message: `坐标 ${pt.x},${pt.y},${pt.z} 已经登记过` };
-        db.prepare('INSERT INTO team_chest (world_id, team_id, x, y, z, added_by, added_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-            .run(wid, held.team.id, pt.x, pt.y, pt.z, who, Number(now));
+        boardDao.insertTeamChestRow(db, {
+            worldId: wid, teamId: held.team.id, x: pt.x, y: pt.y, z: pt.z,
+            addedBy: who, addedAt: Number(now),
+        });
         return { ok: true, team: held.team, chest: { world_id: wid, team_id: held.team.id, x: pt.x, y: pt.y, z: pt.z } };
     });
 }
@@ -2917,15 +2730,13 @@ export function listTeamChest(db, { worldId, teamId = null, avatar = null } = {}
         if (held.team.world_id !== wid) return { ok: false, code: 'NO_TARGET', message: '你所在的队伍属于另一个存档' };
         tid = held.team.id;
     }
-    const team = db.prepare('SELECT * FROM team WHERE id = ? AND world_id = ?').get(tid, wid);
+    const team = boardDao.selectTeamByIdInWorld(db, tid, wid);
     if (!team) return { ok: false, code: 'NO_TARGET', message: '这个存档里没有这个队伍' };
     if (who) {
-        const seat = db.prepare('SELECT role FROM team_member WHERE team_id = ? AND avatar_id = ?').get(tid, who);
+        const seat = boardDao.selectTeamMemberSeat(db, tid, who);
         if (!seat) return { ok: false, code: 'NO_PERMISSION', message: `「${who}」不是「${String(team.name)}」的成员：看不到这个队伍的共享仓` };
     }
-    const chests = db.prepare(
-        'SELECT x, y, z, added_by, added_at FROM team_chest WHERE world_id = ? AND team_id = ? ORDER BY x ASC, y ASC, z ASC',
-    ).all(wid, tid).map((c) => ({
+    const chests = boardDao.selectTeamChests(db, wid, tid).map((c) => ({
         x: Number(c.x), y: Number(c.y), z: Number(c.z),
         added_by: c.added_by == null ? null : String(c.added_by), added_at: Number(c.added_at),
     }));

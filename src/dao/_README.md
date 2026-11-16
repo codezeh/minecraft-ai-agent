@@ -32,15 +32,27 @@
 
 ## 列名只有一个来源
 
-`board_dao.js` 的 `JOB_COLUMNS` 直接 re-export `model/entity/board_job.js` 的清单，
+`board.js` 的 `JOB_COLUMNS` 直接 re-export `model/entity/board_job.js` 的清单，
 **不在 DAO 里手打字面量**。这样"表结构改了"只有一个地方要改，SELECT 不会悄悄漏列。
 
-## 现状
+## 现状（P2 dao 收口之后）
 
-`board_dao.js` 的 `findJobs` / `countJobsByState` 是**签名 + 执行契约**（占位抛
-`NotImplementedError`），消息里写了迁移要点（列名用 `JOB_COLUMNS`、条件用 `?` 绑定、
-补 0 属于 logic 不属于 SQL）。
+`board.js` 是 board 域 SQL 的**唯一出口**：`jobs` / `claims` / `shared` / `team` /
+`team_member` / `team_chest` 的读写语句、建表脚本（`BOARD_SCHEMA`）、幂等迁移用的
+PRAGMA/DDL，以及事务控制语句（只提供"执行一条 BEGIN/COMMIT/ROLLBACK"，
+**事务边界仍在调用方**）。
 
-现役 SQL 在 `src/agent/library/board_store.js` —— **迁移前它是唯一真相**，
-不要在新层里复制一份 SQL 出来（两份 SQL 必然漂移，本仓有过 `chests.json` 与
-`flow_store` 两份账本并存的先例）。
+`board_dao.js` 只剩 **re-export**（P1 骨架期的文件名），实体只在 `board.js` ——
+别把它改回成第二份实现。
+
+`src/agent/library/board_store.js` 仍然保留**全部业务判断**（状态机、重试计数、
+进度单调、租约语义）与**跨表事务**，只是不再出现 SQL。验证方式：
+
+```bash
+cd mindcraft
+node tools/board_dao_parity.mjs --sql-trace     # 实际执行的 SQL 集合 + 行为指纹
+node tools/board_dao_ab.mjs --before <迁移前的 board_store.js>   # 三条热路径 A/B 耗时
+```
+
+★ 迁移纪律：**SQL 文本零变化**。`--sql-trace` 抓的是"实际执行的语句"，迁移前后
+逐条相同才算搬对了（清单与结论见 `docs/audit-r11/fix-probe-rest.md`）。

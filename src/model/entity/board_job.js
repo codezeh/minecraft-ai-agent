@@ -2,11 +2,10 @@
  * `jobs` 表的行结构 —— **JSDoc 版的 DDL**，不是第二份真相。
  *
  * 事实来源：`src/agent/library/board_store.js:111-128` 的 `CREATE TABLE jobs (...)`。
- * ★ 迁 DAO 时怎么做（ADR-0002「迁移边界」）：
- *   1. 把 board_store.js 里的 `SCHEMA` 常量搬进 `src/dao/board_dao.js`（**只留一处**）；
- *   2. 那时本文件的列清单与 typedef 才是唯一描述，board_store.js 里那份删掉；
- *   3. 在那之前，若 board_store.js 的 DDL 变了，**必须同步改这里**（否则两边漂移，
- *      与 OPS-01 那类"注释说一套、代码做一套"的坑同源）。
+ * ★ 现状（P2 dao 收口后）：DDL 已搬进 `src/dao/board.js` 的 `BOARD_SCHEMA`，
+ *   本文件的列清单与 typedef 是**行的形状**的唯一文字描述；DDL 若改列，**必须同步改这里**
+ *   （否则两边漂移，与 OPS-01 那类"注释说一套、代码做一套"的坑同源）。
+ *   `BOARD_DEFAULT_MAX_ATTEMPTS` 同时供 DDL 的 `DEFAULT` 与业务判耗尽使用（一处定义、两处引用）。
  *
  * 为什么先写这个文件：`dao/` 只允许 import `model/`。DAO 要拼 SELECT 的列名时，
  * 有这份清单就能"列名从 model 来、SQL 从 dao 出"，避免在 dao 里手打字符串拼错列名。
@@ -44,6 +43,18 @@ export const BOARD_JOB_COLUMNS = Object.freeze([
     'createdAt',
     'updatedAt',
 ]);
+
+/**
+ * `jobs.maxAttempts` 的**默认值**（DDL 里的 `DEFAULT 3` 与业务常量必须同源）。
+ *
+ * ★ 为什么放在 `model/`（P2 dao 收口时才提出来的）：DDL 已经搬到 `dao/board.js`（SCHEMA），
+ *   而"默认最大尝试次数"同时被业务（`finish` / `expireLeases` 判耗尽）和 DDL（建表默认值）用到。
+ *   若 dao 里写一个 3、`board_store` 里再写一个 3，就是本仓反复踩的"两处都以为自己在管同一件事"
+ *   —— 改一处漏一处**不会报错**，只会让新建库与老库的默认值悄悄不同。
+ *   所以真源放在叶子层（entity 是纯数据，谁都能 import），dao 与 board_store 各取一处。
+ * @type {number}
+ */
+export const BOARD_DEFAULT_MAX_ATTEMPTS = 3;
 
 /**
  * 一行 `jobs`。字段名与 DDL 完全一致（**不做驼峰改名**：DAO 层直接对列，

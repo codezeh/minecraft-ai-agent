@@ -7,8 +7,11 @@
 #   人就会习惯性用 SKIP_GATE=1 —— 那等于没有门禁。push 是低频动作，
 #   177s 可以接受，而且它是"代码要离开本机"的那一刻，本来就该是最严的关口。
 #
-# commit 级（≈6s）：审计正则自检 + preflight + lint —— 见 .githooks/pre-commit
-# push 级（≈183s）：上面全部 + unit_all
+# commit 级（≈6s）：审计正则自检 + 契约漂移检查 + preflight + lint —— 见 .githooks/pre-commit
+# push 级（≈185s）：上面全部 + unit_all + `npm --prefix ../web run typecheck`（vue-tsc，≈2s）
+#
+# ★ F1（2026-11-16）：web 的类型检查放 push 而不是 commit —— 它依赖 ../web 的 node_modules，
+#   且比 commit 级那几项慢；push 是"代码要离开本机"的关口，正适合放这类跨仓检查。
 #
 # 装法（每次 clone 执行一次）：npm run gate:install
 # 临时跳过：SKIP_GATE=1 git push
@@ -30,7 +33,9 @@ echo "    包含 commit 级三项 + unit_all（≈177s），请稍候…"
 
 if ! npm run --silent gate:full > /tmp/gate_push.$$ 2>&1; then
     echo "  ✗ 全量门禁失败"
-    grep -E '✗|❌|启动自检失败|error  |problems|个脚本通过' /tmp/gate_push.$$ | head -30 | sed 's/^/     /'
+    # ★ F1：加上「修法」/契约漂移/web 类型检查（vue-tsc 的 `error TS…`）三类行，
+    #   否则 push 被拦时只会看到 "error  " 之外的空白，仍要自己猜哪里坏了。
+    grep -E '✗|❌|启动自检失败|error  |problems|个脚本通过|修法|契约|typecheck|error TS' /tmp/gate_push.$$ | head -30 | sed 's/^/     /'
     rm -f /tmp/gate_push.$$
     echo ""
     echo "  这是**有意**的拦截：push 前要求全量测试通过。"

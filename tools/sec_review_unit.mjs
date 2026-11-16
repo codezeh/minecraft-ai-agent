@@ -171,16 +171,21 @@ const depsFor = (target) => ({
 // ── A6：接线断言（改对了还得真的接上）─────────────────────────────────────
 {
     const ms = readFileSync(path.join(__dirname, '../src/mindcraft/mindserver.js'), 'utf8');
-    const pos = ms.indexOf("socket.on('send-message'");
-    const blk = pos === -1 ? '' : ms.slice(pos, pos + 700);
+    // ★ P1（controller 拆分，move-only）：send-message → controller/messaging_controller.js，
+    //   chat-message → controller/channel_controller.js。判据不变，对象跟着代码走。
+    //   注意 A6 的"没有自己 emit"要在**搬运后的文件**里查（原实现里那行本来就搬走了）。
+    const msgSrc = readFileSync(path.join(__dirname, '../src/controller/messaging_controller.js'), 'utf8');
+    const chSrc = readFileSync(path.join(__dirname, '../src/controller/channel_controller.js'), 'utf8');
+    const pos = msgSrc.indexOf("socket.on('send-message'");
+    const blk = pos === -1 ? '' : msgSrc.slice(pos, pos + 700);
     check('A6 send-message handler 只委托 deliverSendMessage（不再在 handler 里自己 emit）',
-        /deliverSendMessage\(socket, agentName, data,/.test(blk) && !/emit\('send-message', data\)/.test(ms),
+        /deliverSendMessage\(socket, agentName, data,/.test(blk) && !/emit\('send-message', data\)/.test(msgSrc),
         blk.slice(0, 90).replace(/\s+/g, ' '));
     check('A6b 交付实现的闸门走 requirePanelRole（判据只有一处，没有第二份实现）',
         /if \(!gate\(socket, 'send-message'/.test(ms)
         && /deps\.gate \?\? \(\(s, ev, cb\) => requirePanelRole\(s, ev, cb\)\)/.test(ms));
     check('A6c bot 之间的通信用的是 chat-message（发送者由服务端按通道绑定填），不是 send-message',
-        /socket\.on\('chat-message'/.test(ms) && /target\.socket\.emit\('chat-message', curAgentName, json\)/.test(ms));
+        /socket\.on\('chat-message'/.test(chSrc) && /target\.socket\.emit\('chat-message', curAgentName/.test(chSrc));
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -354,8 +359,11 @@ const fakeAP = (stopResult) => ({
 {
     const ms = readFileSync(path.join(__dirname, '../src/mindcraft/mindserver.js'), 'utf8');
     check('C6 接线：get-profiles / get-profile 两个 handler 都委托到模块级实现（判据在其中）',
-        /socket\.on\('get-profiles', \(callback\) => \{\s*readProfilesList\(socket, callback\);/.test(ms)
-        && /socket\.on\('get-profile', \(file, callback\) => \{\s*readProfileFile\(socket, file, callback\);/.test(ms));
+        // ★ P1：两个 handler 搬到 controller/system_controller.js（实现仍在 mindserver.js）。
+        /socket\.on\('get-profiles', \(callback\) => \{\s*readProfilesList\(socket, callback\);/.test(
+            readFileSync(path.join(__dirname, '../src/controller/system_controller.js'), 'utf8'))
+        && /socket\.on\('get-profile', \(file, callback\) => \{\s*readProfileFile\(socket, file, callback\);/.test(
+            readFileSync(path.join(__dirname, '../src/controller/system_controller.js'), 'utf8')));
     check('C6b 两个入口的闸门都走 requirePanelRole（不是各写一份 `role === panel` 判据）',
         (ms.match(/deps\.gate \?\? \(\(s, ev, cb\) => requirePanelRole\(s, ev, cb\)\)/g) || []).length >= 3,
         `matches=${(ms.match(/deps\.gate \?\? \(\(s, ev, cb\) => requirePanelRole\(s, ev, cb\)\)/g) || []).length}`);

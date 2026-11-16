@@ -1,6 +1,12 @@
 import { createMindServer, registerAgent, numStateListeners, getHandshakeToken, issueAgentToken, revokeAgentTokenByName } from './mindserver.js';
 import { AgentProcess } from '../process/agent_process.js';
 import { getServer } from './mcserver.js';
+// ★ P3 双形态（2026-11-16）：启动时**决定一次**部署形态并注册 service 实现。
+//   本文件是"谁组装谁传入"的组装点（R10 环拆解后 mindserver 只认注入），
+//   所以形态装配也放这里 —— 而不是放 mindserver（那是协议适配层，不该知道装配）。
+//   `assembleAtStartup()` 是可用性版装配：读不到/写错 config/network.json ⇒ 回落 local + 一行警告，
+//   **绝不阻断面板启动**；启动日志会打印「当前形态：local/remote」。
+import { assembleAtStartup } from '../logic/assemble.js';
 import open from 'open';
 
 let mindserver;
@@ -45,6 +51,10 @@ export function init(host_public=false, port=8080, auto_open_ui=true) {
         console.error('Already initiliazed!');
         return;
     }
+    // ★ P3：先把 service 实现按部署形态装配好（一次，运行中不变），再起控制面。
+    //   顺序有意：面板/agent 一旦开始接请求就可能调 service，装配必须先完成。
+    //   这条调用**不抛**（配置缺失/非法一律回落 local + 警告），所以它不会挡住下面的启动。
+    assembleAtStartup();
     // ★★ R10 环拆解（第 5 条既有环）：把**本文件的 agent 控制面**注入给 mindserver。
     //   原来 mindserver 直接反向 import 本文件（为了调 createAgent/stopAgent/...），
     //   两边互指成环。现在依赖只有一个方向：mindcraft → mindserver。

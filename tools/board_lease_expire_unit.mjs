@@ -279,7 +279,9 @@ try { rmSync(DIR, { recursive: true, force: true }); } catch { /* ignore */ }
 
     // ⑧-b 反证：把 `assignee=NULL` 从 UPDATE 里拿掉 → 上面这条必然变红
     //    （用源码文本 + 行为双重确认：这里查源码，证明"修的那一处"就是判据所在）
-    const src = readFileSync('src/agent/library/board_store.js', 'utf8');
+    // ★ P2 dao 收口：`expireLeases` 的 UPDATE 文本已搬进 `src/dao/board.js`（`expireLeaseRow`）。
+    //   判据不变（结算语句里必须真的清 assignee），只改"去哪读这段文本"。
+    const src = readFileSync('src/dao/board.js', 'utf8');
     const hasClear = src.includes('UPDATE jobs SET state=?, attempts=?, assignee=NULL, lease_owner=NULL,');
     if (hasClear) {
         okCase('⑧-b 判据在源码里（expireLeases 的 UPDATE 含 assignee=NULL）', 'found=1');

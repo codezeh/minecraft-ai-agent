@@ -203,7 +203,9 @@ try {
     check('R11f ★ 同一个恢复码不能再用', /无效|过期/.test(again), again.slice(0, 40));
 
     // ── R12 面板接线：身份状态新增人表字段 + 三个新事件（不改旧字段） ──
-    const src = readFileSync(new URL('../src/mindcraft/mindserver.js', import.meta.url), 'utf8');
+    // ★ P1（controller 拆分，move-only）：这些 handler 已搬到 controller/identity_controller.js，
+    //   断言判据不变，抽查对象跟着代码走。
+    const src = readFileSync(new URL('../src/controller/identity_controller.js', import.meta.url), 'utf8');
     check('R12 identity-status 新增 people/recoveries/thisBotPerson 字段',
         /people: peoplePreview\.people/.test(src) && /recoveries: previewRecoveries/.test(src)
         && /thisBotPerson:/.test(src));

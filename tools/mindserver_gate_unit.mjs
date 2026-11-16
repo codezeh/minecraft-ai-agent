@@ -234,7 +234,28 @@ function buildStubServer(token) {
 // D. 接线断言：函数改对了，还得真的接上
 // ════════════════════════════════════════════════════════════
 {
+    // ★ P1（controller 拆分，move-only）：40 个 handler 已搬到 src/controller/*.js，
+    //   mindserver.js 只剩装配。下面分两层证明同一件事：
+    //     ① 事件确实在**某个域 controller** 里注册（抽查 handler 体内断言的对象）；
+    //     ② 那个域的注册调用落在 `io.on('connection')` 回调体内（= 仍在握手门后）。
     const src = fs.readFileSync(path.join(__dirname, '../src/mindcraft/mindserver.js'), 'utf8');
+    const cpRead = (f) => fs.readFileSync(path.join(__dirname, '../src/controller', f), 'utf8');
+    const CTL = {
+        system: cpRead('system_controller.js'),
+        identity: cpRead('identity_controller.js'),
+        federation: cpRead('federation_controller.js'),
+        server: cpRead('server_controller.js'),
+        agents: cpRead('agents_controller.js'),
+        channel: cpRead('channel_controller.js'),
+        messaging: cpRead('messaging_controller.js'),
+        relay: cpRead('relay_controller.js'),
+    };
+    const OWNER = {
+        'send-message': ['messaging', 'registerMessagingController'],
+        'set-agent-settings': ['agents', 'registerAgentsController'],
+        'server-stop': ['server', 'registerServerController'],
+        shutdown: ['server', 'registerServerController'],
+    };
     // 用**代码**那处 needle（注释里也提到 io.on('connection')，拿注释当锚点会得出错误结论）
     const CONN = "io.on('connection', (socket) =>";
     const at = (needle) => src.indexOf(needle);
@@ -247,25 +268,30 @@ function buildStubServer(token) {
         `→ use=${at('io.use(makeHandshakeGate')}, connection=${at(CONN)}`);
 
     for (const ev of ['send-message', 'set-agent-settings', 'server-stop', 'shutdown']) {
-        const evPos = at(`socket.on('${ev}'`);
+        const [dom, registrar] = OWNER[ev];
+        const evPos = CTL[dom].indexOf(`socket.on('${ev}'`);
+        const regPos = at(`${registrar}(socket, controllerDeps)`);
         check(`D4 ${ev} 注册在 io.on('connection') 之后（= 在门后）`,
-            evPos > at(CONN), `→ pos=${evPos}, connection=${at(CONN)}`);
+            evPos >= 0 && regPos > at(CONN),
+            `→ ${dom}.pos=${evPos}, register=${regPos}, connection=${at(CONN)}`);
     }
 
-    const setPos = at("socket.on('set-agent-settings'");
-    const body = src.slice(setPos, setPos + 900);
+    const setSrc = CTL.agents;
+    const setPos = setSrc.indexOf("socket.on('set-agent-settings'");
+    const body = setPos === -1 ? '' : setSrc.slice(setPos, setPos + 900);
     check('D5 set-agent-settings 里用了 sanitizeAgentSettings',
         body.includes('sanitizeAgentSettings('), `→ ${body.slice(0, 120).replace(/\s+/g, ' ')}…`);
     check('D5b set-agent-settings 里不再直接 agent.setSettings(settings)',
         !/agent\.setSettings\(settings\)/.test(body));
 
     // 第2条：create-agent 的名字校验必须早于 createAgent（否则文件已写出）
-    const nameCheck = at("validateNameFormat(settings.profile.name)");
+    const agSrc = CTL.agents;
+    const nameCheck = agSrc.indexOf("validateNameFormat(settings.profile.name)");
     check('D6 第2条 create-agent 用 validateNameFormat 校验名字',
         nameCheck > 0, `→ pos=${nameCheck}`);
     check('D7 第2条 校验早于 mindcraft.createAgent',
-        nameCheck > 0 && nameCheck < at('await mindcraft.createAgent(settings)'),
-        `→ check=${nameCheck}, create=${at('await mindcraft.createAgent(settings)')}`);
+        nameCheck > 0 && nameCheck < agSrc.indexOf('await mindcraft.createAgent(settings)'),
+        `→ check=${nameCheck}, create=${agSrc.indexOf('await mindcraft.createAgent(settings)')}`);
 }
 
 console.log(`\n${fail === 0 ? 'ALL PASS' : 'HAS FAILURES'}: ${pass} passed, ${fail} failed`);

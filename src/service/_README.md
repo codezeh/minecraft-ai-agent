@@ -59,3 +59,13 @@ registerService(board, createLocalBoardImpl(deps), { implName: 'board/local' });
 
 三个门面已定义（`board` / `terrain` / `connection`），装配点已能按形态注册。
 除 `connection.describeDeployment()` 外，实现都是占位（抛 `NotImplementedError` 并写明迁移落点）。
+
+## 部署形态判据（`deployment.js`，P3 起）
+
+`DEPLOYMENT_MODES` / `DEPLOYMENT_SOURCES` / `isDeploymentMode()` / `describeDeploymentModes()`
+是**选择器的判据部分**：合法值有哪些、某个值合不合法。合法性判定**委托** `api/connection.js`
+的 `DeploymentModeSchema`（zod 枚举）—— 不在这里重抄字面量，避免两处必然漂移。
+
+选择动作本身（读配置 → 选 local/remote 实现 → 注册）**不在这里**，在 `logic/assemble.js`：
+service 一旦 import logic 就是反向依赖，双形态会立刻退化成"写死 local"（lint 拦）。
+本文件零 I/O、零副作用，所以任何层都能安全 import 它来判值。

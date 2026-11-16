@@ -258,17 +258,24 @@ const SECRET_TOKEN = 'SEKRIT-TOKEN-MUST-NOT-BE-LOGGED-0123456789';
 // ════════════════════════════════════════════════════════════════════════════
 {
     const ms = readFileSync(path.join(__dirname, '../src/mindcraft/mindserver.js'), 'utf8');
+    // ★ P1（controller 拆分，move-only）：联邦事件（含 fedOn 包装）搬到 controller/federation_controller.js，
+    //   身份变更的 recordIdentityEvent 调用随身份 handler 搬到 controller/identity_controller.js。
+    //   断言判据一字未改，只是抽查对象跟着代码走；"仍然在门后"由 mindserver 的注册调用证明（G1b）。
+    const fedSrc = readFileSync(path.join(__dirname, '../src/controller/federation_controller.js'), 'utf8');
+    const idSrc = readFileSync(path.join(__dirname, '../src/controller/identity_controller.js'), 'utf8');
     const EVENTS = [
         'federation:grant-issue', 'federation:grant-revoke', 'federation:grant-list',
         'federation:card-accept', 'federation:card-list',
         'federation:relations-since', 'federation:relations-push', 'federation-status',
     ];
-    const missing = EVENTS.filter((e) => !new RegExp(`fedOn\\('${e}',\\s*\\d+,`).test(ms));
+    const missing = EVENTS.filter((e) => !new RegExp(`fedOn\\('${e}',\\s*\\d+,`).test(fedSrc));
     check('G1 八个联邦 socket 事件真的注册了（含面板只读的 federation-status）',
         missing.length === 0, missing.length ? `漏: ${missing.join(',')}` : `${EVENTS.length} 个`);
+    check('G1b 联邦域由 io.on(\'connection\') 里的注册调用装上（= 仍在握手门后）',
+        ms.indexOf('registerFederationController(socket, controllerDeps)') > ms.indexOf("io.on('connection', (socket) =>"));
 
-    const i = ms.indexOf('const fedOn = (event, capacity, run) =>');
-    const body = i === -1 ? '' : ms.slice(i, i + 900);
+    const i = fedSrc.indexOf('const fedOn = (event, capacity, run) =>');
+    const body = i === -1 ? '' : fedSrc.slice(i, i + 900);
     check('G2 联邦事件统一过面板闸门（不是"注册了但谁都能调"）',
         /requirePanel\(event, cb\)/.test(body) && /if \(!requirePanel\(event, cb\)\) return;/.test(body));
     check('G3 每个事件用自己的限流桶（label = 事件名，不共用一个桶）',
@@ -283,12 +290,13 @@ const SECRET_TOKEN = 'SEKRIT-TOKEN-MUST-NOT-BE-LOGGED-0123456789';
     // 判据写窄：必须是**行首的独立调用语句**，且先剥掉行注释。
     // 教训（本仓反复踩）：只判 `includes('recordIdentityEvent(\'identity.invite\'')` 的话，
     // 把它改成 `void 0 && recordIdentityEvent(...)` 或整段注释掉，断言**照样绿** —— 破坏实测抓到了这一点。
-    const msCode = ms.replace(/^\s*\/\/.*$/gm, '');
+    const msCode = idSrc.replace(/^\s*\/\/.*$/gm, '');
     const missingKinds = idKinds.filter((k) => !new RegExp(`^\\s*recordIdentityEvent\\(${k}`, 'm').test(msCode));
     check('G5 身份变更写 events：invite / revoke / recover / relink 四条路径都接上了（行首独立调用）',
         missingKinds.length === 0, missingKinds.join(','));
     check('G6 events 的返回值**不参与业务判断**（旁路：全文没有 if (!recordIdentityEvent…)）',
-        !/if\s*\(\s*!\s*recordIdentityEvent\(/.test(ms) && !/=\s*recordIdentityEvent\(/.test(ms));
+        !/if\s*\(\s*!\s*recordIdentityEvent\(/.test(ms + fedSrc + idSrc)
+        && !/=\s*recordIdentityEvent\(/.test(ms + fedSrc + idSrc));
 
     check('G7 启动时调了 coreProtectStatus，且未装时**明说未装**（不静默）',
         /const cp = coreProtectStatus\(\);/.test(ms) && /CoreProtect 未安装\/不可用/.test(ms));

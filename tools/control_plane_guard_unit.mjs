@@ -344,11 +344,14 @@ function makeFakeSocket(id) {
         '（"拿地图/地形"不必先订阅状态推送；重复注册防护仍由 relayedSockets 提供）',
         (() => {
             const src = readFileSync(path.join(__dirname, '../src/mindcraft/mindserver.js'), 'utf8');
+            // ★ P1：`registerMapRelay`（含 relayedSockets 幂等表）整体搬到 controller/relay_controller.js，
+            //   装配点仍保留「agentsStatusUpdate(socket); registerMapRelay(socket);」这两行的相邻关系。
+            const relay = readFileSync(path.join(__dirname, '../src/controller/relay_controller.js'), 'utf8');
             const addPos = src.indexOf('export function addListener');
             const addBody = addPos === -1 ? '' : src.slice(addPos, src.indexOf('\n}', addPos));
             return addBody !== '' && !addBody.includes('registerMapRelay')
                 && /agentsStatusUpdate\(socket\);\s*(?:\/\/[^\n]*\n\s*)?registerMapRelay\(socket\);/.test(src)
-                && /if \(relayedSockets\.has\(socket\)\) return false;/.test(src);
+                && /if \(relayedSockets\.has\(socket\)\) return false;/.test(relay);
         })());
     check('D1c 有订阅时 1 Hz 状态轮询在跑', isStatePolling() === true);
 
@@ -375,30 +378,39 @@ function makeFakeSocket(id) {
 {
     const read = (p) => readFileSync(path.join(__dirname, p), 'utf8');
     const ms = read('../src/mindcraft/mindserver.js');
+    // ★ P1（controller 拆分，move-only）：40 个 socket handler 已搬到 `src/controller/*.js`，
+    //   装配点 mindserver.js 只剩「建 deps → 逐域注册」。所以"handler 体内有没有这条安全断言"
+    //   的抽查对象跟着搬到**该事件所属的域文件**；断言本身一个字没改（同样的正则、同样的语义）。
+    //   「注册在 io.on('connection') 之后 = 在握手门后」这条则仍然对装配点断言（见 D3/E15）。
+    const agSrc = read('../src/controller/agents_controller.js');      // start/stop/restart/destroy/create/listen
+    const chSrc = read('../src/controller/channel_controller.js');     // connect/login/disconnect/chat-message
+    const sysSrc = read('../src/controller/system_controller.js');     // get-profiles / get-profile
+    const relaySrc = read('../src/controller/relay_controller.js');    // request-map / request-terrain / 诊断
     const mc = read('../src/mindcraft/mindcraft.js');
     const ap = read('../src/process/agent_process.js');
     const at = (needle, from = 0) => ms.indexOf(needle, from);
-    const block = (needle, len) => {
-        const i = at(needle);
-        return i === -1 ? '' : ms.slice(i, i + len);
+    /** 在某个域文件里按 needle 向后取一段（窗口语义与原来的 ms 版一致） */
+    const block = (src, needle, len) => {
+        const i = src.indexOf(needle);
+        return i === -1 ? '' : src.slice(i, i + len);
     };
 
-    const startBlock = block("socket.on('start-agent'", 1200);
+    const startBlock = block(agSrc, "socket.on('start-agent'", 1200);
     check('E1 start-agent 有来源限流（原来完全无限流，而它每次都可能 spawn 一个进程）',
         /takeToken\(socket, 'start-agent'/.test(startBlock));
     check('E1b start-agent 等 forceRestart 的结果并检查"没起来"',
         /await mindcraft\.startAgent\(/.test(startBlock) && /start-agent-failed/.test(startBlock));
 
-    const destroyBlock = block("socket.on('destroy-agent'", 2000);
+    const destroyBlock = block(agSrc, "socket.on('destroy-agent'", 2000);
     check('E2 destroy-agent 等确认退出（await destroyAgent）', /await mindcraft\.destroyAgent\(/.test(destroyBlock));
     check('E2b destroy-agent 未确认退出时**不删**注册项、并告知面板',
         /if \(!r\?\.ok\)/.test(destroyBlock) && /destroy-agent-failed/.test(destroyBlock));
 
     // ★ 窗口从 1800 改成"到 `for (let key in settings_spec)` 为止"：断言的是顺序，
     //   固定字符窗口会因为新增校验/注释而假失败（S-1 confirm 门就撞过一次）。
-    const createStart = ms.indexOf("socket.on('create-agent'");
-    const forSpecPos = createStart === -1 ? -1 : ms.indexOf('for (let key in settings_spec)', createStart);
-    const createBlock = createStart === -1 || forSpecPos === -1 ? '' : ms.slice(createStart, forSpecPos);
+    const createStart = agSrc.indexOf("socket.on('create-agent'");
+    const forSpecPos = createStart === -1 ? -1 : agSrc.indexOf('for (let key in settings_spec)', createStart);
+    const createBlock = createStart === -1 || forSpecPos === -1 ? '' : agSrc.slice(createStart, forSpecPos);
     check('E3 create-agent 先校验 settings 形状，再走到 `for (let key in settings_spec)`',
         createBlock !== '' && /validateSettingsShape\(settings\)/.test(createBlock));
     check('E3b create-agent 的回执走 ack()（裸 callback(...) 在客户端不带 ack 时会抛 TypeError 打挂控制面）',
@@ -411,27 +423,43 @@ function makeFakeSocket(id) {
     //   「你是 agent」，证明不了「这个名字是你的」。现在每只 bot 一条独立凭据，
     //   bindAgentChannel 必须把凭据反查出的 agentName 一起传进去，否则 A 能抢 B 的名字。
     check('E5 login-agent / connect-agent-process 统一走身份裁决（agent 身份 + 唯一占用 + 凭据归属）',
-        /function bindAgentChannel/.test(ms)
-        && /claimAgentChannel\(conn, socket, \{/.test(ms)
-        && /agentIdentity:\s*isAgentIdentity\(socket\)/.test(ms)
-        && /credentialAgentName:\s*credentialAgent\(tokenFromSocket\(socket\)\)/.test(ms)
-        && /requestedName:\s*agentName/.test(ms)
-        && /bindAgentChannel\(agentName, 'login-agent'\)/.test(ms)
-        && /bindAgentChannel\(agentName, 'connect-agent-process'\)/.test(ms));
+        /function bindAgentChannel/.test(chSrc)
+        && /claimAgentChannel\(conn, socket, \{/.test(chSrc)
+        && /agentIdentity:\s*isAgentIdentity\(socket\)/.test(chSrc)
+        && /credentialAgentName:\s*credentialAgent\(tokenFromSocket\(socket\)\)/.test(chSrc)
+        && /requestedName:\s*agentName/.test(chSrc)
+        && /bindAgentChannel\(agentName, 'login-agent'\)/.test(chSrc)
+        && /bindAgentChannel\(agentName, 'connect-agent-process'\)/.test(chSrc));
     check('E5b disconnect 只清"自己仍然是持有者"的绑定（旧连接迟到的事件不许抹掉新主人）',
-        /agent_connections\[curAgentName\]\?\.socket === socket/.test(ms));
+        /agent_connections\[curAgentName\]\?\.socket === socket/.test(chSrc));
 
-    const listenBlock = block("socket.on('listen-to-agents'", 900);
+    const listenBlock = block(agSrc, "socket.on('listen-to-agents'", 900);
     check('E6 listen-to-agents 先做幂等检查再限流（重复订阅不消耗令牌、不重复注册）',
         /agent_listeners\.includes\(socket\)/.test(listenBlock)
         && listenBlock.indexOf('agent_listeners.includes(socket)') < listenBlock.indexOf('takeToken('));
 
     check('E7 get-profiles 不再回本机绝对路径（F-WEB-204 同类第 4 处）',
         // 只看**代码**那行（注释里为解释缺陷会引用旧写法 `dir: profilesDir`，拿注释当锚点会误判）
+        // ★ P1：搬走的只是 `socket.on('get-profiles')` 那两行**委托**；实现在 readProfilesList（仍在 mindserver.js）。
         /callback\(\{ ok: true, dir: path\.basename\(profilesDir\), profiles: out \}\)/.test(ms)
-        && !/dir: profilesDir,/.test(ms.replace(/^\s*\/\/.*$/gm, '')));
+        && !/dir: profilesDir,/.test(ms.replace(/^\s*\/\/.*$/gm, ''))
+        && /readProfilesList\(socket, callback\);/.test(sysSrc));
     check('E7b get-profiles 里每个 path 字段都是 basename',
         !/path: full[,}\s]/.test(ms));
+
+    // ★ P1 新增：搬出去之后，"还在握手门后"这条只能靠**装配关系**证明 ——
+    //   每个域文件的注册调用必须落在 `io.on('connection')` 的**回调体内**。
+    check('E15 各域 controller 都在 io.on(\'connection\') 之后注册（= 所有特权事件仍在 token 门后）',
+        (() => {
+            const conn = ms.indexOf("io.on('connection', (socket) =>");
+            if (conn === -1) return false;
+            return ['registerSystemController', 'registerIdentityController', 'registerFederationController',
+                'registerServerController', 'registerAgentsController', 'registerChannelController',
+                'registerMessagingController'].every((fn) => {
+                const pos = ms.indexOf(`${fn}(socket, controllerDeps)`);
+                return pos > conn;
+            }) && ms.indexOf('registerMapRelay(socket);') > conn;
+        })());
 
     const apCode = ap.split('\n').filter((l) => !/^\s*(\*|\/\/)/.test(l)).join('\n');
     check('E8 agent_process 不再用 `process.killed` 判断"已经停了"（它只表示信号发过了）',

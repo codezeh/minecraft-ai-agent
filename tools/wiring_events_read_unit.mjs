@@ -254,11 +254,14 @@ const ROOT = mkdtempSync(path.join(tmpdir(), 'wire-events-'));
 // ════════════════════════════════════════════════════════════════════════════
 {
     const ms = readFileSync(path.join(__dirname, '../src/mindcraft/mindserver.js'), 'utf8');
+    // ★ P1（controller 拆分，move-only）：`events:since` / `events:stats` 的 fedOn 注册
+    //   随联邦事件搬到 controller/federation_controller.js（判据不变）。
+    const fedSrc = readFileSync(path.join(__dirname, '../src/controller/federation_controller.js'), 'utf8');
     check('H1 两个只读事件真的注册了，且都走 fedOn（闸门 + 独立限流桶 + 异常兜底）',
-        /fedOn\('events:since',\s*30,\s*readEventsSince\)/.test(ms)
-        && /fedOn\('events:stats',\s*20,\s*readEventsStats\)/.test(ms));
-    const iStatus = ms.indexOf("fedOn('federation-status'");
-    const iSince = ms.indexOf("fedOn('events:since'");
+        /fedOn\('events:since',\s*30,\s*readEventsSince\)/.test(fedSrc)
+        && /fedOn\('events:stats',\s*20,\s*readEventsStats\)/.test(fedSrc));
+    const iStatus = fedSrc.indexOf("fedOn('federation-status'");
+    const iSince = fedSrc.indexOf("fedOn('events:since'");
     check('H2 紧跟在 federation-status 那批之后（同一段、同一个包装）',
         iStatus > 0 && iSince > iStatus, `status=${iStatus} since=${iSince}`);
     check('H3 ★ 形参不叫 ctx（叫 ctx 会被 deps_injection_audit 的 A 档误报成死分支）',

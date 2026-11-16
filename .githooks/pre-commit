@@ -34,12 +34,17 @@ echo "  [gate] 提交前门禁（SKIP_GATE=1 可跳过）"
 
 # 终审 R1-第11条：这里原来只跑 preflight 与正则自检，**lint 没接线**（2/3）。
 # 现在统一走 `npm run gate`（单一真相源，避免钩子里抄一份脚本内容又漂移）。
-# 实测耗时：正则自检 ≈0.1s + preflight 3s + lint 3s ≈ 6s。
+# 实测耗时：正则自检 ≈0.1s + 契约漂移检查 ≈0.1s + preflight 3s + lint 3s ≈ 6s。
+# ★ F1（2026-11-16）：`gen_api_types.mjs --check` 挂在 gate 里 ⇒ 提交时自动拦「改了 schema
+#   忘了重新生成」。它约 0.1s，是这里最便宜的一道；失败会打印修法（重新生成的命令）。
 # unit_all（≈177s）**不挂 commit**：每次提交等 3 分钟只会把人逼去 SKIP_GATE，
-# 那比没门禁更糟。它挂在 pre-push（低频动作，见 .githooks/pre-push）。
+# 那比没门禁更糟。它和 web 的 `vue-tsc` 一起挂在 pre-push（低频动作，见 .githooks/pre-push）。
 if ! npm run --silent gate > /tmp/gate_main.$$ 2>&1; then
-    echo "  ✗ 门禁失败（正则自检 / preflight / lint 三者之一）"
-    grep -E '✗|启动自检失败|error  |problems' /tmp/gate_main.$$ | head -25 | sed 's/^/     /'
+    echo "  ✗ 门禁失败（正则自检 / 契约漂移 / preflight / lint 之一）"
+    # ★ F1：把「修法」与 web 类型检查的错误行也捞出来。原来这里只 grep
+    #   `✗|error  |problems`，于是 gen_api_types 已经打印的
+    #   `修法：node tools/gen_api_types.mjs` 被过滤掉 —— 只知道失败、不知道该做什么。
+    grep -E '✗|启动自检失败|error  |problems|修法|契约|typecheck|error TS' /tmp/gate_main.$$ | head -25 | sed 's/^/     /'
     rm -f /tmp/gate_main.$$
     echo ""
     echo "  这是**有意**的拦截。若你在改到一半的中间态，用 SKIP_GATE=1 git commit …"

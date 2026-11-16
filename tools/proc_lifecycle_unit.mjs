@@ -137,8 +137,10 @@ function makeFakeChild({ dieOn = 'SIGINT', dieDelayMs = 5 } = {}) {
     check('mindserver 有 shutdownOnce（唯一入口）', /function shutdownOnce/.test(ms));
     check('mindserver 注册了 SIGINT/SIGTERM', /SIGINT', 'SIGTERM'/.test(ms));
     check('mindserver 的 shutdown 事件走 shutdownOnce（不再 setTimeout→exit）',
-        // 实测 handler 到调用点是 227 字符（中间是解释注释），所以窗口给 400 而不是 200
-        /socket\.on\('shutdown'[\s\S]{0,400}shutdownOnce\(/.test(ms));
+        // ★ P1（controller 拆分，move-only）：`shutdown` handler 搬到 controller/server_controller.js，
+        //   `shutdownOnce` 由装配点注入（同一份实现、同一个唯一入口）。判据不变，对象跟着代码走。
+        /socket\.on\('shutdown'[\s\S]{0,400}shutdownOnce\(/.test(
+            read('../src/controller/server_controller.js')));
     check('mindserver 不再有"发信号 + 2 秒后退出"的老形态', !/wait 2 seconds/.test(ms));
     check('mindcraft.shutdownAndWait 存在且调用 stopAndWait',
         /export async function shutdownAndWait/.test(mc) && /stopAndWait/.test(mc));

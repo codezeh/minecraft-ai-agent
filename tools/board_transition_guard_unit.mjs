@@ -122,10 +122,13 @@ process.stdout.write(JSON.stringify({ ok: r.ok, code: r.code ?? null }));`;
 
 // ④ 接线守卫：三处前置条件必须真的写进了 SQL（否则只是 JS 里判了一下）
 {
-    const src = readFileSync('src/agent/library/board_store.js', 'utf8');
+    // ★ P2 dao 收口：这三条语句的**文本**已经搬进 `src/dao/board.js`（SQL 唯一出口），
+    //   本用例的判据不变 —— "前置条件必须落在 SQL 里，不能只写在 JS 里" —— 只是要读对文件。
+    //   （`stGuard` 在 dao 里叫 `guard`：片段名变了，语义没变。）
+    const src = readFileSync('src/dao/board.js', 'utf8');
     const hbSql = /UPDATE jobs SET lease_until=\?[^`]*WHERE id=\? AND lease_owner=\?/.test(src);
     const finishSql = /WHERE id=\? AND state=\? AND attempts=\?/.test(src);
-    const setStateSql = /WHERE id=\? AND state=\?\$\{stGuard\.sql\}/.test(src);
+    const setStateSql = /WHERE id=\? AND state=\?\$\{guard\.sql\}/.test(src);
     if (hbSql && finishSql && setStateSql) okCase('④ 接线：heartbeat/finish/setState 的前置条件都落在 SQL 里', 'ok');
     else badCase('④ 有守卫只写在 JS 里', { hbSql, finishSql, setStateSql });
 }

@@ -25,6 +25,14 @@ import * as terrainApi from './terrain.js';
  *   · `'out'` 服务端 → 客户端（目前只有 `state-update`）；
  *   · `'in'`  客户端 → 服务端（入站，必须校验）。
  *
+ * `response`（可选）：这个事件的**应答**形状（socket.io 的 ack 载荷）。
+ *   ★ 为什么挂在同一条目上而不是另起一行：注册表是「事件名 → 契约」，
+ *     同名事件不能有两条（一入一出会互相覆盖，谁后写谁赢 = 运气问题）。
+ *     应答与请求同属"这一次调用"的契约，放一起才能保证"要么都有、要么都没有"。
+ *   ★ 应答校验**只在开发模式/开关打开时**跑（见 `mindserver.js` 的接入点），
+ *     因为应答校验是在返回路径上，生产环境加它不是"更安全"而是纯开销；
+ *     而形状漂移是开发期该发现的问题。
+ *
  * `source` 写**出处**（文件 + 函数），因为事件名最容易在这里写错一个字符。
  */
 export const EVENT_SCHEMAS = new Map([
@@ -36,12 +44,14 @@ export const EVENT_SCHEMAS = new Map([
     }],
     ['request-terrain', {
         schema: terrainApi.TerrainRequest,
+        response: terrainApi.TerrainResponse,
         direction: 'in',
         summary: '面板拉取某只 bot 的 3D 地形（opts 部分；agentName 是独立参数）',
         source: 'mindserver.js socket.on(\'request-terrain\', (agentName, opts, cb))',
     }],
     ['get-terrain', {
         schema: terrainApi.TerrainRequest,
+        response: terrainApi.TerrainResponse,
         direction: 'in',
         summary: '控制面转发给 agent 的地形拉取请求（与 request-terrain 同一份 opts 契约）',
         source: 'mindserver_proxy.js socket.on(\'get-terrain\', (opts, callback))',
@@ -57,6 +67,25 @@ export const EVENT_SCHEMAS = new Map([
         direction: 'in',
         summary: '停止一只 bot（参数元组 [agentName, {requestId}?]；ack 不计入契约）',
         source: 'mindserver.js socket.on(\'stop-agent\', …)（SEC-07 幂等）',
+    }],
+    // ★ 下面两条与 start/stop **共用同一份参数元组契约**：四个控制事件都经
+    //   `idempotentHandler` → `parseControlArgs`（`mindserver.js`，函数名定位而非行号：
+    //   行号会随任何一次编辑失效，而这种注释一旦错就是在骗下一个人），
+    //   也就是 meta 在**倒数第二**、ack 永远**最后一位**。
+    //   之所以仍逐条登记：注册表的用途是"按事件名查形状"，一条没登记的事件
+    //   在 `parseEvent` 里会抛"未登记" —— 那正是我们想要的行为（加 handler 必须登记契约），
+    //   但如果只在需要时登记两条，另外两条就会变成"看起来没契约"的灰区。
+    ['restart-agent', {
+        schema: agentsApi.AgentControlArgs,
+        direction: 'in',
+        summary: '重启一只 bot（同 start/stop 的参数元组；限 3 次/60 秒，仅面板）',
+        source: 'mindserver.js socket.on(\'restart-agent\', …)（SEC-07 幂等）',
+    }],
+    ['destroy-agent', {
+        schema: agentsApi.AgentControlArgs,
+        direction: 'in',
+        summary: '销毁一只 bot（删注册表项；等确认退出才删，限 3 次/60 秒，仅面板）',
+        source: 'mindserver.js socket.on(\'destroy-agent\', …)（SEC-07 幂等）',
     }],
 ]);
 
@@ -113,6 +142,36 @@ export function parseEvent(event, payload) {
 /** 已登记的事件名（排序，便于文档/诊断稳定输出）。 */
 export function listEventSchemas() {
     return [...EVENT_SCHEMAS.keys()].sort();
+}
+
+/**
+ * 按事件名校验一次**应答**（socket.io ack 载荷），返回 `{ok:true,data}` / `{ok:false,reason}`。
+ *
+ * ★ 与 `parseEvent` 的分工：`parseEvent` 管"客户端发来的请求"，本函数管"我们/agent 回出去的应答"。
+ *   两者都不抛（失败是数据问题），只有"没登记契约"才抛（那是编程错误）。
+ *
+ * ★ 什么时候调用：**只在开发模式或显式开关打开时**（见 `mindserver.js` 的接入点注释）。
+ *   理由同 `state-update` 出站校验：应答在返回路径上，生产环境全量校验是纯开销。
+ *
+ * @param {string} event
+ * @param {unknown} payload
+ * @returns {{ok: true, data: unknown} | {ok: false, reason: string}}
+ * @throws {Error} 事件未登记，或登记了但没有声明 `response` 契约
+ */
+export function parseEventResponse(event, payload) {
+    const entry = EVENT_SCHEMAS.get(event);
+    if (!entry) {
+        throw new Error(`事件 ${event} 未在 src/api/index.js 登记（先登记契约，再接 handler）`);
+    }
+    if (!entry.response) {
+        throw new Error(`事件 ${event} 没有声明 response 契约（单方向的入站事件不该走这个函数）`);
+    }
+    const parsed = entry.response.safeParse(payload);
+    if (parsed.success) return { ok: true, data: parsed.data };
+    const issues = (parsed.error.issues ?? []).slice(0, 5)
+        .map((i) => `${i.path.length ? i.path.join('.') : '(根)'}: ${i.message}`)
+        .join('；');
+    return { ok: false, reason: `${event} 应答形状非法：${issues}` };
 }
 
 export { agentsApi, terrainApi };

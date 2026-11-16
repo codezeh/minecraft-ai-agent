@@ -24,7 +24,18 @@
 猜出来的值会让排查看到假结论。目前 `config/network.json` 没有 `deployment` 字段，
 所以真实生效的是 1/2/4，默认 local 与现状（bind=localhost）一致。
 
-★ 非法值（例如 `lan`）**直接抛**，不静默回退 —— 回退会让运维以为切换生效了。
+★ **配置缺失/非法 ⇒ 回落 local + 一行警告，绝不抛**（P3 起；与 r11 SEC-02「缺 Node 就明确失败」
+方向相反，别混：那是安全收敛，这是可用性回落）。触发这条例子的情形：文件读不到 / 坏 JSON /
+不是对象 / 没有 `deployment.mode` / `mode` 写成 `lan` 之类。每次回落都会 push **恰好一行** warnings，
+启动日志按 `[deploy] 警告：…` 打印，并打印 `[deploy] 当前形态：local/remote（来源：…；实现：…）`。
+理由：形态是可选开关，缺省态就是现状，为一个写错的开关位让面板起不来不划算；但回落**不许静默**。
+
+★ **显式传入的 `mode` 非法仍然抛**（不回落）：那不是配置而是代码/自测入参 ——
+静默回落会让"我明明传了 remote 却测了 local"变成悄悄发生的假通过。
+
+★ **形态在启动时决定一次**（`assembleAtStartup()` 记忆化）：运行中不重读配置、不换实现。
+启动路径用 `assembleAtStartup()`（不抛），自测/脚本用 `assemble()`（严格抛），两者分工见 `assemble.js` 文件头。
+
 ★ 矛盾（mode=remote 但 bind=localhost）**只告警不抛**：装配在启动路径上，抛异常会让面板起不来；
 真正该失败的地方是 `connect()`（它本来就抛 NotImplemented）。
 
@@ -48,11 +59,16 @@
 
 | 文件 | 状态 |
 | --- | --- |
-| `assemble.js` | **已实现**：形态解析 + 注册 + 自描述；重复装配会抛错 |
+| `assemble.js` | **已实现**：形态解析 + 注册 + 自描述；重复装配会抛错；`assembleAtStartup()` 记忆化、不抛（启动路径用） |
 | `connection/local.js` | `describeDeployment()` **已实现**；`connect`/`disconnect` 占位 |
 | `connection/remote.js` | 全部占位（含 `describeDeployment`，它会返回"我是占位"的 warning） |
-| `board/{local,remote}.js` | 占位，消息里写明"现役实现还在 `src/agent/library/board_store.js`" |
+| `board/{local,remote}.js` | 占位，消息里写明"现役实现还在 `src/agent/library/board_store.js`"；**remote 另有缺失协议清单**（`MISSING_PROTOCOL`，7 条） |
 | `terrain/{local,remote}.js` | 占位，消息里写明迁移前置（先把 terrain3d 的 SQL 抽到 dao） |
+
+**P3（2026-11-16）落地的是"选择器"而不是"远程实现"**：`mindcraft.js` 的 `init()` 启动时调
+`assembleAtStartup()`，按 `config/network.json` 的 `deployment.mode` 注册 `local` 或 `remote` 实现，
+并打印 `[deploy] 当前形态：…`。远程实现仍是骨架：调用即抛 `NotImplementedError`，
+消息里逐条列出"缺哪些协议"（见 `logic/board/remote.js` 的 `MISSING_PROTOCOL`）。
 
 **为什么占位也写得这么啰嗦**：占位消息就是迁移说明书。下一个人打开文件就知道
 "现役实现在哪、要先把什么抽出去、为什么现在不能直接搬"。返回假数据才是最坏的选择 ——

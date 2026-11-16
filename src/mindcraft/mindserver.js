@@ -23,7 +23,7 @@ import {
 // ★ t33 契约层（api/）：`state-update` 出站与地形入参的**形状**校验。
 //   契约是 zod 写的单一真源（`src/api/index.js` 的 EVENT_SCHEMAS），
 //   前端类型由 `tools/gen_api_types.mjs` 从同一份契约生成 —— 不再靠人肉对齐 types.ts。
-import { parseEvent, parseStateUpdate } from '../api/index.js';
+import { parseEvent, parseEventResponse, parseStateUpdate } from '../api/index.js';
 // 第2条：create-agent 的 profile 名复用 agent 侧同一份校验（规则只能有一个真相）
 import { validateNameFormat } from '../agent/connection_handler.js';
 // 第四轮审计 ①：玩家身份绑定（面板下发一次性码 / 查看绑定 / 解绑）
@@ -84,6 +84,18 @@ import {
 import { createUnlockLimiter, addressKeyOf, createConcurrencyGate } from './unlock_limiter.js';
 // R4 t20：启动告警要读 identity_binding 的真实配置（离线模式那条限制必须说出来）
 import rootSettings from '../../settings.js';
+// ★ P1（controller 拆分）：协议适配层。40 个 socket handler 已按域搬到 src/controller/，
+//   本文件只剩 HTTP/socket.io 装配、启动顺序与逐域注册。依赖**注入**而非 import 回历史目录
+//   （ADR-0002）；搬运方式为 move-only，见 docs/audit-r11/fix-probe-rest.md。
+import { createSession } from '../controller/session.js';
+import { registerSystemController } from '../controller/system_controller.js';
+import { registerIdentityController } from '../controller/identity_controller.js';
+import { registerFederationController } from '../controller/federation_controller.js';
+import { registerServerController } from '../controller/server_controller.js';
+import { registerAgentsController } from '../controller/agents_controller.js';
+import { registerChannelController } from '../controller/channel_controller.js';
+import { registerMessagingController } from '../controller/messaging_controller.js';
+import { createMapRelayRegistrar } from '../controller/relay_controller.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // ════════════════════════════════════════════════════════════════════
@@ -176,6 +188,14 @@ const STATE_BROADCAST_HEARTBEAT_MS = 10 * 1000;
  */
 const STATES_OUTBOUND_VALIDATE = process.env.NODE_ENV === 'development'
     || process.env.MINDCRAFT_VALIDATE_STATES === '1';
+/**
+ * ★ t33：应答（ack）形状校验的开关 —— 与 `STATES_OUTBOUND_VALIDATE` **同一条判据**，
+ * 但用途不同，所以单独起名（免得以后有人只想开其中一个时去改另一个的语义）：
+ *   · `state-update` 是 1 Hz 广播（每 agent 每秒）；
+ *   · 应答是**按需**的（面板点一次拉一次地形）。
+ * 两者都是"出站/返回路径"，所以默认都不校验。
+ */
+const RESPONSE_OUTBOUND_VALIDATE = STATES_OUTBOUND_VALIDATE;
 let lastStateFingerprint = null;
 let lastStateEmittedAt = 0;
 /** 诊断计数（供离线/真机探针断言"真的去重了"）。 */
@@ -868,7 +888,7 @@ export function rateBucketKeyOf(socket, label) {
 }
 
 /** 任务模式下是否已经收过一次尾（幂等：同一个 task 只允许触发一次）。 */
-let taskModeShutdownFired = false;
+// P1：`taskModeShutdownFired` 随 shutdown 处理器搬到 controller/server_controller.js（同名、同初值）。
 
 // Initialize the server
 // F-WEB-203：按远端地址共享的令牌桶（跨连接，重连不清零）
@@ -2432,983 +2452,113 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
             + '（可用 WEB_DIST 环境变量指定固定路径）');
     }
 
+    // P1：`registerMapRelay` 已搬到 controller/relay_controller.js；这里按注入建好注册器。
+    const registerMapRelay = createMapRelayRegistrar({
+        socketRole, ROLE_PANEL, agent_connections,
+        parseEvent, parseEventResponse, CONTROL_CODE, RESPONSE_OUTBOUND_VALIDATE,
+    });
     // Socket.io connection handling
     io.on('connection', (socket) => {
-        let curAgentName = null;
         console.log('Client connected');
 
         agentsStatusUpdate(socket);
         // relay 与"订阅状态推送"解耦：地图/地形/诊断都是按需 ack，不该要求先 listen-to-agents。
         registerMapRelay(socket);
 
-        // ---- 配置向导：profile 列表 / 读取（纯文件操作，不涉及 agent）----
-        // ★ P2-6：两个入口都是**管理面**（profile 里有 api/model/permissions）；实现见模块级 readProfilesList/readProfileFile。
-        socket.on('get-profiles', (callback) => {
-            readProfilesList(socket, callback);
-        });
-
-        // 读单个 profile 全文（前端"选 profile 即填表单/创建 agent"要用）
-        socket.on('get-profile', (file, callback) => {
-            readProfileFile(socket, file, callback);
-        });
-
-        // ---- 第四轮审计 ①：玩家身份绑定（面板 → 一次性码 → 游戏内 !claim）----
-        //
-        // 为什么由**面板**签发：面板持有人已经过握手 token 门（= 本机/可信客户端），
-        // 是这套系统里唯一"能证明自己是谁"的一方。游戏内做不到（离线服务器不校验名字）。
-        // 所以链路是：面板点"生成绑定码" → 这里造码写盘 → 人把码在游戏里输 `!claim ABCD-EFGH`
-        // → agent 子进程核销并写 identity.json → 之后按 uuid 优先定级。
-        //
-        // 码的三条硬约束（都在 identity_store 里，这里只负责走流程）：
-        //   ① 短时：TTL ≤ 5 分钟（传更大也会被压到 5 分钟）
-        //   ② 单次：核销即删
-        //   ③ 绑面板会话：码上记 socket.id；该 socket 断开 ⇒ 它签发的未核销码全部作废
-        //
-        // 诚实边界：码是**明文**写在 bots/<agent>/identity-codes.json 里。能读这个文件的人
-        // 可以先自己核销（= 冒充主人）。本机制解决的是"游戏里改个名就冒充"，不是本机提权
-        // （后者见 OPS-003 / F-RT-001；token 门与它同级，也不是权限边界）。
-
-        /**
-         * ★★★ R6 #2：是不是**面板**连接。
-         *
-         * 旧判据（已废）：`!isAgentIdentity(socket) && handshake.auth?.token == null`
-         *   —— 也就是「**没发** auth.token 就算面板」。可 agent 也可以不发、面板也可以发，
-         *   所以只要换一种携带方式（query/header/cookie）就能换一个身份；
-         *   这根本不是鉴权，是一条语义标签。报告的结论是：
-         *   「同一个 bearer token 区分不了两类主体」。
-         *
-         * 新判据：**握手时出示的凭据种类**（见 auth_gate.js 的 credentialRole）。
-         *   面板凭据（?token=/cookie）⇒ socket.data.role = 'panel'；
-         *   agent 凭据（子进程 env 继承）⇒ 'agent'。
-         *   `null`（未知）一律当「不是面板」：管理面事件要求**明确证明**自己是面板。
-         *
-         * @returns {boolean} 这条连接能不能签发/查看/解绑身份、能不能执行管理面动作
-         */
-        const isPanelConnection = () => socketRole(socket) === ROLE_PANEL;
-
-        /**
-         * ★★★ R6 #2：管理面事件的统一闸门。
-         *
-         * 「管理面」= 会 spawn/杀进程、关服、改别的 agent 的东西：
-         *   server-status/start/stop/log、create-agent、destroy-agent、restart-agent、
-         *   start-agent、stop-agent、stop-all-agents、set-agent-settings、listen-to-agents、shutdown。
-         * 这些以前**全部只落在握手门后**，而握手门对面板与 agent 是同一道 ——
-         * 于是一个被提示注入的 bot 就能关掉整台机器上的控制面、批量杀 bot、起新进程。
-         *
-         * 现在：只有 `role==='panel'` 的连接能进来；agent 连接一律拒绝并留日志，
-         * 同时回一个 `control-denied`（面板页面据此能说清"这次为什么没生效"）。
-         *
-         * @param {string} event 事件名（只用于日志/回执）
-         * @param {Function} [ack] 可选 ack（有 ack 的事件既回 control-denied 也回 ack）
-         * @returns {boolean} 放行 = true
-         */
-        // 统一闸门已抽到模块级（requirePanelRole）：单测才能**离线**证明"拿不到面板角色 ⇒ 拒"，
-        // 而不是靠读源码。行为与原来一字不差（同样的日志与 control-denied 回执）。
-        const requirePanel = (event, ack) => requirePanelRole(socket, event, ack);
-
-        /**
-         * 只接受已注册的 agent 名；返回规范化名字或 null。
-         * （不是"任意字符串"—— 否则可以拿它当路径拼接的入口去碰别的目录。）
-         */
-        // 判据只有一处：模块级 knownAgentName（P1-1 抽出去的投递实现也在用它）。
-        const knownAgent = knownAgentName;
-
-        // 五个控制事件的统一回执：客户端没传 callback 时**静默**（裸调用会抛 TypeError 打挂控制面）。
-        const ackFn = (callback) => (payload) => {
-            if (typeof callback !== 'function') return;
-            try { callback(payload); } catch (e) {
-                console.warn(`[mindserver] 控制事件回执失败（客户端可能已断开）：${e?.message ?? e}`);
-            }
+        // ══════════════════════════════════════════════════════════════════════
+        // P1（controller 拆分，move-only）：原来的 40 个 socket handler 已按域搬到
+        // `src/controller/*.js`。本处只剩**装配**：建一份依赖 → 逐域注册。
+        //   为什么用注入而不是 import：controller 不许 import 历史目录（src/mindcraft/**），
+        //   由 eslint 的 no-restricted-imports 与 ADR-0002 强制；这也是它可离线测的前提。
+        //   顺序与原文件一致（事件名互不重叠，顺序不影响行为；`disconnect` 只注册一次）。
+        // ══════════════════════════════════════════════════════════════════════
+        const controllerDeps = {
+            // 每连接的小工具（拆前是 io.on('connection') 里的闭包，逐字搬到 controller/session.js）
+            ...createSession(socket, { socketRole, requirePanelRole, knownAgentName, ROLE_PANEL }),
+            // 装配点注入的实现（controller 不许 import 历史目录，见 ADR-0002）
+            io,
+            mindcraft,
+            agent_connections,
+            agent_listeners,
+            settings_spec,
+            rootSettings,
+            CONTROL_CODE,
+            DEFAULT_CODE_TTL_MS,
+            DEFAULT_RECOVERY_TTL_MS,
+            PERSON_STATE,
+            ROLE_AGENT,
+            addCode,
+            addListener,
+            addRecoveryCode,
+            agentNameOfSocket,
+            agentsStatusUpdate,
+            botOutputBuffers,
+            claimAgentChannel,
+            codesFileOf,
+            credentialAgent,
+            deliverSendMessage,
+            federationAcceptCard,
+            federationIssueGrant,
+            federationListCards,
+            federationListGrants,
+            federationRelationsPush,
+            federationRelationsSince,
+            federationRevokeGrant,
+            federationStatus,
+            forgetAgentConn,
+            idempotentHandler,
+            identityFileOf,
+            isAgentIdentity,
+            isStaleAgentConn,
+            linkAvatar,
+            makeCode,
+            makeRecoveryCode,
+            mutatePeople,
+            mutateStoreFile,
+            normalizeEmitArgs,
+            peopleFileOf,
+            personForAvatar,
+            previewPeople,
+            previewRecoveries,
+            previewStatus,
+            procCtrl,
+            pushBotOutput,
+            readEventsSince,
+            readEventsStats,
+            readPeopleStore,
+            readProfileFile,
+            readProfilesList,
+            readServerOnlineMode,
+            readStore,
+            recordIdentityEvent,
+            removeListener,
+            resolveIdentityPolicy,
+            retireAvatar,
+            revokeBinding,
+            revokeRecoveryCodes,
+            revokeSessionCodes,
+            safeFederationCall,
+            sanitizeAgentSettings,
+            sanitizeChatRelayPayload,
+            schemaViolation,
+            shutdownOnce,
+            socketRole,
+            sourceIpOf,
+            takeToken,
+            taskIdOf,
+            tokenFromSocket,
+            validateNameFormat,
+            validateSettingsShape,
         };
 
-        socket.on('identity-status', (agentName, callback) => {
-            const cb = typeof callback === 'function' ? callback : () => { };
-            if (!isPanelConnection()) {
-                console.warn(`[mindserver] 拒绝 identity-status：只允许面板连接（agent 通道不能签发/查看/解绑身份）`);
-                cb({ ok: false, reason: 'panel_only' }); return;
-            }
-            const name = knownAgent(agentName);
-            if (!name) { cb({ ok: false, reason: 'unknown_agent' }); return; }
-            if (!takeToken(socket, 'identity-status', 30, 60000)) { cb({ ok: false, reason: 'rate_limited' }); return; }
-            try {
-                const codeRead = readStore(codesFileOf(name));
-                const idRead = readStore(identityFileOf(name));
-                const st = previewStatus(codeRead.store);
-                const bindings = previewStatus(idRead.store).bindings;
-                // ★ t27：面板要能显示"当前是离线还是正版 + owner 策略"，
-                //   否则用户不知道自己处在哪种状态（也就无从判断要不要去开正版验证）。
-                let modeInfo = null;
-                let modeError = null;
-                try {
-                    const online = readServerOnlineMode();
-                    const cfg = (rootSettings?.identity_binding && typeof rootSettings.identity_binding === 'object')
-                        ? rootSettings.identity_binding : {};
-                    const pol = resolveIdentityPolicy({
-                        onlineMode: online.onlineMode,
-                        offlineOwnerMode: cfg.offline_owner_mode,
-                        sessionMinutes: cfg.offline_session_minutes,
-                    });
-                    modeInfo = {
-                        onlineMode: online.onlineMode,          // true/false/null(读不到)
-                        source: online.source,
-                        effective: pol.effective,               // persistent | session | deny
-                        uuidTrusted: pol.uuidTrusted,
-                        sessionMinutes: pol.sessionMinutes,
-                        reason: pol.reason,
-                    };
-                } catch (e) {
-                    // ★ R6 #74：原来裸 catch {} ⇒ 面板只看到 mode:null，分不清"读不到"与"正常"。
-                    //   现在把原因带回（新增字段 modeError，既有字段语义不变）。
-                    modeError = String(e?.message ?? e).slice(0, 160);
-                    console.warn(`[mindserver] identity-status：读身份策略失败（面板会显示 unknown）：${modeError}`);
-                }
-                const peopleRead = readPeopleStore(peopleFileOf());
-                const peoplePreview = previewPeople(peopleRead.store);
-                cb({
-                    ok: true,
-                    agent: name,
-                    mode: modeInfo,
-                    modeError,
-                    // t2 移交（R6 #69）：身份表损坏时 t2 会改名留证（readStore 带回 corrupt/backup）。
-                    // 透出去，面板才能说"身份表损坏、已留证 <路径>"，而不是只看到"一个绑定都没有"。
-                    corrupt: idRead.corrupt === true,
-                    backup: idRead.backup ?? null,
-                    // t8 残留：码表（identity-codes.json）损坏此前没透出 —— 面板只知道"没有待用码"，
-                    // 分不清"真的没有"与"码表坏了"。补两个字段，口径与身份表一致。
-                    codesCorrupt: codeRead.corrupt === true,
-                    codesBackup: codeRead.backup ?? null,
-                    // 码本身不在这里回（它只出现在"刚生成"那一次的回执里）——
-                    // 免得任何持 token 的客户端随手一拉就能捡走别人还没用的码。
-                    pendingCodes: st.codes.map((c) => ({ expiresAt: c.expiresAt, sessionId: c.sessionId })),
-                    bindings,
-                    // ★ 决策 A：人表（权威）+ 恢复码一览。**新增字段，不改旧字段形状**
-                    people: peoplePreview.people,
-                    peopleTotal: peoplePreview.total,
-                    peopleCorrupt: peopleRead.corrupt === true,
-                    peopleBackup: peopleRead.backup ?? null,
-                    recoveries: previewRecoveries(peopleRead.store),
-                    // 这只 bot 当前挂在谁名下（people 口径；null = 没挂 ⇒ 缓存里的权限不生效）
-                    thisBotPerson: (() => {
-                        const o = personForAvatar(peopleRead.store, name);
-                        return o ? { id: o.person.id, name: o.person.name, state: o.person.state } : null;
-                    })(),
-                });
-            } catch (e) {
-                cb({ ok: false, reason: String(e?.message ?? e) });
-            }
-        });
+        registerSystemController(socket, controllerDeps);
+        registerIdentityController(socket, controllerDeps);
+        registerFederationController(socket, controllerDeps);
+        registerServerController(socket, controllerDeps);
+        registerAgentsController(socket, controllerDeps);
+        registerChannelController(socket, controllerDeps);
+        registerMessagingController(socket, controllerDeps);
 
-        socket.on('identity-issue-code', (agentName, callback) => {
-            const cb = typeof callback === 'function' ? callback : () => { };
-            if (!isPanelConnection()) {
-                console.warn(`[mindserver] 拒绝 identity-issue-code：只允许面板连接（agent 通道不能签发/查看/解绑身份）`);
-                cb({ ok: false, reason: 'panel_only' }); return;
-            }
-            const name = knownAgent(agentName);
-            if (!name) { cb({ ok: false, reason: 'unknown_agent' }); return; }
-            if (!takeToken(socket, 'identity-issue-code', 5, 60000)) { cb({ ok: false, reason: 'rate_limited' }); return; }
-            try {
-                const code = makeCode();
-                const file = codesFileOf(name);
-                // ★ R6 #21：写前 CAS（见 mutateStoreFile 的说明）—— 面板签发与游戏内核销
-                //   是两个进程，裸的"读-算-写"会让刚签发的码被抹掉、或让已核销的码复活。
-                const added = mutateStoreFile(file, (store) => {
-                    const r = addCode(store, {
-                        code, agent: name, sessionId: socket.id ?? null, ttlMs: DEFAULT_CODE_TTL_MS,
-                    });
-                    return { store: r.store, result: r.record };
-                }, {
-                    what: `${name} 的绑定码表`,
-                    verify: (store) => store.codes.some((c) => c.code === code),
-                });
-                if (!added.ok) { cb({ ok: false, reason: `写码失败：${added.reason}` }); return; }
-                console.log(`[mindserver] 为 ${name} 生成身份绑定码（5 分钟有效，单次使用，会话 ${socket.id ?? '-'}）`);
-                // 身份事件是**旁路**：写不进去只记日志，不影响这次签发的结果（events.md §11-1 硬约束 1）
-                recordIdentityEvent('identity.invite',
-                    { person: null, avatar: name, by: 'panel' },
-                    { avatarId: name, sourceIp: sourceIpOf(socket) });
-                cb({ ok: true, agent: name, code, expiresAt: added.result.expiresAt, ttlMs: DEFAULT_CODE_TTL_MS });
-            } catch (e) {
-                cb({ ok: false, reason: String(e?.message ?? e) });
-            }
-        });
-
-        socket.on('identity-unbind', (agentName, who, callback) => {
-            if (typeof who === 'function') { callback = who; who = {}; }
-            const cb = typeof callback === 'function' ? callback : () => { };
-            if (!isPanelConnection()) {
-                console.warn(`[mindserver] 拒绝 identity-unbind：只允许面板连接（agent 通道不能签发/查看/解绑身份）`);
-                cb({ ok: false, reason: 'panel_only' }); return;
-            }
-            const name = knownAgent(agentName);
-            if (!name) { cb({ ok: false, reason: 'unknown_agent' }); return; }
-            if (!takeToken(socket, 'identity-unbind', 10, 60000)) { cb({ ok: false, reason: 'rate_limited' }); return; }
-            try {
-                const file = identityFileOf(name);
-                const uuid = typeof who?.uuid === 'string' ? who.uuid : null;
-                const person = typeof who?.name === 'string' ? who.name : null;
-                if (!uuid && !person) { cb({ ok: false, reason: 'need_uuid_or_name' }); return; }
-                // ★ R6 #21：写前 CAS —— 绑定表同样与 agent 侧的读写并发。
-                const out = mutateStoreFile(file, (store) => {
-                    const r = revokeBinding(store, { uuid, name: person });
-                    return { store: r.store, result: r.removed };
-                }, { what: `${name} 的身份表` });
-                if (!out.ok) { cb({ ok: false, reason: `写绑定表失败：${out.reason}` }); return; }
-                console.log(`[mindserver] 已解绑 ${name} 的玩家 ${person ?? uuid}（移除 ${out.result} 条）`);
-                recordIdentityEvent('identity.revoke',
-                    { person, avatar: name, by: 'panel', removed: out.result },
-                    { avatarId: name, sourceIp: sourceIpOf(socket) });
-                cb({ ok: true, agent: name, removed: out.result });
-            } catch (e) {
-                cb({ ok: false, reason: String(e?.message ?? e) });
-            }
-        });
-
-        // ---- 阶段 2 收尾：人表操作（恢复码 / 改挂 avatar）。只给面板，各带限流 ----
-        socket.on('identity-recovery-issue', (personId, callback) => {
-            const cb = typeof callback === 'function' ? callback : () => { };
-            if (!isPanelConnection()) {
-                console.warn('[mindserver] 拒绝 identity-recovery-issue：只允许面板连接');
-                cb({ ok: false, reason: 'panel_only' }); return;
-            }
-            if (!takeToken(socket, 'identity-recovery-issue', 5, 60000)) { cb({ ok: false, reason: 'rate_limited' }); return; }
-            const pid = String(personId ?? '').trim();
-            if (!pid) { cb({ ok: false, reason: 'need_person_id' }); return; }
-            try {
-                const code = makeRecoveryCode();
-                let why = null;
-                // 人表自己带锁与 rev（mutatePeople），不套身份表那套 CAS
-                const out = mutatePeople((store) => {
-                    const r = addRecoveryCode(store, {
-                        personId: pid, code, ttlMs: DEFAULT_RECOVERY_TTL_MS, createdBy: 'panel',
-                    });
-                    if (!r.result.ok) { why = r.result.reason; return null; }
-                    return { store: r.store, result: r.result.record };
-                });
-                if (!out.ok) { cb({ ok: false, reason: `写人表失败：${out.reason}` }); return; }
-                if (out.skipped) { cb({ ok: false, reason: why ?? 'unknown' }); return; }
-                console.log(`[mindserver] 为人 ${pid} 生成恢复码（一次性，${DEFAULT_RECOVERY_TTL_MS / 60000} 分钟有效）`);
-                recordIdentityEvent('identity.recover',
-                    { person: pid, avatar: null, by: 'panel' },
-                    { sourceIp: sourceIpOf(socket) });
-                cb({ ok: true, personId: pid, code, expiresAt: out.result.expires_at, ttlMs: DEFAULT_RECOVERY_TTL_MS });
-            } catch (e) { cb({ ok: false, reason: String(e?.message ?? e) }); }
-        });
-
-        socket.on('identity-recovery-revoke', (personId, callback) => {
-            const cb = typeof callback === 'function' ? callback : () => { };
-            if (!isPanelConnection()) {
-                console.warn('[mindserver] 拒绝 identity-recovery-revoke：只允许面板连接');
-                cb({ ok: false, reason: 'panel_only' }); return;
-            }
-            if (!takeToken(socket, 'identity-recovery-revoke', 10, 60000)) { cb({ ok: false, reason: 'rate_limited' }); return; }
-            const pid = String(personId ?? '').trim();
-            if (!pid) { cb({ ok: false, reason: 'need_person_id' }); return; }
-            try {
-                const out = mutatePeople((store) => {
-                    const r = revokeRecoveryCodes(store, { personId: pid });
-                    if (!r.result.removed) return null;
-                    return { store: r.store, result: r.result.removed };
-                });
-                if (!out.ok) { cb({ ok: false, reason: `写人表失败：${out.reason}` }); return; }
-                // 撤销恢复码 = 对一个「人」的安全动作，归 identity.revoke（payload.scope 区分是哪一种）
-                recordIdentityEvent('identity.revoke',
-                    { person: pid, avatar: null, by: 'panel', scope: 'recovery-code', removed: out.result ?? 0 },
-                    { sourceIp: sourceIpOf(socket) });
-                cb({ ok: true, personId: pid, removed: out.result ?? 0 });
-            } catch (e) { cb({ ok: false, reason: String(e?.message ?? e) }); }
-        });
-
-        socket.on('identity-avatar-relink', (agentName, personId, callback) => {
-            if (typeof personId === 'function') { callback = personId; personId = null; }
-            const cb = typeof callback === 'function' ? callback : () => { };
-            if (!isPanelConnection()) {
-                console.warn('[mindserver] 拒绝 identity-avatar-relink：只允许面板连接');
-                cb({ ok: false, reason: 'panel_only' }); return;
-            }
-            const name = knownAgent(agentName);
-            if (!name) { cb({ ok: false, reason: 'unknown_agent' }); return; }
-            if (!takeToken(socket, 'identity-avatar-relink', 10, 60000)) { cb({ ok: false, reason: 'rate_limited' }); return; }
-            const pid = String(personId ?? '').trim();
-            if (!pid) { cb({ ok: false, reason: 'need_person_id' }); return; }
-            try {
-                let why = null;
-                const out = mutatePeople((store) => {
-                    const person = (store.people ?? []).find((p) => p.id === pid);
-                    if (!person) { why = 'no-person'; return null; }
-                    if (person.state === PERSON_STATE.REVOKED) { why = 'person-revoked'; return null; }
-                    const retired = retireAvatar(store, { avatarName: name }).result.retired;
-                    const link = linkAvatar(store, { avatarName: name, personId: pid });
-                    if (!link.result.ok) { why = link.result.reason; return null; }
-                    return { store, result: { retired, person: person.name } };
-                });
-                if (!out.ok) { cb({ ok: false, reason: `写人表失败：${out.reason}` }); return; }
-                if (out.skipped) { cb({ ok: false, reason: why ?? 'unknown' }); return; }
-                console.log(`[mindserver] 把 ${name} 改挂到人 ${out.result.person}（退役旧记录 ${out.result.retired} 条）`);
-                recordIdentityEvent('identity.relink',
-                    { person: out.result.person, avatar: name, by: 'panel', retired: out.result.retired },
-                    { avatarId: name, sourceIp: sourceIpOf(socket) });
-                cb({ ok: true, agent: name, person: out.result.person, retired: out.result.retired });
-            } catch (e) { cb({ ok: false, reason: String(e?.message ?? e) }); }
-        });
-
-        // ---- 阶段 4 联邦（t1 接线）：访问凭证 / 名片 / 关系增量 / 只读视图 ----
-        //
-        // 全部 requirePanel：这些动作会**签出能进服的凭证**、**钉住对端公钥**（TOFU），属管理面。
-        // 每个事件**独立限流桶**（label = 事件名）：不给"一个桶刷全表"的机会（同 takeToken 的口径）。
-        // 统一走 safeFederationCall：实现抛错翻成 reason:'internal'，不许把异常抛进 socket.io 回调。
-        const fedCtx = () => ({ sourceIp: sourceIpOf(socket) });
-        const fedOn = (event, capacity, run) => {
-            socket.on(event, (...raw) => {
-                // 面板可能用 emit(ev, cb)（payload 是函数）或 emit(ev, payload, cb) —— 归一后再判
-                const { payload, callback } = normalizeEmitArgs(raw[0], raw[1]);
-                const cb = typeof callback === 'function' ? callback : () => { };
-                if (!requirePanel(event, cb)) return;
-                if (!takeToken(socket, event, capacity, 60000)) { cb({ ok: false, reason: 'rate_limited' }); return; }
-                cb(safeFederationCall(event, () => run(payload, fedCtx())));
-            });
-        };
-        fedOn('federation:grant-issue', 5, federationIssueGrant);
-        fedOn('federation:grant-revoke', 10, federationRevokeGrant);
-        fedOn('federation:grant-list', 20, federationListGrants);
-        fedOn('federation:card-accept', 10, federationAcceptCard);
-        fedOn('federation:card-list', 20, federationListCards);
-        fedOn('federation:relations-since', 30, federationRelationsSince);
-        fedOn('federation:relations-push', 20, federationRelationsPush);
-        // 面板只读视图（grants 不含 token/hash；identity-status 的旧字段形状一个没动）
-        fedOn('federation-status', 30, federationStatus);
-        // 面板只读：events 时间线 / kind 统计（复用 fedOn 的闸门 + 独立桶 + 异常兜底 + arg 归一）
-        fedOn('events:since', 30, readEventsSince);
-        fedOn('events:stats', 20, readEventsStats);
-
-        // ---- 配置向导：paper 服务进程管理 ----
-        // ★ R6 #2：这四条是**管理面**（起/停 Minecraft 服务、读服务端日志）。
-        //   agent 子进程不需要它们；原来它们在握手门后对谁都开放 ——
-        //   一个被提示注入的 bot 可以 `server-stop` 把整个服关掉。现在只给面板。
-        socket.on('server-status', async (callback) => {
-            const cb = typeof callback === 'function' ? callback : () => { };
-            if (!takeToken(socket, 'server-status', 60, 60000)) { cb({ ok: false, reason: 'rate_limited' }); return; }
-            if (!requirePanel('server-status', cb)) return;
-            try { cb(await procCtrl.getStatus()); }
-            catch (e) { cb({ ok: false, reason: String(e && e.message || e) }); }
-        });
-
-        socket.on('server-start', async (callback) => {
-            const cb = typeof callback === 'function' ? callback : () => { };
-            if (!takeToken(socket, 'server-start', 6, 60000)) { cb({ ok: false, reason: 'rate_limited' }); return; }
-            if (!requirePanel('server-start', cb)) return;
-            try { cb(await procCtrl.startServer()); }
-            catch (e) { cb({ ok: false, reason: String(e && e.message || e) }); }
-        });
-
-        socket.on('server-stop', async (callback) => {
-            const cb = typeof callback === 'function' ? callback : () => { };
-            if (!takeToken(socket, 'server-stop', 6, 60000)) { cb({ ok: false, reason: 'rate_limited' }); return; }
-            if (!requirePanel('server-stop', cb)) return;
-            try { cb(await procCtrl.stopServer()); }
-            catch (e) { cb({ ok: false, reason: String(e && e.message || e) }); }
-        });
-
-        socket.on('server-log', (n, callback) => {
-            if (typeof n === 'function') { callback = n; n = 80; }
-            const cb = typeof callback === 'function' ? callback : () => { };
-            if (!takeToken(socket, 'server-log', 30, 60000)) { cb({ ok: false, reason: 'rate_limited' }); return; }
-            if (!requirePanel('server-log', cb)) return;
-            try { cb({ ok: true, lines: procCtrl.tailLog(n) }); }
-            catch (e) { cb({ ok: false, reason: String(e && e.message || e) }); }
-        });
-
-        socket.on('create-agent', async (settings, callback) => {            console.log('API create agent...');
-            // 客户端可能只带一个 ack 函数（畸形事件也要能安全应答）
-            if (typeof settings === 'function' && callback === undefined) { callback = settings; settings = undefined; }
-            // ★ R4 S1#5：**ack 必须永远安全**。原来是裸 `callback(...)`：客户端 emit 时
-            //   不带 ack ⇒ TypeError: callback is not a function ⇒ async 处理器抛 ⇒
-            //   （Node 22）未处理的 Promise 拒绝 ⇒ 整个控制面退出。现在统一走 ack()。
-            const ack = (payload) => {
-                if (typeof callback !== 'function') return;
-                try { callback(payload); } catch (e) {
-                    console.warn(`[mindserver] create-agent 回执失败（客户端可能已断开）：${e?.message ?? e}`);
-                }
-            };
-            // ★ F-WEB-203：`create-agent` 会 **spawn 一个新 bot 进程**（连 MC 服务器、吃内存与 LLM 配额），
-            // 原来完全无限流 ⇒ 单连接可无限拉起 agent。按来源限 5 次/60 秒。
-            if (!takeToken(socket, 'create-agent', 5, 60000)) {
-                ack({ success: false, error: '太频繁：create-agent 限 5 次/分钟' });
-                return;
-            }
-            // ★ R6 #2：spawn 新进程 = 管理面动作，只给面板。
-            if (!requirePanel('create-agent', () => ack({ success: false, error: 'panel_only' }))) return;
-            // ★ S-1：`confirm` 是协议层确认标记，不是配置项 —— 先摘出来，免得混进 settings_spec 校验。
-            const confirm = settings?.confirm === true;
-            if (settings && typeof settings === 'object') delete settings.confirm;
-            // ★★★ R4 S1#5：**先校验形状**（null / 字符串 / 数组 / profile 不是对象 ⇒ 当场拒绝）。
-            //   不做这一步的话，下面 `key in settings` 会抛 TypeError ⇒ 打挂整个控制面。
-            {
-                const shapeErr = validateSettingsShape(settings);
-                if (shapeErr) {
-                    console.warn(`[mindserver] create-agent 拒绝非法 settings：${shapeErr}`);
-                    ack({ success: false, error: shapeErr });
-                    return;
-                }
-            }
-            // ★ S-1：`allow_insecure_coding` = 让模型在本机写并执行代码（本机 root）。
-            //   开它必须带 confirm:true（同 PUT /api/config 的门），否则不 spawn、不写盘。
-            if (settings.allow_insecure_coding === true && !confirm) {
-                console.warn('[mindserver] 拒绝 create-agent：allow_insecure_coding 需要 confirm:true');
-                ack({ success: false, error: 'CONFIG_CONFIRM_REQUIRED' });
-                return;
-            }
-            for (let key in settings_spec) {
-                if (!(key in settings)) {
-                    if (settings_spec[key].required) {
-                        ack({ success: false, error: `Setting ${key} is required` });
-                        return;
-                    }
-                    else {
-                        settings[key] = settings_spec[key].default;
-                    }
-                }
-            }
-            for (let key in settings) {
-                if (!(key in settings_spec)) {
-                    delete settings[key];
-                }
-            }
-            // ★ F-EXEC-112（2026-11-06）：**按 spec 校验 type / options**。
-            //
-            // 原来这段只读 `required` 与 `default`，`type` 与 `options` **全仓零读取**
-            // ⇒ 前端传什么类型都收（`port: "abc"`、`auth: "whatever"`、`load_memory: "false"` 都会进到 agent），
-            // 到了 agent 侧才以各种莫名错误炸开，排查时完全指不到"是面板传错了"。
-            // 现在在**入口**就拒，并且给出**可读原因**（不是静默丢弃、也不是静默接受）。
-            //
-            // 两条宽容规则（都有日志，不算静默）：
-            //   · `number` 接受"能表示成有限数字的字符串"（面板输入框天然产出字符串），**转成数字并 warn**；
-            //   · `boolean` 只接受真布尔（`"false"` 字符串**不接受** —— 它 truthy，静默转 true 会埋雷）。
-            {
-                const bad = schemaViolation(settings, settings_spec);
-                if (bad) {
-                    console.warn(`[mindserver] create-agent 拒绝非法 settings：${bad}`);
-                    ack({ success: false, error: bad });
-                    return;
-                }
-            }
-            if (settings.profile?.name) {
-                // 第2条：名字**先用同一份规则校验**，再往下走。
-                // 原来这里只查重不查格式，名字一路拼到 prompter.js 的 `./bots/<name>` 上，
-                // 而 agent 侧的 validateNameFormat 要晚 58 行才跑 —— 文件早写出去了。
-                // 复用 agent 侧那一份（connection_handler.js:87），规则只能有一个真相。
-                const nameCheck = validateNameFormat(settings.profile.name);
-                if (!nameCheck.success) {
-                    console.warn(`[mindserver] create-agent 拒绝非法 profile.name: ${JSON.stringify(settings.profile.name)}`);
-                    ack({ success: false, error: nameCheck.msg });
-                    return;
-                }
-                if (settings.profile.name in agent_connections) {
-                    // ★ R6 #72：**残留条目**（进程已自己退出、通道也断了）不该挡住重建。
-                    //   原来只在 destroy-agent 成功时删表，而子进程自杀走的是 unregister → destroyAgent
-                    //   （mindcraft 只管 agent_processes）⇒ agent_connections 里留下**永久**条目：
-                    //   面板显示"还在"、同名 create-agent 被永久拒（Agent already exists）。
-                    if (isStaleAgentConn(settings.profile.name, mindcraft)) {
-                        console.warn(`[mindserver] create-agent：${settings.profile.name} 的注册项是残留`
-                            + '（无进程、无通道），先摘掉再重建');
-                        forgetAgentConn(settings.profile.name);
-                    } else {
-                        ack({ success: false, error: 'Agent already exists' });
-                        return;
-                    }
-                }
-                let returned;
-                try {
-                    returned = await mindcraft.createAgent(settings);
-                } catch (e) {
-                    console.error('[mindserver] create-agent 失败：', e);
-                    ack({ success: false, error: String(e?.message ?? e) });
-                    return;
-                }
-                ack({ success: returned.success, error: returned.error });
-                let name = settings.profile.name;
-                if (!returned.success && agent_connections[name]) {
-                    // ★ R4 S1#4：确认退出之后才摘掉注册项（destroyAgent 自己会等；这里 await 是因为
-                    //   它现在返回 Promise —— 不 await 就会在子进程还活着时先删 conn，留下孤儿）
-                    await mindcraft.destroyAgent(name);
-                    forgetAgentConn(name);
-                }
-                agentsStatusUpdate();
-            }
-            else {
-                console.error('Agent name is required in profile');
-                ack({ success: false, error: 'Agent name is required in profile' });
-            }
-        });
-
-        /**
-         * ★ R6 #27 + #25：读设置收口 —— 限流 20/min；agent 连接只能读自己那一条
-         * （身份取服务端判定，未绑定时退回凭据归属）；名字过 knownAgent（原型链键不再是 agent 名）；
-         * ack 永远安全。面板仍可读任意已注册项（设置页的正常路径）。
-         */
-        socket.on('get-settings', (agentName, callback) => {
-            const cb = typeof callback === 'function' ? callback : () => { };
-            if (!takeToken(socket, 'get-settings', 20, 60000)) { cb({ error: 'rate_limited' }); return; }
-            const wanted = knownAgent(agentName);
-            if (!wanted) { cb({ error: `Agent '${agentName}' not found.` }); return; }
-            if (socketRole(socket) === ROLE_AGENT) {
-                const owner = socket?.data?.agentName ?? credentialAgent(tokenFromSocket(socket));
-                // ★ T7-1：owner 取不到时要 fail-closed，不能短路成"放行读任意 agent"。
-                if (!owner) {
-                    console.warn('[mindserver] 拒绝 get-settings：agent 连接没有可归属的身份（未绑定也未映射凭据）');
-                    cb({ error: 'identity-unbound' });
-                    return;
-                }
-                if (owner !== wanted) {
-                    console.warn(`[mindserver] 拒绝 get-settings(${wanted})：agent 连接只能读自己的设置（本连接 = ${owner}）`);
-                    cb({ error: 'identity-only' });
-                    return;
-                }
-            }
-            cb({ settings: agent_connections[wanted].settings });
-        });
-
-        /**
-         * ★★★ R4 S2#9：把某个 agent 的通道绑到这条连接上 —— **要求 agent 身份 + 唯一占用**。
-         *
-         * 缺陷原貌：这两个事件都没有身份校验，任何持 token 的面板连接都能把自己绑成 agent 通道
-         * （`chat-message` 转发给"最后绑上来的那个 socket"），而且两个同名 agent 会互相踢，
-         * 玩家消息一半丢、`in_game` 一跳一跳。现在统一走 claimAgentChannel 的裁决，
-         * 并且把"被接管"明说给旧连接（不静默换主人）。
-         *
-         * @returns {boolean} 是否绑定成功
-         */
-        function bindAgentChannel(agentName, why) {
-            const conn = agent_connections[agentName];
-            if (!conn) {
-                console.warn(`[mindserver] ${why}: 未注册的 agent ${JSON.stringify(agentName)}（可能已删除）`);
-                return false;
-            }
-            const claim = claimAgentChannel(conn, socket, {
-                agentIdentity: isAgentIdentity(socket),
-                credentialAgentName: credentialAgent(tokenFromSocket(socket)),
-                requestedName: agentName,
-            });
-            if (!claim.ok) {
-                console.warn(`[mindserver] ${why} 拒绝绑定 ${agentName}（${claim.reason}）：` +
-                    `来源 socket=${socket.id ?? '?'}，当前持有者 socket=${claim.previous?.id ?? '-'}` +
-                    (claim.reason === 'identity-required' ? '（只有 agent 进程自己可以占用 agent 通道）'
-                        : claim.reason === 'identity-mismatch' ? '（这份凭据不属于这个名字：每只 bot 的凭据只能占用自己的名字）'
-                        : ''));
-                try { socket.emit('agent-channel-rejected', { agent: agentName, reason: claim.reason }); } catch { /* 断开中 */ }
-                return false;
-            }
-            if (claim.takeover && claim.previous) {
-                console.warn(`[mindserver] agent 通道接管：${agentName} 旧连接 socket=${claim.previous.id ?? '?'} → ` +
-                    `新连接 socket=${socket.id ?? '?'}（${claim.reason}）—— 旧连接已摘除`);
-                // 明确告诉被顶掉的那条连接（原来是"静默换主人"，面板/旧进程都不知道自己已经不在通道上了）
-                try { claim.previous.emit('agent-channel-taken-over', { agent: agentName }); } catch { /* 断开中 */ }
-                try { claim.previous.disconnect?.(true); } catch { /* 已经断了 */ }
-            }
-            conn.socket = socket;
-            // ★ R6 #2：把「这条连接是哪个 agent」写成**服务端判定**的戳。
-            //   任务板（board_server.js）需要知道"你是谁"才能拒绝冒充：原来它只能取
-            //   `payload.bot`（客户端自述 ⇒ 任何连接都能声称自己是任意 bot）。
-            //   这里的值来自 agent 自己声明的名字 **+ 服务端唯一占用裁决**（claimAgentChannel），
-            //   下游（board:hello 等）据此比对，就不再是"自报"了。
-            //   诚实边界：仍是"持有 agent 凭据的进程"粒度，不是每 agent 一份凭据（见 control.md 残留）。
-            try {
-                if (!socket.data) socket.data = {};
-                socket.data.agentName = agentName;
-            } catch { /* 桩 socket 不可写：下游按"无绑定"处理 */ }
-            return true;
-        }
-
-        socket.on('connect-agent-process', (agentName) => {
-            if (bindAgentChannel(agentName, 'connect-agent-process')) agentsStatusUpdate();
-        });
-
-        socket.on('login-agent', (agentName) => {
-            if (!bindAgentChannel(agentName, 'login-agent')) return;
-            agent_connections[agentName].in_game = true;
-            curAgentName = agentName;
-            agentsStatusUpdate();
-        });
-
-        socket.on('disconnect', () => {
-            // ★ R4 S2#9：只有**当前持有者**断开才清空 —— 否则被接管的旧连接迟到的 disconnect
-            //   会把新主人的绑定抹掉（表现为"刚起来就 in_game=false、收不到玩家消息"）。
-            if (curAgentName && agent_connections[curAgentName]?.socket === socket) {
-                console.log(`Agent ${curAgentName} disconnected`);
-                agent_connections[curAgentName].in_game = false;
-                agent_connections[curAgentName].socket = null;
-                agentsStatusUpdate();
-            }
-            if (agent_listeners.includes(socket)) {
-                removeListener(socket);
-            }
-            // ★ 第四轮审计 ①：面板会话断开 ⇒ 它签发的**未核销**绑定码作废
-            //   （"绑定当前面板会话"的另一半；已绑定成功的条目不受影响）。
-            try {
-                const sid = socket.id;
-                if (sid) {
-                    for (const name of Object.keys(agent_connections)) {
-                        const file = codesFileOf(name);
-                        // ★ R6 #21：写前 CAS + "没有我的码就什么都不写"（幂等）。
-                        //   原来这里是裸的"读 → 判 → 写"，与游戏内核销并发时能把**已核销**的码
-                        //   写回去（复活一次性码）。
-                        const out = mutateStoreFile(file, (store) => {
-                            if (!store.codes.some((c) => c.sessionId === sid)) return null;
-                            const r = revokeSessionCodes(store, sid);
-                            return r.removed > 0 ? { store: r.store, result: r.removed } : null;
-                        }, {
-                            what: `${name} 的绑定码表`,
-                            verify: (store) => !store.codes.some((c) => c.sessionId === sid),
-                        });
-                        if (out.ok && out.result > 0) {
-                            console.log(`[mindserver] 面板会话 ${sid} 断开：作废 ${out.result} 个未核销绑定码（${name}）`);
-                        }
-                    }
-                }
-            } catch (e) {
-                console.warn(`[mindserver] 作废面板绑定码失败（不影响其他功能）：${e?.message ?? e}`);
-            }
-        });
-
-        /**
-         * ★ R6 #26：chat-message 补身份校验 —— 只有 agent 身份能发（面板走 send-message）；
-         * 目标过 knownAgent；载荷要形状（message 非空、≤2000）；限流 30/10s。
-         * 原来任何持 token 连接都能向任意 bot 注入"聊天消息"（进 LLM 上下文 = 提示注入）。
-         */
-        socket.on('chat-message', (agentName, json) => {
-            if (!isAgentIdentity(socket)) {
-                console.warn(`[mindserver] 丢弃伪造的 chat-message：连接不是 agent 身份，声称目标=${JSON.stringify(agentName)}`
-                    + '（面板发玩家消息请用 send-message）');
-                return;
-            }
-            if (!takeToken(socket, 'chat-message', 30, 10000)) return;
-            const targetName = knownAgent(agentName);
-            if (!targetName) {
-                console.warn(`[mindserver] 丢弃 chat-message：未知目标 ${JSON.stringify(agentName)}`);
-                return;
-            }
-            const target = agent_connections[targetName];
-            // 停掉的 agent socket 为 null，原来直接 .socket.emit 会让 mindserver 崩（同 D25）
-            if (!target?.socket) {
-                console.warn(`Agent ${targetName} tried to send a message but is not logged in`);
-                return;
-            }
-            const message = json?.message;
-            if (typeof message !== 'string' || !message || message.length > 2000) {
-                console.warn(`[mindserver] 丢弃 chat-message：message 形状非法（${typeof message}`
-                    + `${typeof message === 'string' ? `，长度 ${message.length}` : ''}）`);
-                return;
-            }
-            // ★ R11 SEC-06：**白名单拷贝**，不再把整份 payload 原样转给目标 bot 的会话队列。
-            //
-            // 缺陷原貌：原来 `target.socket.emit('chat-message', curAgentName, json)` —— json 是
-            // 发送方 agent 进程构造的**任意对象**，整份进了目标 bot 的会话队列（`convo.queue(received)`）。
-            // 这与 `send-message` 那条路径的白名单口径**不一致**（那边明确只拷字段）：
-            // 一个被投毒的 agent（或它的模型输出）可以在 payload 里塞任意键，
-            // 下游任何"顺手读一下 received.xxx"的代码就会读到发送方控制的内容。
-            //
-            // 白名单 = 发送方 `sendToBot()` 实际会构造的三个键（`conversation.js:233-237`）：
-            //   message / start / end。**未知键显式忽略并告警**（不静默）。
-            // 因为这里已经把未知键挡在外面，`conversation.receiveFromBot` 不需要再改
-            // （它归 core-agent；本单**没有**动 `conversation.js` 一行 —— 边界见台账）。
-            const { payload: clean, dropped } = sanitizeChatRelayPayload(json);
-            if (dropped.length) {
-                console.warn(`[mindserver] chat-message 丢弃未知字段（${curAgentName} → ${targetName}）: ${dropped.slice(0, 8).join(', ')}`);
-            }
-            console.log(`${curAgentName} sending message to ${targetName}: ${message}`);
-            target.socket.emit('chat-message', curAgentName, clean);
-        });
-
-        // 第1条 ②：运行期设置只走白名单。allow_insecure_coding（= 远程开代码执行 = 本机 root）、
-        // blocked_actions（清空即可放出 !newAction 等被封命令）、profile（里面是 owner 名单）
-        // 一律丢弃并告警，不再「照存 + 重启生效」。
-        socket.on('set-agent-settings', (agentName, settings) => {
-            // ★ R6 #2：运行期改别人的设置 = 管理面动作（面板「设置」页用）。
-            //   agent 子进程不需要它（它自己的配置走 get-settings 读回），所以只给面板 + 限流。
-            if (!takeToken(socket, 'set-agent-settings', 30, 60000)) return;
-            if (!requirePanel('set-agent-settings')) return;
-            // ★ R6 #25：原来是 `agent_connections[agentName]` —— `'constructor'` 拿到 `Object`
-            //   构造函数（真值）⇒ `agent.setSettings` 不是函数 ⇒ 抛进 socket.io 派发。一律过 knownAgent()。
-            const wanted = knownAgent(agentName);
-            if (!wanted) {
-                console.warn(`[mindserver] 忽略 set-agent-settings：未知 agent ${JSON.stringify(agentName)}`);
-                return;
-            }
-            const agent = agent_connections[wanted];
-            if (!agent) return;
-            const { settings: safe, dropped } = sanitizeAgentSettings(settings);
-            if (dropped.length) {
-                // SEC-08：`minecraft_version` 的值非法时也走这条 dropped（与白名单外的键同一路径），
-                // 所以文案要同时覆盖"键不在白名单"和"值格式不合法"两种情形。
-                console.warn(`[mindserver] set-agent-settings 丢弃字段（${agentName}，非白名单或值不合法）: ${dropped.join(', ')}`);
-            }
-            if (Object.keys(safe).length === 0) return;
-            // 保留已有字段，只覆盖白名单里给到的键（原来整份替换会把没发的字段抹成 undefined）
-            agent.setSettings({ ...agent.settings, ...safe });
-            // 停着的 agent 没有 socket：设置照存，下次启动生效（同 D25）
-            agent.socket?.emit('restart-agent');
-        });
-
-        // ★ R11 SEC-07：破坏性控制事件接幂等（requestId 见 parseControlArgs / registerIdempotentControl）
-        socket.on('restart-agent', idempotentHandler(socket, 'restart-agent', (agentName, callback) => {
-            const ack = ackFn(callback);
-            console.log(`Restarting agent: ${agentName}`);
-            // ★ F-WEB-203：`restart-agent` 循环比"刷消息"更伤可用性 —— 每点一次就杀一个 bot 进程
-            // 再拉起，反复点能把机器拖垮。按来源限 3 次/60 秒（正常使用远低于此）。
-            if (!takeToken(socket, 'restart-agent', 3, 60000)) {
-                ack({ ok: false, code: CONTROL_CODE.RATE_LIMITED, message: '太频繁：restart-agent 限 3 次/60 秒' });
-                return;
-            }
-            // ★ R6 #2：重启 agent = 管理面动作，只给面板（agent 不能重启别人/自己）。
-            if (!requirePanel('restart-agent', () => ack({ ok: false, code: CONTROL_CODE.PANEL_ONLY, message: '只有面板能操作' }))) return;
-            // D25：停掉的 agent socket 为 null（面板上重启按钮仍可点），原来这里直接崩掉整个 mindserver
-            // ★ R6 #25：名字一律过 knownAgent（原型链键不再是"任意字符串 = agent 名"）。
-            const restartName = knownAgent(agentName);
-            if (!restartName) {
-                console.warn(`[mindserver] 忽略 restart-agent：未知 agent ${JSON.stringify(agentName)}`);
-                ack({ ok: false, code: CONTROL_CODE.UNKNOWN_AGENT, message: `未知 agent：${String(agentName)}` });
-                return;
-            }
-            const conn = agent_connections[restartName];
-            if (!conn?.socket) {
-                console.warn(`Agent ${agentName} is not running, cannot restart`);
-                ack({ ok: false, code: CONTROL_CODE.NOT_RUNNING, message: '这只 bot 没有在运行' });
-                return;
-            }
-            conn.socket.emit('restart-agent');
-            ack({ ok: true });
-        }));
-
-        socket.on('stop-agent', idempotentHandler(socket, 'stop-agent', (agentName, callback) => {
-            const ack = ackFn(callback);
-            // ★ R6 #2：停一只是管理面动作（原来完全无限流、也不区分主体）。
-            if (!takeToken(socket, 'stop-agent', 10, 60000)) {
-                ack({ ok: false, code: CONTROL_CODE.RATE_LIMITED, message: '太频繁：stop-agent 限 10 次/60 秒' });
-                return;
-            }
-            if (!requirePanel('stop-agent', () => ack({ ok: false, code: CONTROL_CODE.PANEL_ONLY, message: '只有面板能操作' }))) return;
-            // ★ R6 #25：stopAgent('constructor') 原来会直接打到进程表上（原型链键）。
-            const stopName = knownAgent(agentName);
-            if (!stopName) {
-                console.warn(`[mindserver] 忽略 stop-agent：未知 agent ${JSON.stringify(agentName)}`);
-                ack({ ok: false, code: CONTROL_CODE.UNKNOWN_AGENT, message: `未知 agent：${String(agentName)}` });
-                return;
-            }
-            mindcraft.stopAgent(stopName);
-            agentsStatusUpdate();
-            ack({ ok: true });
-        }));
-
-        socket.on('start-agent', idempotentHandler(socket, 'start-agent', async (agentName, callback) => {
-            const ack = ackFn(callback);
-            // ★★ R4 S1#3：`start-agent` 原来**完全无限流**，而它会走 forceRestart（= spawn 进程）。
-            //   按来源限 6 次/60 秒（正常使用远低于此：点一次启动/重启算一次）。
-            //   注意限流只是外层；真正的双开闸在 AgentProcess.start()（running 时拒绝）与
-            //   forceRestart()（并发保护 + 等旧进程退出），两层都在。
-            if (!takeToken(socket, 'start-agent', 6, 60000)) {
-                console.warn(`[mindserver] 拒绝 start-agent：触发限流（6 次/60s）`);
-                ack({ ok: false, code: CONTROL_CODE.RATE_LIMITED, message: '太频繁：start-agent 限 6 次/60 秒' });
-                return;
-            }
-            // ★ R6 #2：起进程 = 管理面动作，只给面板。
-            if (!requirePanel('start-agent', () => ack({ ok: false, code: CONTROL_CODE.PANEL_ONLY, message: '只有面板能操作' }))) return;
-            const r = await mindcraft.startAgent(agentName);
-            if (r && r.started === false) {
-                console.warn(`[mindserver] start-agent 未生效（${r.reason}）：${agentName}` +
-                    (r.exited === false ? ' —— 旧进程未确认退出，拒绝再起一个（否则就是双开）' : ''));
-                try { socket.emit('start-agent-failed', { agent: agentName, reason: r.reason }); } catch { /* 断开中 */ }
-                // not-found 是"没有这只 bot"，其余（仍在跑/旧进程未退）都是 ALREADY_RUNNING
-                if (r.reason === 'not-found') {
-                    ack({ ok: false, code: CONTROL_CODE.UNKNOWN_AGENT, message: `未知 agent：${String(agentName)}` });
-                } else {
-                    ack({ ok: false, code: CONTROL_CODE.ALREADY_RUNNING, message: `已经在跑了（${r.reason ?? 'started=false'}）` });
-                }
-                agentsStatusUpdate();
-                return;
-            }
-            agentsStatusUpdate();
-            ack({ ok: true, started: true });
-        }));
-
-        socket.on('destroy-agent', idempotentHandler(socket, 'destroy-agent', async (agentName, callback) => {
-            const ack = ackFn(callback);
-            // ★★ R4 S1#4：`destroy-agent` 原来 fire-and-forget：`stop()` 发个 SIGINT 就 `delete` 表项。
-            //   忽略 SIGINT 的子进程仍然活着（孤儿）⇒ 继续领单/续租，而控制面**再也管不到它**。
-            //   现在：等确认退出（SIGINT → 等 → SIGKILL → 再等）；没确认就**不删**，
-            //   并把失败原因回给面板（面板据此提示"还在跑，请查进程表"）。
-            if (!takeToken(socket, 'destroy-agent', 3, 60000)) {
-                console.warn(`[mindserver] 拒绝 destroy-agent：触发限流（3 次/60s）`);
-                ack({ ok: false, code: CONTROL_CODE.RATE_LIMITED, message: '太频繁：destroy-agent 限 3 次/60 秒' });
-                return;
-            }
-            // ★ R6 #2：删 agent（连注册表一起）是管理面动作，只给面板。
-            if (!requirePanel('destroy-agent', () => ack({ ok: false, code: CONTROL_CODE.PANEL_ONLY, message: '只有面板能操作' }))) return;
-            // ★ R6 #25：`agent_connections['constructor']` 是真值 ⇒ 原来会一路打到 destroyAgent。
-            const destroyName = knownAgent(agentName);
-            if (!destroyName) {
-                console.warn(`[mindserver] 忽略 destroy-agent：未知 agent ${JSON.stringify(agentName)}`);
-                ack({ ok: false, code: CONTROL_CODE.UNKNOWN_AGENT, message: `未知 agent：${String(agentName)}` });
-                return;
-            }
-            const r = await mindcraft.destroyAgent(destroyName);
-            if (!r?.ok) {
-                console.error(`[mindserver] destroy-agent ${agentName} 未确认退出（${r?.reason}）—— **保留注册表**（孤儿仍在领单/续租，需要人工查进程表）`);
-                try { socket.emit('destroy-agent-failed', { agent: agentName, reason: r?.reason ?? 'unknown' }); } catch { /* 断开中 */ }
-                ack({ ok: false, code: CONTROL_CODE.NOT_RUNNING, message: `没能确认退出（${r?.reason ?? 'unknown'}），注册项已保留` });
-                return;
-            }
-            forgetAgentConn(destroyName);   // 连输出缓冲一起清（同名重建不读上一世的输出）
-            console.log(`[mindserver] destroy-agent ${agentName}：已确认退出（${r.reason}${r.escalated ? '，强杀' : ''}），注册项已删除`);
-            agentsStatusUpdate();
-            ack({ ok: true, destroyed: true });
-        }));
-
-        socket.on('stop-all-agents', () => {
-            // ★★★ R6 #2：这是「一键杀光全部 bot」—— 原来**既不判角色也不限流**，
-            //   于是任何持 token 的连接（含每个 agent 子进程）都能把整套控制面清空。
-            //   现在：管理面动作 ⇒ 只给面板 + 按来源限流。
-            if (!takeToken(socket, 'stop-all-agents', 3, 60000)) return;
-            if (!requirePanel('stop-all-agents')) return;
-            console.log('Killing all agents');
-            // ★ R6 #25 / #75：`for...in` 会把原型链上的键一起枚举（`constructor`/`toString`…）。
-            //   "枚举注册表"这件事必须只走**自有键**。
-            for (const name of Object.keys(agent_connections)) {
-                mindcraft.stopAgent(name);
-            }
-        });
-
-        /**
-         * ★★★ R6 #2：`shutdown` —— 关掉**整套**控制面（含任务板、所有 bot）。
-         *
-         * 缺陷原貌：任何持 token 的连接发一条 `shutdown` 就够了（`shutdownOnce('socket')` →
-         * `process.exit(0)`），而 panel / agent 从来没有被区分过。
-         *
-         * 现在的口径（**判据全在服务端，agent 发来的东西只算"请求"，不算"授权依据"**）：
-         *   ① 面板连接 ⇒ 直接允许（面板该能关服）。
-         *   ② agent 连接 ⇒ 只有一种情形允许：**服务端启动时自己被配置成任务模式**
-         *      （`settings.task` 有 task_id），且这条连接登记的 agent 的配置里就是**那一个** task。
-         *      这是既有正常路径：「跑完任务 → 整套退出」（`agent.js` 的 `checkTaskDone → killAll`）。
-         *      判据取自 `rootSettings.task` 与 `agent_connections[name].settings.task`（服务端状态），
-         *      不取 agent 自述；agent 若额外带了 `task_id`，必须与启动配置**相等**，否则拒绝。
-         *   ③ 同一个 task 只允许触发一次（幂等）：第二次回 `already-finished`，不再重复收尾。
-         *   ④ 其它一切（agent 在面板模式、未知角色）⇒ 拒绝 + `control-denied`。
-         */
-        socket.on('shutdown', (payload) => {
-            const ack = typeof payload === 'function' ? payload : null;
-            const claim = (payload && typeof payload === 'object' && !ack) ? payload : {};
-
-            if (isPanelConnection()) {
-                // F-EXEC-102（2026-11-06）：不再"发信号 + 2 秒后硬退"，走 shutdownAndWait。
-                shutdownOnce('socket');
-                if (ack) { try { ack({ ok: true, accepted: true, by: 'panel' }); } catch { /* 断开中 */ } }
-                return;
-            }
-
-            const deny = (reason) => {
-                console.warn(`[mindserver] 拒绝 shutdown（${reason}）：当前角色=${socketRole(socket) ?? 'unknown'}` +
-                    '。关服是管理面能力，只给面板；agent 只有在任务模式下、且完成的是启动时配置的那个 task 才允许收尾。');
-                try { socket.emit('control-denied', { event: 'shutdown', reason, role: socketRole(socket) ?? null }); } catch { /* 断开中 */ }
-                if (ack) { try { ack({ ok: false, reason, accepted: false }); } catch { /* 断开中 */ } }
-            };
-
-            if (socketRole(socket) !== ROLE_AGENT) { deny('panel_only'); return; }
-
-            const bootTaskId = taskIdOf(rootSettings?.task);
-            if (!bootTaskId) { deny('not-task-mode'); return; }
-
-            const name = agentNameOfSocket(socket);
-            if (!name) { deny('agent-not-bound'); return; }
-
-            const agentTaskId = taskIdOf(agent_connections[name]?.settings?.task);
-            if (agentTaskId && agentTaskId !== bootTaskId) {
-                deny(`task-mismatch（本连接登记的是 ${agentTaskId}，启动配置的是 ${bootTaskId}）`);
-                return;
-            }
-            if (claim && claim.task_id != null && String(claim.task_id) !== bootTaskId) {
-                // agent 自述的 task 只能**收窄**许可，不能扩大。
-                deny(`claimed-task-mismatch（${String(claim.task_id)} ≠ ${bootTaskId}）`);
-                return;
-            }
-            if (taskModeShutdownFired) {
-                console.warn(`[mindserver] 忽略重复的 shutdown（task ${bootTaskId} 已经收尾过）`);
-                try { socket.emit('control-denied', { event: 'shutdown', reason: 'already-finished', task_id: bootTaskId }); } catch { /* 断开中 */ }
-                if (ack) { try { ack({ ok: false, reason: 'already-finished', accepted: false }); } catch { /* 断开中 */ } }
-                return;
-            }
-
-            taskModeShutdownFired = true;
-            console.log(`[mindserver] 任务模式收尾：agent ${name} 报告 task ${bootTaskId} 结束 ⇒ 由**服务端**收整套` +
-                '（这是启动配置决定的行为，不是 agent 的权限）');
-            if (ack) { try { ack({ ok: true, accepted: true, by: 'server-task-mode', task_id: bootTaskId }); } catch { /* 断开中 */ } }
-            shutdownOnce('agent-task-done');
-        });
-
-		socket.on('send-message', (agentName, data, callback) => {
-			// ★★★ P1-1：`from` 决定目标 bot 上的权限等级（owner 专属命令）⇒ **只有面板**能投递；
-			//   agent 凭据一律 PANEL_ONLY。实现在模块级 deliverSendMessage（离线单测直接驱动它）。
-			deliverSendMessage(socket, agentName, data, ackFn(callback));
-		});
-
-        socket.on('bot-output', (agentName, message) => {
-            // ★ F-WEB-101（2026-11-06）：过去这里原样 io.emit 转发，不校验发送方 ⇒
-            // 任何持 token 的面板客户端都能伪造"某个 bot 说了某句话"，把排障日志污染成假象。
-            // 只有 **agent 自己的连接** 有权发这两类事件：agent 走 `auth:{token}`（见 mindserver_proxy），
-            // 面板走 HttpOnly cookie（web/src/api/socket.ts 不带 auth payload）⇒ 两者可区分。
-            if (!isAgentIdentity(socket)) {
-                console.warn(`[mindserver] 丢弃伪造的 bot-output：连接未以 agent 身份（auth.token）互联，声称 agent=${JSON.stringify(agentName)}`);
-                return;
-            }
-            // 落一份进环形缓冲：面板后接上时用 get-output?since= 补历史，不看漏已经刷过去的行。
-            // 只给已注册的 agent 建缓冲 —— 否则任意 agentName 都能新增一个键，缓冲"有界"就形同虚设。
-            const bufName = knownAgent(agentName);
-            if (bufName) pushBotOutput(bufName, message);
-            io.emit('bot-output', agentName, message);
-        });
-
-        // 面板重连/切换后补拉某只 bot 的输出（有界缓冲，见 BOT_OUTPUT_LIMIT）。
-        socket.on('get-output', (payload, callback) => {
-            const ack = ackFn(callback);
-            const wanted = typeof payload === 'string' ? payload : payload?.agent;
-            const since = Number(payload?.since) || 0;
-            const name = knownAgent(wanted);
-            if (!name) { ack({ ok: false, code: CONTROL_CODE.UNKNOWN_AGENT }); return; }
-            if (!takeToken(socket, 'get-output', 60, 60000)) {
-                ack({ ok: false, code: CONTROL_CODE.RATE_LIMITED, retryAfterMs: 1000 });
-                return;
-            }
-            const buf = botOutputBuffers.get(name);
-            const entries = buf ? buf.entries.filter((e) => e.seq > since) : [];
-            ack({ ok: true, entries, latest: buf ? buf.nextSeq - 1 : 0 });
-        });
-
-        // agent 进程把结构化事件推上来 → 广播给所有面板（诊断页的事件流）
-        socket.on('agent-event', (agentName, e) => {
-            // ★ F-WEB-101：同 bot-output —— 只有 agent 自己的连接能发结构化事件，
-            // 否则面板客户端可以伪造"挖矿失败/离线/单子卡住"这类诊断事件，误导排障。
-            if (!isAgentIdentity(socket)) {
-                console.warn(`[mindserver] 丢弃伪造的 agent-event：连接未以 agent 身份互联，声称 agent=${JSON.stringify(agentName)}`);
-                return;
-            }
-            io.emit('agent-event', agentName, e);
-        });
-
-        socket.on('listen-to-agents', (callback) => {
-            const ack = ackFn(callback);
-            // ★★★ R4 S2#10：**幂等**。已经订阅过的连接直接忽略 —— 不消耗限流令牌、不重复注册 relay、
-            //   也不会再往 agent_listeners 里塞第二个自己（重复 push 会让同一 socket 收到两份 state-update）。
-            if (agent_listeners.includes(socket)) { ack({ ok: true }); return; }
-            // ★ R6 #2：订阅状态广播是**面板**的能力（1 Hz 轮询 + relay 注册都会推高服务端负载）。
-            //   agent 不订阅这个（它发 bot-output/agent-event，方向相反），所以只给面板。
-            if (!requirePanel('listen-to-agents', () => ack({ ok: false, code: CONTROL_CODE.PANEL_ONLY, message: '只有面板能操作' }))) return;
-            // ★ F-WEB-203：按来源限 10 次/60 秒（单连接反复订阅可推高服务端负载）。
-            if (!takeToken(socket, 'listen-to-agents', 10, 60000)) {
-                // takeToken 不回剩余时间：按窗口/容量估一个（10 次/60s ⇒ 每 6 秒回一个令牌）
-                ack({ ok: false, code: CONTROL_CODE.RATE_LIMITED, retryAfterMs: 6000 });
-                return;
-            }
-            addListener(socket);
-            ack({ ok: true });
-        });
     });
 
     if (host_public) {
@@ -3613,8 +2763,6 @@ function agentsStatusUpdate(socket) {
 
 
 let listenerInterval = null;
-/** ★ R4 S2#10：已经注册过 relay 的 socket（WeakSet：socket 断开即自然回收，不需要清理表）。 */
-const relayedSockets = new WeakSet();
 
 /**
  * ★★★ R4 S2#10：订阅状态流 + 地图 relay —— **必须幂等**。
@@ -3765,95 +2913,6 @@ export function isStatePolling() {
     return listenerInterval !== null;
 }
 
-// 前端按需请求某只 bot 的地图（低频，不进每秒的 state-update）
-function registerMapRelay(socket) {
-    if (!socket) return false;
-    // ★ S-3 收尾：`request-*` 是**面板侧**的入口（agent 自己走 get-map/get-terrain）。
-    //   原来任何连上的 socket 都注册这几条 ⇒ agent 也能读全图/地形。
-    //   现在非面板直接不注册：agent 连接连 handler 都没有，谈不上"过不过门"。
-    if (socketRole(socket) !== ROLE_PANEL) {
-        console.warn(`[mindserver] 跳过 map relay 注册：非面板连接（角色=${socketRole(socket) ?? 'unknown'}）`);
-        return false;
-    }
-    // ★ R4 S2#10：每个 socket 只注册一次。`socket.on` 是**追加**语义，
-    //   重复调用会把 request-map/request-terrain/诊断 relay 注册成多份 ⇒
-    //   一次请求变成 N 次 `agent.socket.emit`（重复扫库/重复拉地形）。
-    if (relayedSockets.has(socket)) return false;
-    relayedSockets.add(socket);
-    socket.on('request-map', async (agentName, opts, callback) => {
-        if (typeof opts === 'function') { callback = opts; opts = {}; }
-        const agent = agent_connections[agentName];
-        if (!agent || !agent.in_game) {
-            callback({ ok: false, reason: 'agent_not_in_game' });
-            return;
-        }
-        try {
-            const map = await new Promise((resolve, reject) => {
-                const timer = setTimeout(() => reject(new Error('map timeout')), 8000);
-                agent.socket.emit('get-map', opts || {}, (m) => { clearTimeout(timer); resolve(m); });
-            });
-            callback(map);
-        } catch (e) {
-            callback({ ok: false, reason: String(e && e.message || e) });
-        }
-    });
-
-    // 3D 地形按需拉取（terrain3d.db 要扫库，给足超时；同样不进每秒 state-update）
-    socket.on('request-terrain', async (agentName, opts, callback) => {
-        if (typeof opts === 'function') { callback = opts; opts = {}; }
-        // ★ t33：入参先过契约（`src/api/terrain.js` 的 TerrainRequest）。
-        //   失败回**可读原因**并沿用既有的 BAD_REQUEST 协议码（不新造码）——
-        //   面板 `refreshTerrain()` 会把 `reason` 直接显示出来。
-        const checked = parseEvent('request-terrain', opts ?? {});
-        if (!checked.ok) {
-            console.warn(`[mindserver] 拒绝 request-terrain：${checked.reason}`);
-            callback({ ok: false, code: CONTROL_CODE.BAD_REQUEST, reason: checked.reason });
-            return;
-        }
-        const agent = agent_connections[agentName];
-        if (!agent || !agent.in_game) {
-            callback({ ok: false, reason: 'agent_not_in_game' });
-            return;
-        }
-        try {
-            const terrain = await new Promise((resolve, reject) => {
-                const timer = setTimeout(() => reject(new Error('terrain timeout')), 30000);
-                agent.socket.emit('get-terrain', opts || {}, (t) => { clearTimeout(timer); resolve(t); });
-            });
-            callback(terrain);
-        } catch (e) {
-            callback({ ok: false, reason: String(e && e.message || e) });
-        }
-    });
-
-    // 诊断面板：事件流 / 任务状态 / 记忆（都是按需 ack，不进 1 Hz 状态流）
-    const diagRelay = (event, timeoutMs, buildArgs) => {
-        socket.on(event, async (agentName, ...rest) => {
-            // 最后一个参数是 ack 回调
-            const callback = typeof rest[rest.length - 1] === 'function' ? rest.pop() : () => { };
-            const agent = agent_connections[agentName];
-            if (!agent || !agent.in_game) {
-                callback({ ok: false, reason: 'agent_not_in_game' });
-                return;
-            }
-            try {
-                const payload = await new Promise((resolve, reject) => {
-                    const timer = setTimeout(() => reject(new Error(event + ' timeout')), timeoutMs);
-                    agent.socket.emit(event, ...buildArgs(rest), (r) => { clearTimeout(timer); resolve(r); });
-                });
-                callback(payload);
-            } catch (e) {
-                callback({ ok: false, reason: String(e && e.message || e) });
-            }
-        });
-    };
-
-    diagRelay('get-events', 8000, (rest) => [rest[0] ?? 0]);   // (sinceSeq)
-    diagRelay('clear-events', 8000, () => []);                 // ()
-    diagRelay('get-task-state', 15000, () => []);              // ()
-    diagRelay('get-memory', 8000, () => []);                   // ()
-    return true;
-}
 
 /**
  * 退订。★ R4 S2#10：**必须容忍"不在集合里"**（断开时可能已经退过、或从未订阅过）。

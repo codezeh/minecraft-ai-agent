@@ -148,6 +148,12 @@ const check = (name, cond, detail = '') => {
     const read = (p) => readFileSync(path.join(__dirname, p), 'utf8');
     const ms = read('../src/mindcraft/mindserver.js');
     const code = ms.split('\n').filter((l) => !/^\s*(\*|\/\/)/.test(l)).join('\n');
+    // ★ P1（controller 拆分，move-only）：handler 已按域搬到 src/controller/*.js。
+    //   抽查对象跟着事件走（正则与判据一字未改），装配点仍用 ms。
+    const agSrc = read('../src/controller/agents_controller.js');
+    const chSrc = read('../src/controller/channel_controller.js');
+    const idSrc = read('../src/controller/identity_controller.js');
+    const agCode = agSrc.split('\n').filter((l) => !/^\s*(\*|\/\/)/.test(l)).join('\n');
     const cc = read('../src/mindcraft/config_center.js');
 
     // ── #33：桶键必须走主体 ──
@@ -156,31 +162,31 @@ const check = (name, cond, detail = '') => {
         && /const key = rateBucketKeyOf\(socket, label\)/.test(ms));
 
     // ── #26：chat-message 有身份校验 ──
-    const chatPos = ms.indexOf("socket.on('chat-message'");
-    const chatBlock = chatPos === -1 ? '' : ms.slice(chatPos, chatPos + 1600);
+    const chatPos = chSrc.indexOf("socket.on('chat-message'");
+    const chatBlock = chatPos === -1 ? '' : chSrc.slice(chatPos, chatPos + 1600);
     check('C2 chat-message 要求 agent 身份（原来任何持 token 连接都能向任意 bot 注入消息）',
         /isAgentIdentity\(socket\)/.test(chatBlock));
     check('C2b chat-message 目标经过 knownAgent（原型链键不再是 agent 名）',
         /knownAgent\(agentName\)/.test(chatBlock));
 
     // ── #27：get-settings 限流 + 只读自己 ──
-    const gsPos = ms.indexOf("socket.on('get-settings'");
-    const gsBlock = gsPos === -1 ? '' : ms.slice(gsPos, gsPos + 1800);
+    const gsPos = agSrc.indexOf("socket.on('get-settings'");
+    const gsBlock = gsPos === -1 ? '' : agSrc.slice(gsPos, gsPos + 1800);
     check('C3 get-settings 有限流（原来可高频拉取）',
         /takeToken\(socket, 'get-settings'/.test(gsBlock));
     check('C3b get-settings 对 agent 连接做"只读自己"判定（凭据归属/通道绑定）',
         /ROLE_AGENT/.test(gsBlock) && /credentialAgent\(/.test(gsBlock) && /identity-only/.test(gsBlock));
     check('C3c get-settings 不再用 `if (agent_connections[agentName])` 这种原型链判据',
-        !/if \(agent_connections\[agentName\]\) \{/.test(code));
+        !/if \(agent_connections\[agentName\]\) \{/.test(code) && !/if \(agent_connections\[agentName\]\) \{/.test(agCode));
 
     // ── #25：原型链键在四个 handler 里都被 knownAgent 挡住 ──
     for (const ev of ['set-agent-settings', 'stop-agent', 'restart-agent', 'destroy-agent']) {
-        const pos = ms.indexOf(`socket.on('${ev}'`);
-        const blk = pos === -1 ? '' : ms.slice(pos, pos + 2000);
+        const pos = agSrc.indexOf(`socket.on('${ev}'`);
+        const blk = pos === -1 ? '' : agSrc.slice(pos, pos + 2000);
         check(`C4 ${ev} 用 knownAgent 收口（原型链键不再能当 agent 名）`, /knownAgent\(agentName\)/.test(blk));
     }
     check('C4b stop-all-agents 用自有键枚举（不再 for...in 带上原型链）',
-        /for \(const name of Object\.keys\(agent_connections\)\)/.test(ms));
+        /for \(const name of Object\.keys\(agent_connections\)\)/.test(agSrc));
 
     // ── #31：1 Hz 轮询并发 ──
     check('C5 1 Hz 轮询改成并发（Promise.all + 每只独立超时），不再串行 await',
@@ -193,7 +199,8 @@ const check = (name, cond, detail = '') => {
     //   仍要求 3 个调用点走同一个入口，且该入口必须**委托**给 mutateStore，
     //   不能退回到自己算哈希（否则又变成两套锁并存）。
     check('C6 身份码/身份表的写操作走 mutateStoreFile（统一委托 mutateStore 真文件锁）',
-        (ms.match(/mutateStoreFile\(/g) || []).length >= 4      // 定义 + 3 个调用点
+        // ★ P1：定义仍在 mindserver.js，3 个调用点随 handler 搬到 identity/channel 两个 controller。
+        ((ms + idSrc + chSrc).match(/mutateStoreFile\(/g) || []).length >= 4
         && /mutateStore\(file, \(store\) => mutate\(store\)/.test(ms)
         && !/function fileHashOf/.test(ms));
 
@@ -229,14 +236,15 @@ const check = (name, cond, detail = '') => {
     //   断言随之改成"仍然拿 profile.name 去问、并且把注入的控制面一起传进去"，
     //   守卫的意图（残留注册项先摘掉再重建）没有变松。
     check('C12 create-agent 遇到"无进程无通道"的残留注册项先摘掉再重建',
-        /isStaleAgentConn\(settings\.profile\.name, mindcraft\)/.test(ms)
-        && /forgetAgentConn\(settings\.profile\.name\)/.test(ms)
+        // ★ P1：调用点在 create-agent handler（已搬到 agents_controller），定义仍在 mindserver.js。
+        /isStaleAgentConn\(settings\.profile\.name, mindcraft\)/.test(agSrc)
+        && /forgetAgentConn\(settings\.profile\.name\)/.test(agSrc)
         && /function forgetAgentConn\(name\)/.test(ms)
         && /botOutputBuffers\.delete\(name\)/.test(ms));
 
     // ── #74 / #75 ──
     check('C13 identity-status 读策略失败时带回原因（不再是裸 catch 变成 mode:null）',
-        /modeError = String\(e\?\.message \?\? e\)/.test(ms) && /modeError,/.test(ms));
+        /modeError = String\(e\?\.message \?\? e\)/.test(idSrc) && /modeError,/.test(idSrc));
     check('C14 agentsStatusUpdate 用自有键枚举',
         /for \(const agentName of Object\.keys\(agent_connections\)\)/.test(ms));
 }
@@ -303,7 +311,8 @@ const check = (name, cond, detail = '') => {
         check('D4c 退出锁之后同一个码仍可核销（失败路径确实没消耗码）', /绑定成功/.test(retry));
 
         // D5 identity-status 透出 corrupt/backup（缺失时 false / null）
-        const ms2 = readFileSync(path.join(__dirname, '../src/mindcraft/mindserver.js'), 'utf8');
+        // ★ P1：handler 已搬到 controller/identity_controller.js。
+        const ms2 = readFileSync(path.join(__dirname, '../src/controller/identity_controller.js'), 'utf8');
         const pos = ms2.indexOf("socket.on('identity-status'");
         const blk = pos === -1 ? '' : ms2.slice(pos, pos + 3000);
         check('D5 identity-status 返回 corrupt / backup（面板能显示"身份表损坏、已留证 <路径>"）',

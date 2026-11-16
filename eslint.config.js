@@ -50,6 +50,55 @@ const LEGACY_MSG =
   '取数据去 dao/（经 logic/），要能力去 service/。见 docs/adr/ADR-0002。';
 
 /**
+ * 把分层 glob（`../dao/**`）归一成目录名（`dao`），供动态 import 的 selector 用。
+ * @param {string[]} globs
+ * @returns {string[]}
+ */
+const dirNamesOf = (globs) => globs.map((g) => g.replace(/^\.\.\//, '').replace(/\/\*\*$/, ''));
+
+/** 正则元字符转义（目录名里目前不会有，但别让将来加了 `+`/`(` 就静默失效）。 */
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * 动态 `import()` 的分层门禁（F2，2026-11-16 复核结论 §6）。
+ *
+ * ★ 为什么需要这条：`no-restricted-imports` 只管 **static import**，不管 `ImportExpression`。
+ *   复核实测：在 `src/controller/` 里写 `await import('../dao/board_dao.js')`，
+ *   `npx eslint` **exit 0** —— 也就是"分层依赖方向"这条 ADR-0002 的唯一强制机制，
+ *   可以被一个函数调用绕过。静态 import 同样的内容会报错。
+ *
+ * ★ 为什么用 `value=/…/` 属性正则而不是一刀切禁掉所有动态 import：
+ *   `logic/` **允许** import `dao/`（那是它的正常依赖），`service/` 允许 import `api/`。
+ *   一刀切会把合法用法也判红，然后人就会去 SKIP_GATE —— 那是把门焊死再拆掉。
+ *   所以按层生成：只禁**该层本来就不许 import 的目录**（与静态规则同一份 banned 列表，
+ *   不抄第二份判据 —— 两处判据必然漂移）。
+ *
+ * ★ 为什么还要一条 `:not(Literal)`（非字面量路径）：
+ *   `import(someVar)` 的路径在 lint 期不可知，门禁**看不见**它 —— 那正是"绕过"的另一种写法。
+ *   宁可在这里报"路径必须是字面量"，也不许留一个静默的口子。当前六个分层目录里
+ *   动态 import 实测 **0 处**，所以这条不会造成既有代码变红。
+ *
+ * @param {string[]} banned 该层禁止的跨层相对路径 glob（与静态规则同一份）
+ * @param {string} message 该层的"为什么"
+ */
+const dynamicImportRules = (banned, message) => {
+  const dirs = [...dirNamesOf(banned), ...dirNamesOf(LEGACY_DIRS)];
+  // 生成 `^\.\./(dao|logic|…)(/|$)`：命中 `../dao/x.js` 与 `../dao`，不误伤 `../dao_helpers.js`
+  const re = `^\\.\\.\\/(${dirs.map(escapeRe).join('|')})(\\/|$)`;
+  return [
+    {
+      selector: `ImportExpression > Literal[value=/${re}/]`,
+      message: `${message}（动态 import 也算 import：分层门禁对 static 与 \`import()\` 一视同仁）`,
+    },
+    {
+      selector: 'ImportExpression > :not(Literal)',
+      message: `${message}（动态 import 的路径必须是字符串字面量 —— 变量/模板串的路径在 lint 期不可见，`
+        + '等于给分层开了一个看不见的口子）',
+    },
+  ];
+};
+
+/**
  * 生成一层的依赖方向规则。
  * @param {string[]} files ESLint files 匹配
  * @param {string[]} banned 该层明确禁止的跨层相对路径 glob
@@ -67,6 +116,8 @@ const layerRule = (files, banned, message) => ({
         ],
       },
     ],
+    // F2：同上一条的判据，但管的是 `import()`（no-restricted-imports 不覆盖 ImportExpression）
+    'no-restricted-syntax': ['error', ...dynamicImportRules(banned, message)],
   },
 });
 

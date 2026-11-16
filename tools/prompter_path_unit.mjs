@@ -74,7 +74,8 @@ for (const good of ['deepseek', 'bot_1', 'HEAVENZEH']) {
 
 // ── C. mindserver 的 create-agent 校验在 createAgent 之前 ────
 {
-    const src = fs.readFileSync(path.join(__dirname, '../src/mindcraft/mindserver.js'), 'utf8');
+    // ★ P1（controller 拆分，move-only）：create-agent handler 搬到 controller/agents_controller.js。
+    const src = fs.readFileSync(path.join(__dirname, '../src/controller/agents_controller.js'), 'utf8');
     const checkPos = src.indexOf('validateNameFormat(settings.profile.name)');
     const createPos = src.indexOf('await mindcraft.createAgent(settings)');
     check('create-agent 先用 validateNameFormat 校验', checkPos > 0);
