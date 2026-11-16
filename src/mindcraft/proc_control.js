@@ -22,7 +22,8 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 /** mindcraft/src/mindcraft → 上三级 = 项目根（我的世界ai） */
 const ROOT = path.resolve(__dirname, '../../..');
-const SERVER_DIR = path.join(ROOT, 'server');
+// ★ 2026-11-17：随根目录分层，服务端目录已在 data/server（跟 <root>/server 会读不到 rcon 配置）。
+const SERVER_DIR = path.join(ROOT, 'data', 'server');
 const LOG_MAX = 300;
 
 const state = {

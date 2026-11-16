@@ -31,7 +31,10 @@ export class DeepSeek {
         const pack = {
             model: this.model_name || "deepseek-chat",
             messages,
-            stop: stop_seq,
+            // ★ 2026-11-17：上游要求 `stop` 是 **字符串数组**（`[]string`）。
+            //   传裸字符串会 400：`json: cannot unmarshal string into Go struct field .stop of type []string`。
+            //   novita.js 早就写成 [stop_seq]，这里此前漏了。空值不发该字段（`[]` 也会被某些兼容层当非法）。
+            ...(stop_seq ? { stop: Array.isArray(stop_seq) ? stop_seq : [stop_seq] } : {}),
             ...(this.params || {})
         };
 
