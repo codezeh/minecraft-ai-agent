@@ -149,8 +149,11 @@ const check = (name, cond, detail = '') => {
   check('WEB-007 请求带 requestId/归属，迟到即丢弃',
     /expected\.seq\s*!==\s*loadSeq/.test(t) && /expected\.owner\s*!==\s*curOwner/.test(t) && /expected\.dimension\s*!==\s*curDim/.test(t))
   check('WEB-007 切 bot / 换维度时旧地形立即失效', /loadSeq\+\+/.test(t))
+  // ★ P0-web：`res.reason` 现在只在 `ok:false` 分支上存在（生成类型是判别联合），
+  //   原断言盯的 `terrain.stats = res?.reason` 那种写法**已经不可能通过类型检查**了。
+  //   这里改盯同一件事的实质：无效数据时 decoded 必须清空，且原因必须落到 stats 上。
   check('WEB-007 数据无效时把 decoded 清成 null（不留旧图）',
-    /terrain\.decoded = null[\s\S]{0,200}?terrain\.stats = res\?\.reason/.test(t))
+    /terrain\.decoded = null[\s\S]{0,400}?terrain\.stats = [^\n]*reason/.test(t))
 
   const canvas = read('src/components/TerrainCanvas.vue')
   check('WEB-007 画布在无数据时把实例数清 0', /if\s*\(!d\)\s*\{\s*mesh\.count = 0/.test(canvas))

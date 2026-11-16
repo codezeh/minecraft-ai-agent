@@ -14,19 +14,19 @@
 //   （无）
 
 /** array */
-export type AgentControlArgs = [string, { requestId: string; [key: string]: unknown; }];
+export type AgentControlArgs = [string, { requestId: string; }?];
 
 /** any */
-export type AgentStateEntry = ({ name: string; gameplay: { position: { x: number; y: number; z: number; }; dimension: string; gamemode: string; health: number; hunger: number; biome: string; weather: string; timeOfDay: number; timeLabel: string; [key: string]: unknown; }; action: { current: string; kind: string; isIdle: boolean; [key: string]: unknown; }; surroundings: { below: string; legs: string; head: string; firstBlockAboveHead?: string; [key: string]: unknown; }; inventory: { counts: Record<string, number>; stacksUsed: number; totalSlots: number; equipment: { helmet: string | null; chestplate: string | null; leggings: string | null; boots: string | null; mainHand: string | null; [key: string]: unknown; }; [key: string]: unknown; }; nearby: { humanPlayers: string[]; botPlayers: string[]; entityTypes: string[]; [key: string]: unknown; }; modes?: { summary: string; [key: string]: unknown; }; facing: { name: string; text: string; } | null; lastFailure: unknown; sampledAt?: number; sampleStale?: boolean; [key: string]: unknown; }) | { error: string; [key: string]: unknown; };
+export type AgentStateEntry = ({ name: string; gameplay: { position: { x: number; y: number; z: number; }; dimension: string; gamemode: string; health: number; hunger: number; biome: string; weather: string; timeOfDay: number; timeLabel: string; }; action: { current: string; kind: string; isIdle: boolean; }; surroundings: { below: string; legs: string; head: string; firstBlockAboveHead?: string; }; inventory: { counts: Record<string, number>; stacksUsed: number; totalSlots: number; equipment: { helmet: string | null; chestplate: string | null; leggings: string | null; boots: string | null; mainHand: string | null; }; }; nearby: { humanPlayers: string[]; botPlayers: string[]; entityTypes: string[]; }; modes?: { summary: string; }; facing: { name: string; text: string; } | null; lastFailure: unknown; sampledAt?: number; sampleStale?: boolean; }) | { error: string; };
 
 /** object — loose */
-export type FullState = { name: string; gameplay: { position: { x: number; y: number; z: number; }; dimension: string; gamemode: string; health: number; hunger: number; biome: string; weather: string; timeOfDay: number; timeLabel: string; [key: string]: unknown; }; action: { current: string; kind: string; isIdle: boolean; [key: string]: unknown; }; surroundings: { below: string; legs: string; head: string; firstBlockAboveHead?: string; [key: string]: unknown; }; inventory: { counts: Record<string, number>; stacksUsed: number; totalSlots: number; equipment: { helmet: string | null; chestplate: string | null; leggings: string | null; boots: string | null; mainHand: string | null; [key: string]: unknown; }; [key: string]: unknown; }; nearby: { humanPlayers: string[]; botPlayers: string[]; entityTypes: string[]; [key: string]: unknown; }; modes?: { summary: string; [key: string]: unknown; }; facing: { name: string; text: string; } | null; lastFailure: unknown; sampledAt?: number; sampleStale?: boolean; [key: string]: unknown; };
+export type FullState = { name: string; gameplay: { position: { x: number; y: number; z: number; }; dimension: string; gamemode: string; health: number; hunger: number; biome: string; weather: string; timeOfDay: number; timeLabel: string; }; action: { current: string; kind: string; isIdle: boolean; }; surroundings: { below: string; legs: string; head: string; firstBlockAboveHead?: string; }; inventory: { counts: Record<string, number>; stacksUsed: number; totalSlots: number; equipment: { helmet: string | null; chestplate: string | null; leggings: string | null; boots: string | null; mainHand: string | null; }; }; nearby: { humanPlayers: string[]; botPlayers: string[]; entityTypes: string[]; }; modes?: { summary: string; }; facing: { name: string; text: string; } | null; lastFailure: unknown; sampledAt?: number; sampleStale?: boolean; };
 
 /** object — loose */
-export type RequestMeta = { requestId: string; [key: string]: unknown; };
+export type RequestMeta = { requestId: string; };
 
 /** object — loose */
-export type StateUpdatePayload = Record<string, (({ name: string; gameplay: { position: { x: number; y: number; z: number; }; dimension: string; gamemode: string; health: number; hunger: number; biome: string; weather: string; timeOfDay: number; timeLabel: string; [key: string]: unknown; }; action: { current: string; kind: string; isIdle: boolean; [key: string]: unknown; }; surroundings: { below: string; legs: string; head: string; firstBlockAboveHead?: string; [key: string]: unknown; }; inventory: { counts: Record<string, number>; stacksUsed: number; totalSlots: number; equipment: { helmet: string | null; chestplate: string | null; leggings: string | null; boots: string | null; mainHand: string | null; [key: string]: unknown; }; [key: string]: unknown; }; nearby: { humanPlayers: string[]; botPlayers: string[]; entityTypes: string[]; [key: string]: unknown; }; modes?: { summary: string; [key: string]: unknown; }; facing: { name: string; text: string; } | null; lastFailure: unknown; sampledAt?: number; sampleStale?: boolean; [key: string]: unknown; }) | { error: string; [key: string]: unknown; })>;
+export type StateUpdatePayload = Record<string, (({ name: string; gameplay: { position: { x: number; y: number; z: number; }; dimension: string; gamemode: string; health: number; hunger: number; biome: string; weather: string; timeOfDay: number; timeLabel: string; }; action: { current: string; kind: string; isIdle: boolean; }; surroundings: { below: string; legs: string; head: string; firstBlockAboveHead?: string; }; inventory: { counts: Record<string, number>; stacksUsed: number; totalSlots: number; equipment: { helmet: string | null; chestplate: string | null; leggings: string | null; boots: string | null; mainHand: string | null; }; }; nearby: { humanPlayers: string[]; botPlayers: string[]; entityTypes: string[]; }; modes?: { summary: string; }; facing: { name: string; text: string; } | null; lastFailure: unknown; sampledAt?: number; sampleStale?: boolean; }) | { error: string; })>;
 
 /** object — closed */
 export type TerrainBBox = { x0: number; x1: number; z0: number; z1: number; y0: number; y1: number; };
@@ -35,16 +35,16 @@ export type TerrainBBox = { x0: number; x1: number; z0: number; z1: number; y0: 
 export type TerrainFailPoint = { x: number; y: number; z: number; hits: number; };
 
 /** object — loose */
-export type TerrainFailure = { ok: false; reason: string; code?: string; [key: string]: unknown; };
+export type TerrainFailure = { ok: false; reason: string; code?: string; };
 
 /** object — loose */
-export type TerrainRequest = { mode?: "around" | "full"; radius?: number; lod?: number; [key: string]: unknown; };
+export type TerrainRequest = { mode?: "around" | "full"; radius?: number; lod?: number; };
 
 /** any */
-export type TerrainResponse = ({ ok: true; mode: "around" | "full"; lod: number; lodEscalated?: boolean; bbox: { x0: number; x1: number; z0: number; z1: number; y0: number; y1: number; }; origin: [number, number, number]; dtype: "int16" | "int32"; count: number; pos: string; types: string; fails?: { x: number; y: number; z: number; hits: number; }[]; ms?: number; [key: string]: unknown; }) | { ok: false; reason: string; code?: string; [key: string]: unknown; };
+export type TerrainResponse = ({ ok: true; mode: "around" | "full"; lod: number; lodEscalated?: boolean; bbox: { x0: number; x1: number; z0: number; z1: number; y0: number; y1: number; }; origin: [number, number, number]; dtype: "int16" | "int32"; count: number; pos: string; types: string; fails?: { x: number; y: number; z: number; hits: number; }[]; ms?: number; }) | { ok: false; reason: string; code?: string; };
 
 /** object — loose */
-export type TerrainSuccess = { ok: true; mode: "around" | "full"; lod: number; lodEscalated?: boolean; bbox: { x0: number; x1: number; z0: number; z1: number; y0: number; y1: number; }; origin: [number, number, number]; dtype: "int16" | "int32"; count: number; pos: string; types: string; fails?: { x: number; y: number; z: number; hits: number; }[]; ms?: number; [key: string]: unknown; };
+export type TerrainSuccess = { ok: true; mode: "around" | "full"; lod: number; lodEscalated?: boolean; bbox: { x0: number; x1: number; z0: number; z1: number; y0: number; y1: number; }; origin: [number, number, number]; dtype: "int16" | "int32"; count: number; pos: string; types: string; fails?: { x: number; y: number; z: number; hits: number; }[]; ms?: number; };
 
 /** object — closed */
 export type Vec3 = { x: number; y: number; z: number; };

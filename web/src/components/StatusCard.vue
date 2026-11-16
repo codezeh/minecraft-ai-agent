@@ -30,7 +30,21 @@ const lastFailure = computed(() => {
   const f = s.value?.lastFailure
   if (!f) return ''
   if (typeof f === 'string') return f
-  return f.message || f.code || JSON.stringify(f).slice(0, 120)
+  /**
+   * ★ P0-web：`lastFailure` 在契约里是 `unknown`（服务端只保证"是个值"，形状由各自失败态决定）。
+   *   原来这里直接 `f.message || f.code` —— 那是手抄类型 `lastFailure?: any` 才编得过的写法。
+   *   现在用 `in` 收窄逐字段确认，**不写 `as`/`any`**：断言只会把"不知道形状"变成"看起来知道"。
+   */
+  if (typeof f === 'object' && f !== null) {
+    const msg = 'message' in f ? f.message : undefined
+    if (typeof msg === 'string' && msg) return msg
+    const code = 'code' in f ? f.code : undefined
+    if (typeof code === 'string' && code) return code
+    const text = JSON.stringify(f)
+    if (text) return text.slice(0, 120)
+    return ''
+  }
+  return String(f)
 })
 
 function fmt(v: any) { return v === undefined || v === null || v === '' ? '-' : v }

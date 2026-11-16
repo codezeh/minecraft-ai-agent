@@ -1,6 +1,29 @@
-// 与后端 socket 契约对应的类型。手抄，不把后端 TS 化。
-// 来源：src/agent/library/full_state.js、mindserver.js、terrain3d.js
+/**
+ * `web/src/api/types.ts` —— **薄扩展层**（P0-web），不是契约。
+ *
+ * 契约只有一份：`mindcraft/src/api/*.js` 里的 zod schema（运行时**真**在校验）。
+ * 类型是它的投影，由 `mindcraft/tools/gen_api_types.mjs` 生成到 `./types.gen.ts`（勿手改）。
+ * 因此本文件只剩两类东西：
+ *   ① 把**生成类型转出去** —— 下游继续 `from '../api/types'`，不必知道生成物叫什么；
+ *   ② 生成器**表达不了**的少量扩展 —— 每一处都写清了「为什么不是生成的」。
+ *
+ * ★ 纪律（WEB-01 的病根）：不许在这里补一个"跟服务端长得一样"的 interface。
+ *   手抄类型永远不报错 —— 服务端多给/少给一个字段，只有到运行时才炸，那正是这条链要根治的东西。
+ *   门禁：`cd mindcraft && node tools/gen_api_types.mjs --check`（漂移 ⇒ exit 1）。
+ */
 
+// ① 生成类型：单一真源，整份转出。
+//    用 `export type *` 而不是逐个列名字：以后 schema 加一条 → 重新生成即可，
+//    不该再回来维护这个文件（手写清单就是下一份"手抄同步"债）。
+export type * from './types.gen'
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ② 扩展 A：契约缺口 —— 服务端**有**这个形状，但还没登记进 `SCHEMAS`，生成器看不到。
+//    这一段是**待补契约的债**（不是前端自己编的字段）；登记之后整段删除。
+//    契约缺口登记见 `docs/arch/p0-contract.md` §6.3。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** `agents-status` 的条目。**为什么不是生成的**：该事件尚未登记进 `src/api/index.js` 的 `EVENT_SCHEMAS`（§6.3-2）。 */
 export interface AgentInfo {
   name: string
   in_game: boolean
@@ -8,86 +31,16 @@ export interface AgentInfo {
   socket_connected: boolean
 }
 
-export interface Vec3 { x: number; y: number; z: number }
+/* 存档只读视图（t3）。来源：`board_server.js`（team:list / team:chest-list / inventory:snapshot /
+ * inventory:ledger）、`board_store.js`（teamRowToObj）、`board_inventory.js`（reservation/ledger 行）、
+ * `mindserver.js`（federation-status）。
+ * **为什么这一组都不是生成的**：`board.js` 的 schema 还没进 `SCHEMAS`（§6.3-4）。★ 这些事件只有字段投影，
+ * 没有 token/hash（服务端已白名单拷贝，见 wiring-control.md §8）。 */
 
-export interface FullState {
-  name: string
-  gameplay: {
-    position: Vec3
-    dimension: string
-    gamemode: string
-    health: number
-    hunger: number
-    biome: string
-    weather: string
-    timeOfDay: number
-    timeLabel: string
-  }
-  action: { current: string; kind: string; isIdle: boolean }
-  surroundings: { below: string; legs: string; head: string; firstBlockAboveHead?: string }
-  inventory: {
-    counts: Record<string, number>
-    stacksUsed: number
-    totalSlots: number
-    equipment: {
-      helmet: string | null
-      chestplate: string | null
-      leggings: string | null
-      boots: string | null
-      mainHand: string | null
-    }
-  }
-  nearby: { humanPlayers: string[]; botPlayers: string[]; entityTypes: string[] }
-  modes?: { summary: string }
-  facing?: { name: string; text: string } | null
-  lastFailure?: any
-}
+/** 队伍成员（`listTeams` 的 members[]；avatar_id 是 bot 名）。为什么不是生成的：同上（board 域未登记）。 */
+export interface TeamMemberRow { avatar_id: string; role: string; joined_at: number }
 
-// request-terrain → terrain3d.boxSurfaces 的打包结果。
-// pos 是 base64 的 Int16Array（每面 3 个：x,y,z 相对 origin），types 是 base64 的 Uint8Array。
-export interface TerrainResult {
-  ok: boolean
-  reason?: string
-  bbox?: { x0: number; x1: number; z0: number; z1: number; y0: number; y1: number }
-  origin?: [number, number, number]
-  dtype?: 'int16' | 'int32'
-  count?: number
-  pos?: string
-  types?: string
-  fails?: { x: number; y: number; z: number; hits: number }[]
-  lod?: number
-  mode?: 'around' | 'full'
-  ms?: number
-}
-
-// 方块类型码（terrain3d.js:27 的 T）
-export const T = {
-  SOLID: 0,
-  WATER: 1,
-  LAVA: 2,
-  BUILT: 3,
-  LEAVES: 4,
-  CLIMBABLE: 5,
-  SUBMERGED: 6,
-} as const
-
-// ══════════════════════════════════════════════════════════════════════════
-// t3：存档只读视图的契约（**手抄自服务端实现**，不是猜的）
-//
-// 来源：`board_server.js` 的 team:list / team:chest-list / inventory:snapshot /
-// inventory:ledger，`board_store.js` 的 teamRowToObj，`board_inventory.js` 的
-// reservationRowToObj / ledgerRowToObj，`mindserver.js` 的 federation-status。
-// ★ 这些事件**只有字段投影，没有 token/hash**（服务端已白名单拷贝，见 wiring-control.md §8）。
-// ══════════════════════════════════════════════════════════════════════════
-
-/** 队伍成员（board_store.listTeams 的 members[]；avatar_id 是 bot 名）。 */
-export interface TeamMemberRow {
-  avatar_id: string
-  role: string
-  joined_at: number
-}
-
-/** 一支队伍（board_store.teamRowToObj + members + chests 计数）。 */
+/** 一支队伍（`teamRowToObj` + members + chests 计数）。为什么不是生成的：board 域未登记。 */
 export interface TeamRow {
   id: string
   world_id: string
@@ -99,24 +52,13 @@ export interface TeamRow {
   chests: number
 }
 
-/** 共享仓坐标（team:chest-list 的 chests[]）。 */
-export interface TeamChestRow {
-  x: number
-  y: number
-  z: number
-  added_by: string | null
-  added_at: number
-}
+/** 共享仓坐标（team:chest-list 的 chests[]）。为什么不是生成的：board 域未登记。 */
+export interface TeamChestRow { x: number; y: number; z: number; added_by: string | null; added_at: number }
 
-/** 库存快照的物品行（known - reserved = available，服务端算好的）。 */
-export interface StockItemRow {
-  item: string
-  known: number
-  reserved: number
-  available: number
-}
+/** 库存快照的物品行（known - reserved = available，服务端算好的）。为什么不是生成的：board 域未登记。 */
+export interface StockItemRow { item: string; known: number; reserved: number; available: number }
 
-/** 容器缓存行（dirty=true 表示"取用结果不确定，别拿它当账"）。 */
+/** 容器缓存行（dirty=true 表示"取用结果不确定，别拿它当账"）。为什么不是生成的：board 域未登记。 */
 export interface StockContainerRow {
   x: number
   y: number
@@ -126,7 +68,7 @@ export interface StockContainerRow {
   dirty: boolean
 }
 
-/** 预占券（status: held / consumed / released / void）。 */
+/** 预占券（status: held / consumed / released / void）。为什么不是生成的：board 域未登记。 */
 export interface ReservationRow {
   id: string
   world_id: string
@@ -140,7 +82,7 @@ export interface ReservationRow {
   closed_at: number | null
 }
 
-/** 账本行（reason: take / release / reconcile；reconcile 的 delta 就是**对账差异**）。 */
+/** 账本行（reason: take / release / reconcile；reconcile 的 delta 就是**对账差异**）。为什么不是生成的：board 域未登记。 */
 export interface LedgerRow {
   id: string
   world_id: string
@@ -151,7 +93,7 @@ export interface LedgerRow {
   at: number
 }
 
-/** 联邦访问凭证（federation-status.grants[] —— 白名单 10 字段，**没有 token/token_sha256**）。 */
+/** 联邦访问凭证（federation-status.grants[]）。为什么不是生成的：federation-status 未登记进 SCHEMAS。 */
 export interface VisitGrantRow {
   grantId: string
   hostId?: string
@@ -165,7 +107,7 @@ export interface VisitGrantRow {
   note?: string | null
 }
 
-/** 已知对端（**没有公钥**，只有 id/地址/首末见面/名片序号）。 */
+/** 已知对端（**没有公钥**，只有 id/地址/首末见面/名片序号）。为什么不是生成的：federation-status 未登记。 */
 export interface KnownPeerRow {
   peerId: string
   lastAddr: string | null
@@ -174,13 +116,10 @@ export interface KnownPeerRow {
   cardSeq: number
 }
 
-/** 白名单对端（只 peerId/addedAt/note）。 */
-export interface AllowedPeerRow {
-  peerId: string
-  addedAt: number
-  note: string | null
-}
+/** 白名单对端（只 peerId/addedAt/note）。为什么不是生成的：federation-status 未登记。 */
+export interface AllowedPeerRow { peerId: string; addedAt: number; note: string | null }
 
+/** `federation-status` 的回执。为什么不是生成的：该事件未登记进 SCHEMAS。 */
 export interface FederationStatusResult {
   ok: boolean
   reason?: string
@@ -191,27 +130,42 @@ export interface FederationStatusResult {
   visitorWired?: boolean
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// ③ 扩展 B：**前端自己的字段** —— 生成器永远不会产出它（服务端不发）。
+// ─────────────────────────────────────────────────────────────────────────────
+
 /**
- * `_global` events 的只读行（global_store.rowToEvent 的形状）。
+ * `_global` events 的只读行（`global_store.rowToEvent` 的形状 + 一个客户端派生字段）。
  *
- * ★ 目前**没有任何 socket 事件**返回它（服务端未接，见 docs/audit-r6/fixes4/wiring-web.md §5）；
- * 面板按约定形状实现，服务端接上 `events:since` 即点亮。
+ * **为什么不是生成的**：`events:since` 服务端还没有接（见 docs/audit-r6/fixes4/wiring-web.md §5），
+ * 面板按约定形状先实现；接上那天整段换成生成类型 —— 除了下面那个 `payloadText`（客户端才有）。
  */
 export interface GlobalEventRow {
   id: string
   worldId: string | null
   avatarId: string | null
   kind: string
-  payload: any
+  /** 为什么是 `unknown` 而不是 `any`：服务端只保证"是个值"，形状由各自 kind 决定；
+   *  取用方必须先收窄（`payloadText()` 是唯一入口，它还会过 `redactPayload`）。 */
+  payload: unknown
   at: number
   /**
-   * ★ WEB-07：`payloadText(payload)` 的**客户端预计算**结果（不是服务端字段）。
+   * ★ WEB-07：`payloadText(payload)` 的**客户端预计算**结果，**不是服务端字段**
+   *   （所以在生成类型里永远不会有它 —— 这属于"扩展 B"而不是"缺口"）。
    *   原来模板每行每帧算两遍（`title` 与文本各一次），几千行时是纯浪费；
    *   现在在 `normalizeGlobalEventRow` 里算一次并挂在这里（仍先过 `redactPayload`）。
    */
   payloadText?: string
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// ④ 扩展 C：UI 专用常量 —— 不是契约，生成器只 emit 类型，不会 emit 值。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * 方块类型码 → 中文名/颜色（码值来自 `terrain3d.js:27` 的 `T` 表，名字/配色是**前端的**）。
+ * 为什么不是生成的：这是渲染展示表，服务端不定义"该显示成什么颜色"；码值本身已在 `TerrainSuccess.types` 里。
+ */
 export const TYPE_META: Record<number, { name: string; color: string }> = {
   0: { name: '实心', color: '#5c8a4a' },
   1: { name: '水面', color: '#2f6dd0' },

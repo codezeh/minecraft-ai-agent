@@ -1,7 +1,7 @@
 import { reactive, computed, watch } from 'vue'
 import { socket, request, connect, emitControl, emitControlWithId, makeRequestId, isOnline, pauseReconnect } from '../api/socket'
 import { humanizeControl } from '../api/humanize'
-import type { AgentInfo, FullState, TerrainResult } from '../api/types'
+import type { AgentInfo, FullState, TerrainResponse } from '../api/types'
 import { clock, acquireClock } from './clock'
 import {
   STALE_AFTER_MS, ingestStatePacket, stateAgeMsOf, stateStaleOf, freshnessUnknown,
@@ -80,7 +80,7 @@ export const store = reactive({
   actionError: {} as Record<string, string>,
   /** #66：握手 token 失效（不再无脑重连）。 */
   authFailed: false,
-  terrainCache: {} as Record<string, TerrainResult>,
+  terrainCache: {} as Record<string, TerrainResponse>,
   terrainLoading: false,
   /**
    * ★ WEB-03（中）：**只有 `setError()` 能写错误**。
@@ -748,7 +748,7 @@ export async function refreshTerrain(opts: {
   mode?: 'around' | 'full'
   radius?: number
   lod?: number
-} = {}): Promise<TerrainResult | null> {
+} = {}): Promise<TerrainResponse | null> {
   const a = currentAgent.value
   if (!a) return null
   /**
@@ -774,7 +774,7 @@ export async function refreshTerrain(opts: {
   store.terrainLoading = true
   let settled = false
   try {
-    const res = await new Promise<TerrainResult>((resolve) => {
+    const res = await new Promise<TerrainResponse>((resolve) => {
       const timer = setTimeout(() => {
         // ★ WEB-04：超时即 settled —— 之后到达的 ack 一律丢弃（不再写缓存）
         settled = true
@@ -784,7 +784,7 @@ export async function refreshTerrain(opts: {
         'request-terrain',
         owner,
         { mode: opts.mode || 'around', radius: opts.radius ?? 48, lod: opts.lod ?? 2 },
-        (r: TerrainResult) => {
+        (r: TerrainResponse) => {
           if (settled) return // 迟到回执：这一代已经结束了
           settled = true
           clearTimeout(timer)

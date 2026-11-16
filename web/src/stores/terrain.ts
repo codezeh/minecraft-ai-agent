@@ -1,6 +1,6 @@
 import { reactive, computed, watch } from 'vue'
 import { store, currentAgent, refreshTerrain } from './agents'
-import type { TerrainResult } from '../api/types'
+import type { TerrainResponse } from '../api/types'
 
 export const terrain = reactive({
   // 视图选项
@@ -57,15 +57,17 @@ function dimensionOf(): string {
   // 维度来自 1Hz 全量状态里的 gameplay.dimension（拿不到就当未知维度）
   const a = currentAgent.value
   const st = a ? store.states[a.name] : null
-  return (st?.gameplay as any)?.dimension ?? 'unknown'
+  // ★ P0-web：原来这里是 `(st?.gameplay as any)?.dimension` —— `as any` 只是为了绕开手抄类型的宽松。
+  //   现在 `gameplay.dimension` 由契约生成（`string`），容错靠可选链，不再需要类型断言。
+  return st?.gameplay?.dimension ?? 'unknown'
 }
 
-// ★ F-WEB-102（批次1，2026-11-06）：参数类型放宽为 `TerrainResult | null`。
-//   依据：`refreshTerrain()` 的声明返回就是 `Promise<TerrainResult | null>`（agents.ts，无 agent 时 `return null`），
+// ★ F-WEB-102（批次1，2026-11-06）：参数类型放宽为 `TerrainResponse | null`。
+//   依据：`refreshTerrain()` 的声明返回就是 `Promise<TerrainResponse | null>`（agents.ts，无 agent 时 `return null`），
 //   而本函数本来就在用 `!res?.ok` 处理 null —— 运行时语义早就容许 null，只是签名写窄了。
 //   ★ WEB-007（批次2）：再增加可选的 `expected`，用于丢弃"属于别人/别的维度/过期"的响应。
 export function decodeTerrain(
-  res: TerrainResult | null,
+  res: TerrainResponse | null,
   expected?: { owner: string; dimension: string; seq: number },
 ) {
   // ★ 归属校验：迟到的响应不许覆盖当前视图
@@ -85,17 +87,31 @@ export function decodeTerrain(
       return null
     }
   }
-  if (!res?.ok || !res.origin || !res.pos || !res.types) {
+  // ★ P0-web：`res.reason` 在生成类型里**只存在于 `ok:false` 分支**（判别联合），
+  //   原来写 `res?.reason` 是靠"所有字段都可选"的手抄宽类型蒙过去的 —— 这里显式判别。
+  if (!res || !res.ok) {
     // ★ 数据无效时**连旧网格一起清掉**，否则画面上留着上一张地图，看起来像"加载成功了"
     terrain.decoded = null
     terrain.owner = ''
     terrain.dimension = ''
-    terrain.stats = res?.reason || '无数据'
+    terrain.stats = (res && !res.ok ? res.reason : '') || '无数据'
+    return null
+  }
+  // 类型上 `ok:true` 已保证 origin/pos/types 存在，运行时仍再挡一次：
+  //   契约是"服务端照做"的承诺，不是保证；缺字段时给可见错误，而不是让 Int32Array 抛 RangeError。
+  //   ★ 注意：这层判断在生成类型下是"恒假"的一支，**故意保留** —— 它挡的是服务端漂移，
+  //     而不是类型问题；删掉它等于用类型系统替代运行时校验（WEB-01 的同型错误）。
+  if (!res.origin || !res.pos || !res.types) {
+    terrain.decoded = null
+    terrain.owner = ''
+    terrain.dimension = ''
+    terrain.stats = '地形应答缺 origin/pos/types（契约漂移）'
     return null
   }
   const [ox, oy, oz] = res.origin
   // W15：契约漂移时给出可见错误，而不是让 new Int32Array 抛 RangeError（旧图留在屏幕上）
-  const dtype = (res as any).dtype === 'int32' ? 4 : 2
+  // ★ P0-web：`dtype` 现在由契约生成（`'int16' | 'int32'`），不再是 `(res as any).dtype`。
+  const dtype = res.dtype === 'int32' ? 4 : 2
   const posBytes = b64ToBytes(res.pos)
   const typesBytes = b64ToBytes(res.types)
   if (posBytes.byteLength % (dtype * 3) !== 0) {
@@ -110,7 +126,7 @@ export function decodeTerrain(
   }
   // 后端按坐标跨度选宽度：跨度 < 32760 用 int16，否则 int32
   const i16 =
-    (res as any).dtype === 'int32'
+    res.dtype === 'int32'
       ? new Int32Array(posBytes.buffer, posBytes.byteOffset, posBytes.byteLength / 4)
       : new Int16Array(posBytes.buffer, posBytes.byteOffset, posBytes.byteLength / 2)
   /**
