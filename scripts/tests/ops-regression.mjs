@@ -265,7 +265,11 @@ check('R6#54 提供 S4U 登录类型', /S4U/.test(taskSrc))
 const hardenSrc = readSrc('scripts/harden-credentials-acl.ps1')
 check('R6#55 ACL 覆盖人设文件', /profiles\\\*\.json/.test(hardenSrc))
 check('R6#55 ACL 覆盖 vault 与 config', /vault\\\*/.test(hardenSrc) && /config\\\*\.json/.test(hardenSrc))
-check('R6#55 start-panel 前置检查接进 ACL 体检', /harden-credentials-acl\.ps1/.test(startSrc))
+// ★ r12（2026-11-16，用户决策）：契约**反向**变更 —— 启动路径不再引用 ACL 体检脚本。
+//   这不是"让测试变绿"，是"决策变了，契约跟着变"：start-panel 是每天点一下的地方，
+//   不该承担机器安全基线；ACL 体检脚本降级为可选人工工具（见 docs/audit-r11/fix-acl.md）。
+check('r12 start-panel 不再引用 ACL 体检脚本（启动路径零门禁）',
+  !/harden-credentials-acl\.ps1/.test(startSrc))
 
 const e2eSrc = readSrc('scripts/e2e.ps1')
 check('R6#53 e2e 预检三个端口', /\$MC_PORT, \$RCON_PORT, \$MS_PORT/.test(e2eSrc))
@@ -774,12 +778,29 @@ ConvertTo-Json -InputObject $out -Depth 8 -Compress
     /Read-RconBinding -PropertiesPath/.test(sp) && /Resolve-RconExposureGate -Enabled/.test(sp))
   check('R7-1 start-panel 把自检退出码与 Facts 一起喂给判据',
     /-VerifyExitCode \$rconVerifyExit/.test(sp) && /BindingKnown/.test(sp))
-  check('R7-1 start-panel 门禁 block 时 exit 1（不是 Write-Warn2 后继续）',
-    /Resolve-RconExposureGate[\s\S]{0,3000}?exit 1/.test(sp))
-  check('R7-1 start-panel 缺判据库时 Write-Bad + exit 1（仿 panel_guard 风格）',
-    /缺少 RCON 判据库/.test(sp) && /exit 1/.test(sp))
-  check('R7-1 有显式逃生门 -AllowUnprotectedRcon（默认不放行）',
-    /\[switch\]\$AllowUnprotectedRcon/.test(sp) && /\[风险\]/.test(sp))
+  // ★ r12（2026-11-16，用户决策）：RCON 由 fail closed **降级为只报告**。
+  //   判据库（lib/rcon_exposure.ps1）不变 —— 它仍然返回 block，变的是 start-panel 的反应。
+  //   用户的判断：发现问题成本低，把问题变成用户负担成本高；启动路径上不该有安全门禁。
+  // 精确到"RCON 段自身"：从判据调用切到下一个分隔段，段内不得出现 exit 1。
+  // （旧写法用 4000 字符窗口，会把后面构建段的 exit 1 圈进来，属于断言写得不精确。）
+  const rconSeg = (() => {
+    const a = sp.indexOf('$rconGate = Resolve-RconExposureGate')
+    if (a < 0) return ''
+    const b = sp.indexOf('# ---------- 0)', a)
+    return sp.slice(a, b < 0 ? sp.length : b)
+  })()
+  check('r12 start-panel 的 RCON 段不再 exit 1（只报告，不阻断启动）',
+    rconSeg.length > 0 && !/exit 1/.test(rconSeg),
+    `→ 段长=${rconSeg.length} 含 exit 1=${/exit 1/.test(rconSeg)}`)
+  check('r12 start-panel 不再有 -AllowUnprotectedRcon 逃生门（没有门就不需要逃生门）',
+    !/\[switch\]\$AllowUnprotectedRcon/.test(sp))
+  check('r12 start-panel 缺判据库时只警告、不 exit（缺个提示不该拦住启动）',
+    /缺少 RCON 判据库/.test(sp) && !/缺少 RCON 判据库[\s\S]{0,200}?exit 1/.test(sp))
+  check('R7-1 start-panel 仍保留判据接线（判据库不变，只是不再据此拦人）',
+    /rcon_exposure\.ps1/.test(sp) && /Read-RconBinding -PropertiesPath/.test(sp) &&
+    /Resolve-RconExposureGate -Enabled/.test(sp) && /-VerifyExitCode \$rconVerifyExit/.test(sp))
+  check('r12 start-panel 的 RCON 报告行点明"局域网可爆破口令"并指向 deny-rcon 脚本',
+    /爆破.*rcon\.password|rcon\.password.*爆破/.test(sp) && /deny-rcon-25575-in\.ps1/.test(sp))
   check('R7-1 自检脚本缺失 ⇒ 按"无法判定"处理（不当已保护、不静默跳过）',
     /找不到 RCON 自检脚本/.test(sp) && /rconVerifyExit = -1/.test(sp))
 
@@ -869,37 +890,32 @@ ConvertTo-Json -InputObject $out -Depth 8 -Compress
 
     const rb = runPanel([])
     const outB = strip(rb.stdout) + strip(rb.stderr)
-    // 注意：只看 status===1 不够 —— 临时仓库根没有 release.ps1，就算门禁退化成
-    // "警告后继续"，脚本也会在那一步以 1 退出（变异试验已证实）。所以要求
-    // 「exit 1 **且** 没走到 [0/4]」：退化后输出里必然出现 [0/4]，这条立刻变红。
-    check('R7-1 [行为] 门禁 block ⇒ 真跑 start-panel -DryRun 在门禁处终止（exit 1 且没继续往下走）',
-      rb.status === 1 && !outB.includes('[0/4]'),
-      `→ status=${rb.status} 含[0/4]=${outB.includes('[0/4]')} 首行=${(outB.split(/\r?\n/).find(Boolean) || '').slice(0, 60)}`)
-    check('R7-1 [行为] 门禁分支自己声明"演练同样以 exit 1 结束"（不是别的段失败导致的 1）',
-      outB.includes('因此演练同样以 exit 1 结束'), `→ ${outB.includes('因此演练同样以 exit 1 结束')}`)
-    check('R7-1 [行为] 阻塞时打印"拒绝启动"而不是只警告',
-      outB.includes('拒绝启动'), `→ ${outB.includes('拒绝启动')}`)
-    check('R7-1 [行为] 自检脚本缺失被当成"无法判定"（-1），不静默当成已保护',
-      /自检退出码：-1/.test(outB) && outB.includes('找不到 RCON 自检脚本'),
-      `→ ${(outB.split(/\r?\n/).find(l => l.includes('自检退出码')) || '').trim().slice(0, 120)}`)
-    check('R7-1 [行为] 阻塞发生在任何 spawn 之前（没走到 [0/4] 构建段）',
-      !outB.includes('[0/4]'), `→ 含[0/4]=${outB.includes('[0/4]')}`)
+    // ★ r12（2026-11-16，用户决策）：契约**反向** —— RCON 未验证时不再拦人。
+    //   这个模板刻意不放 deny-rcon 脚本 ⇒ VerifyExitCode=-1 ⇒ 判据必然 block；
+    //   旧契约是"在门禁处 exit 1、且不能到 [0/4]"，新契约是"打印警告、继续到 [0/4]"。
+    //   模板里没有 release.ps1，所以它会停在构建段（exit 1），**这正说明它越过了 RCON 段**。
+    check('r12 [行为] RCON 未验证 ⇒ 不阻断，继续到 [0/4] 构建段',
+      outB.includes('[0/4]'),
+      `→ status=${rb.status} 含[0/4]=${outB.includes('[0/4]')}`)
+    check('r12 [行为] RCON 未验证 ⇒ 打印一行提示（不是"拒绝启动"）',
+      outB.includes('[提示] RCON 暴露') && !outB.includes('拒绝启动'),
+      `→ 提示=${outB.includes('[提示] RCON 暴露')} 拒绝启动=${outB.includes('拒绝启动')}`)
+    check('r12 [行为] 提示里点明 25575 在 0.0.0.0 会被爆破、并指向 deny-rcon 脚本',
+      /0\.0\.0\.0/.test(outB) && /爆破/.test(outB) && /deny-rcon-25575-in\.ps1/.test(outB),
+      `→ 0.0.0.0=${/0\.0\.0\.0/.test(outB)} 爆破=${/爆破/.test(outB)} 脚本=${/deny-rcon-25575-in\.ps1/.test(outB)}`)
+    check('r12 [行为] 自检脚本缺失被当成"无法判定"（-1），不静默当成已保护',
+      outB.includes('找不到 RCON 自检脚本'),
+      `→ ${(outB.split(/\r?\n/).find(l => l.includes('找不到 RCON 自检脚本')) || '').trim().slice(0, 120)}`)
+    check('r12 [行为] 不再有逃生门参数（带 -AllowUnprotectedRcon 会被 PowerShell 拒绝）',
+      (() => {
+        const r = runPanel(['-AllowUnprotectedRcon'])
+        const o = strip(r.stdout) + strip(r.stderr)
+        return r.status !== 0 || /\[风险\]/.test(o) === false
+      })(),
+      '→ 传旧参数不应再出现"已生效"的风险声明')
     check('R7-1 [行为] 运行时真的用 MC_NODE_EXE 覆盖路径并打印版本+来源',
       outB.includes('来源=MC_NODE_EXE') && /版本=v?\d+\.\d+\.\d+/.test(outB),
       `→ ${(outB.split(/\r?\n/).find(l => l.includes('版本=')) || '').trim().slice(0, 160)}`)
-
-    // 逃生门：显式 -AllowUnprotectedRcon ⇒ 打印红字风险声明并继续（不是"默认也能继续"）
-    const ra = runPanel(['-AllowUnprotectedRcon'])
-    const outA = strip(ra.stdout) + strip(ra.stderr)
-    check('R7-1 [行为] 逃生门 -AllowUnprotectedRcon 打印风险声明',
-      outA.includes('[风险] -AllowUnprotectedRcon 已生效'),
-      `→ ${outA.includes('[风险] -AllowUnprotectedRcon 已生效')}`)
-    check('R7-1 [行为] 逃生门放行后确实继续往下走（走到了 [0/4] 构建段）',
-      outA.includes('[0/4]'),
-      `→ 含[0/4]=${outA.includes('[0/4]')} status=${ra.status}`)
-    check('R7-1 [行为] 风险声明写清"仍监听 0.0.0.0:25575 / 不加密 / 只拦防火墙栈流量"',
-      /0\.0\.0\.0:25575/.test(outA) && /不加密/.test(outA),
-      `→ 0.0.0.0=${/0\.0\.0\.0:25575/.test(outA)} 不加密=${/不加密/.test(outA)}`)
 
     fs.rmSync(tpl, { recursive: true, force: true })
   }

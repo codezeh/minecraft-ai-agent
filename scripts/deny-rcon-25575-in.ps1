@@ -386,7 +386,8 @@ if ($effAfter.Code -eq 0) {
     Write-Host '         修法：打开被关掉的那一类防火墙（需要管理员），例如：' -ForegroundColor Yellow
     Write-Host '               Set-NetFirewallProfile -Profile <上面列出的类别> -Enabled True' -ForegroundColor Yellow
     Write-Host '         然后重跑自检：scripts\deny-rcon-25575-in.ps1 -Verify' -ForegroundColor Yellow
-    Write-Host '         说明：这种情况下 start-panel 的门禁会拒绝启动（判据是同一份）。' -ForegroundColor DarkGray
+    Write-Host '         说明：r13 起启动路径零门禁，这种情况不会拦住面板启动；' -ForegroundColor DarkGray
+    Write-Host '               但同网段可以暴破 rcon.password——拦防火墙或改 server-ip 才是真修法。' -ForegroundColor DarkGray
 }
 
 # ★ SEC-05：装完也把口令强度实测一遍（同一份判据，只读）。

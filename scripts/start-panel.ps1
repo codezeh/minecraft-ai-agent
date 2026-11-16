@@ -16,13 +16,11 @@
 #       $env:MC_PANEL_NO_SPAWN='1'; .\启动面板.bat
 
 param(
-    [switch]$DryRun,
-    # ★ R7 第 1 项：显式逃生门。默认**不放行** —— 门禁结论为 block 时脚本 exit 1；
-    #   只有显式带上本参数，才会打印红字风险声明后继续（见下方「RCON 暴露」门禁段）。
-    [switch]$AllowUnprotectedRcon,
-    # ★ SEC-03/OPS-08：ACL 门禁的对称逃生门。与 -AllowUnprotectedRcon 同款语义：
-    #   默认不放行（体检非 0 一律 exit 1），只有显式带上才打印红字风险声明后继续。
-    [switch]$AllowUnprotectedAcl
+    [switch]$DryRun
+    # ★ r12（2026-11-16，用户决策）：**启动路径上没有任何安全门禁**。
+    #   因此两个"逃生门"开关（RCON 的、ACL 的）连同它们对应的严格模式一起删掉了 ——
+    #   没有门就不需要逃生门。ACL/RCON 的体检与收紧都是**可选的**人工动作，
+    #   不做也不影响本脚本启动（相关工具见 scripts\ 下同名脚本）。
 )
 
 # 演练判定：参数优先，其次环境变量（任一成立即演练）
@@ -67,6 +65,9 @@ function Wait-EnterIfInteractive {
 }
 
 $root  = Split-Path -Parent $PSScriptRoot
+# ★ r12：门禁的"定点修法"提示里要写出**当前账户**（icacls 的 /grant:r 要用它），
+#   所以必须在门禁段之前就有这个值（以前只在文件末尾的 token 段里算）。
+$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 # ★ R7 第 5 项：这行原来是 $node = 'D:\Node\node.exe' —— 把一台开发机的路径硬编码进仓库，
 #   换机必挂，而且从不校验版本。现在 Node 由 scripts/lib/node_toolchain.ps1 解析
 #   （MC_NODE_EXE → PATH → .tools\node*\node.exe），并在环境检查段真的执行 node --version
@@ -277,174 +278,69 @@ if (-not (Test-Path (Join-Path $root 'server\server.jar'))) {
     exit 1
 }
 
-# ---------- 前置门禁：RCON 暴露（第 1 项：fail closed）----------
-# 事实（读代码 + 读配置得到，不是推测）：Paper 1.21.8 没有独立的 rcon 绑定参数，RCON 只能
-#   跟 server-ip 走；本机 server-ip 为空 ⇒ RCON 监听 0.0.0.0:25575 ⇒ 同网段任何机器都能连。
-#   唯一"不连带收窄 25565"的缓解是防火墙规则 deny-rcon-25575-in，而它**不入库、换机即失效**。
+# ---------- 前置自检：RCON 暴露（只报告，不阻断）----------
+# 事实：Paper 1.21.8 没有独立的 rcon 绑定参数，RCON 只能跟 server-ip 走。
+#   server-ip 为空 ⇒ RCON 监听 0.0.0.0:25575 ⇒ 同网段任何机器都能连。
 #
-# R6 #48 只做到"提示"：退出码 1/2 都只是 Write-Warn2 然后照常启动 —— 明知 25575 裸奔也起。
-# 现在改成**门禁**：判据在 scripts/lib/rcon_exposure.ps1（纯函数，可离线喂假事实测），
-# 这里只做 I/O：读 server.properties → 跑只读自检 → 交给判据 → 结论 block 就 exit 1。
+# ★ r12（2026-11-16，用户决策）：**启动路径上不再有任何安全门禁**。
+#   这里以前是 fail closed（判据不通过就 exit 1），后果是"想玩的人先去修机器/装防火墙规则"。
+#   判据本身没错（scripts/lib/rcon_exposure.ps1 是纯函数、可离线测），错的是**把它放在每天点一下的地方**。
+#   ⇒ 现在只报告：判据与输出保留，但永不阻断启动。
+#   正常情况下 server-ip=127.0.0.1（config/network.json 的 bind=localhost），本段是静默的。
 $rconLib = Join-Path $PSScriptRoot 'lib/rcon_exposure.ps1'
 if (-not (Test-Path -LiteralPath $rconLib)) {
-    Write-Bad "[错误] 缺少 RCON 判据库：$rconLib"
-    Write-Bad '        修法：从仓库重新检出 scripts/lib/rcon_exposure.ps1。'
-    exit 1
-}
-. $rconLib
-
-$rconProps = Join-Path $root 'server\server.properties'
-$rconBinding = Read-RconBinding -PropertiesPath $rconProps
-
-# 读不到文件时不许假装"RCON 没开"：Known=$false + Reason 会作为事实交给判据，
-# 判据只有在"防火墙也确认有效"时才肯放行（否则同样 block）。
-if (-not $rconBinding.Known -and $rconBinding.Reason) {
-    Write-Warn2 '[注意] 无法确认 RCON 绑定（不当作"已关闭"处理）：'
-    Write-Warn2 ('        ' + $rconBinding.Reason)
-}
-
-$rconDenyScript = Join-Path $PSScriptRoot 'deny-rcon-25575-in.ps1'
-$rconVerifyExit = -1          # -1 = 没跑/跑不起来 ⇒ 判据按"无法判定"处理（= block）
-if ($rconBinding.Enabled -and $rconBinding.BindAll) {
-    if (Test-Path -LiteralPath $rconDenyScript) {
-        & powershell -NoProfile -ExecutionPolicy Bypass -File $rconDenyScript -Verify | Out-Null
-        $rconVerifyExit = $LASTEXITCODE
-    } else {
-        # 自检脚本缺失 = "无法判定"，不是"已保护" ⇒ 交给判据 block，绝不静默跳过。
-        Write-Warn2 '[注意] 找不到 RCON 自检脚本，按"无法判定"处理（绝不当作已保护）：'
-        Write-Warn2 ('        ' + $rconDenyScript)
-        $rconVerifyExit = -1
-    }
-}
-
-$rconFacts = [ordered]@{
-    BindingKnown   = $rconBinding.Known
-    PropertiesPath = $rconProps
-    ActiveProfiles = @()
-}
-$rconGate = Resolve-RconExposureGate -Enabled $rconBinding.Enabled -BindAll $rconBinding.BindAll -VerifyExitCode $rconVerifyExit -Facts $rconFacts
-
-if ($rconGate.Action -eq 'ok') {
-    # 放行的三种情形分开说清楚（判据库的 Reasons 是 ASCII，这里给中文归纳）。
-    if (-not $rconBinding.Known) {
-        Write-Ok 'RCON 门禁：读不到 server.properties，但防火墙规则已验证在当前网络下生效 —— 25575 被覆盖'
-    } elseif (-not $rconBinding.Enabled) {
-        Write-Ok 'RCON 门禁：enable-rcon 不是 true —— 25575 不监听，无需防火墙规则'
-    } elseif (-not $rconBinding.BindAll) {
-        Write-Ok ('RCON 门禁：server-ip 已收窄到具体网卡（端口 ' + $rconBinding.Port + '），不是 0.0.0.0，无需防火墙规则')
-    } else {
-        Write-Ok ('RCON 门禁：enable-rcon=true 且 server-ip 为空，但防火墙规则 deny-rcon-25575-in 已在当前网络下验证生效（端口 ' + $rconBinding.Port + '）')
-    }
+    # 判据库缺失只影响"能不能给出这条提示"，不该拦住启动。
+    Write-Warn2 "[注意] 缺少 RCON 判据库，本次跳过 RCON 提示：$rconLib"
 } else {
-    Write-Host ''
-    Write-Bad '[门禁] RCON 暴露未收敛 —— 拒绝启动（不把"没验证"当"已保护"）。'
-    Write-Bad ('        自检退出码：' + $rconVerifyExit + '（0 有效 / 1 规则缺失 / 2 形态错 / 3 当前网络下不生效 / 4 无法判定）')
-    foreach ($r in @($rconGate.Reasons)) { Write-Bad ('        · ' + $r) }
-    Write-Host ''
-    Write-Warn2 '        判据库给出的可行修法：'
-    foreach ($h in @($rconGate.Hints)) { Write-Warn2 ('        - ' + $h) }
+    . $rconLib
 
-    # 把自检脚本的原始输出直接打到控制台（不经管道捕获，中文才不会乱码）：
-    # 里面带着实际的 Profile / Enabled 值 —— 那正是排障要看的第一现场。
-    if (Test-Path -LiteralPath $rconDenyScript) {
-        Write-Warn2 '        下面是自检脚本的原始输出（含实际 Profile/Enabled 值）：'
-        & powershell -NoProfile -ExecutionPolicy Bypass -File $rconDenyScript -Verify
+    $rconProps = Join-Path $root 'server\server.properties'
+    $rconBinding = Read-RconBinding -PropertiesPath $rconProps
+
+    if (-not $rconBinding.Known -and $rconBinding.Reason) {
+        Write-Warn2 '[注意] 无法确认 RCON 绑定（不当作"已关闭"处理）：'
+        Write-Warn2 ('        ' + $rconBinding.Reason)
     }
 
-    if ($AllowUnprotectedRcon) {
-        Write-Host ''
-        Write-Host '  ============================================================' -ForegroundColor Red
-        Write-Host '  [风险] -AllowUnprotectedRcon 已生效：正在明确接受 RCON 暴露。' -ForegroundColor Red
-        Write-Host '         RCON 25575 仍可能从**其它入站路径**访问（同网段机器、手机热点、' -ForegroundColor Red
-        Write-Host '         路由器端口映射、VPN、以及任何绕开这条规则的网络配置）。' -ForegroundColor Red
-        Write-Host '         这条防火墙规则只拦走 Windows 防火墙栈的流量；它既不加密，也不改变' -ForegroundColor Red
-        Write-Host '         Paper 仍然 Listen 在 0.0.0.0:25575 的事实。仅在你**明确接受**该风险时使用。' -ForegroundColor Red
-        Write-Host '         正路：双击「收紧RCON.bat」重装规则后，不带本参数重跑。' -ForegroundColor Red
-        Write-Host '  ============================================================' -ForegroundColor Red
-        Write-Host ''
-    } else {
-        Write-Host ''
-        Write-Bad '        修法（任选其一，推荐第 1 条）：'
-        Write-Bad '          1) 双击仓库根的「收紧RCON.bat」重装一次防火墙规则（需要一次 UAC，幂等），然后重跑本脚本；'
-        Write-Bad '          2) 把 server\server.properties 的 enable-rcon 改成 false（代价：停止面板.bat 失去 RCON 优雅关服）；'
-        Write-Bad '          3) 明确接受风险时加参数 -AllowUnprotectedRcon（会打印红字风险声明后继续）。'
-        if ($dryRun) {
-            Write-Host ''
-            Write-Bad '        [DRYRUN] 这是门禁的真实结论（与是否 spawn 无关），因此演练同样以 exit 1 结束。'
+    $rconDenyScript = Join-Path $PSScriptRoot 'deny-rcon-25575-in.ps1'
+    $rconVerifyExit = -1          # -1 = 没跑/跑不起来 ⇒ 判据按"无法判定"处理
+    if ($rconBinding.Enabled -and $rconBinding.BindAll) {
+        if (Test-Path -LiteralPath $rconDenyScript) {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $rconDenyScript -Verify | Out-Null
+            $rconVerifyExit = $LASTEXITCODE
+        } else {
+            Write-Warn2 '[注意] 找不到 RCON 自检脚本，按"无法判定"处理：'
+            Write-Warn2 ('        ' + $rconDenyScript)
+            $rconVerifyExit = -1
         }
-        exit 1
     }
-}
 
-# ---------- 前置门禁：凭据/配置/提权目录的 ACL 覆盖面（R6 #55 → SEC-03 / OPS-08）----------
-# R6 #55 只做到"体检后提醒"，而且**只认退出码 3** —— 4（复验后仍有过宽 ACE）、5（加固把应用
-# 自己锁在外面）、1（体检根本没跑完/解析失败/未知）全部静默放过，于是"体检红→警告→照常启动"
-# 变成稳态。OPS-08 点名的就是它。现在与上面的 RCON 门禁同款 fail closed：
-#   · 非 0 一律阻断启动（exit 1），按退出码分类说明判据与修法；
-#   · 体检的**原始输出**直接回放到控制台（去掉原来的 `| Out-Null`：吞掉输出等于让用户
-#     在"起不来"的时候看不到为什么）；
-#   · 对称逃生门 -AllowUnprotectedAcl（默认不放行，行为与 -AllowUnprotectedRcon 一致）。
-$aclScript = Join-Path $PSScriptRoot 'harden-credentials-acl.ps1'
-Write-Host '--- 前置门禁：凭据/配置 ACL 体检（只读，不改 ACL）---' -ForegroundColor DarkCyan
-if (-not (Test-Path -LiteralPath $aclScript)) {
-    # 脚本缺失 = 无法体检。这里不阻断（缺文件属仓库完整性问题，另有检出/发布链负责），
-    # 但必须说清"这次没验证"，绝不静默当成"已收口"。
-    Write-Warn2 '[注意] 找不到 ACL 体检脚本，本次**没有**验证凭据/配置的收口状态：'
-    Write-Warn2 ('        ' + $aclScript)
-    Write-Warn2 '        修法：从仓库重新检出 scripts\harden-credentials-acl.ps1。'
-} else {
-    $aclCode = -1
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $aclScript
-    $aclCode = $LASTEXITCODE
-    if ($aclCode -eq 0) {
-        Write-Ok 'ACL 门禁：凭据/配置/提权目录都已收口（体检 exit 0）'
+    $rconFacts = [ordered]@{
+        BindingKnown   = $rconBinding.Known
+        PropertiesPath = $rconProps
+        ActiveProfiles = @()
+    }
+    $rconGate = Resolve-RconExposureGate -Enabled $rconBinding.Enabled -BindAll $rconBinding.BindAll -VerifyExitCode $rconVerifyExit -Facts $rconFacts
+
+    if ($rconGate.Action -eq 'ok') {
+        # 放行的几种情形分开说清楚（判据库的 Reasons 是 ASCII，这里给中文归纳）。
+        if (-not $rconBinding.Known) {
+            Write-Ok 'RCON：读不到 server.properties，但防火墙规则已验证在当前网络下生效 —— 25575 被覆盖'
+        } elseif (-not $rconBinding.Enabled) {
+            Write-Ok 'RCON：enable-rcon 不是 true —— 25575 不监听'
+        } elseif (-not $rconBinding.BindAll) {
+            Write-Ok ('RCON：server-ip 已收窄到具体网卡（端口 ' + $rconBinding.Port + '），不是 0.0.0.0')
+        } else {
+            Write-Ok ('RCON：server-ip 为空，但防火墙规则 deny-rcon-25575-in 已在当前网络下验证生效（端口 ' + $rconBinding.Port + '）')
+        }
     } else {
-        Write-Host ''
-        switch ($aclCode) {
-            3 {
-                Write-Bad '[门禁] 有凭据/配置仍对"本机其他账户"可读可写，或提权目录仍可写（体检 exit 3）。'
-                Write-Bad '        这一类里最危险的是 server\plugins 可写 —— 往里投一个 jar 就能以你的身份执行任意代码。'
-            }
-            4 {
-                Write-Bad '[门禁] 加固跑过但**没修干净**：复验后仍有过宽 ACE（体检 exit 4）。'
-            }
-            5 {
-                Write-Bad '[门禁] 加固把**应用自己**锁在外面了：当前账户丢了读或写权限（体检 exit 5）。'
-            }
-            1 {
-                Write-Bad '[门禁] ACL 体检**没能完成**（exit 1）：可读性未知，不能当作"已收口"。'
-                Write-Bad '        常见原因：脚本解析失败、PowerShell 版本不符、或 Get-Acl 抛异常。'
-            }
-            default {
-                Write-Bad ('[门禁] ACL 体检返回未知退出码 ' + $aclCode + '：同样按"未收口／无法判定"处理。')
-            }
-        }
-        Write-Bad '        上面是体检的原始输出 —— 它列出的每个目标就是本脚本认定需要收口的范围。'
-        Write-Host ''
-        Write-Warn2 '        修法：'
-        Write-Warn2 '          1) powershell -NoProfile -File scripts\harden-credentials-acl.ps1          # 先看清单与判据'
-        Write-Warn2 '          2) powershell -NoProfile -File scripts\harden-credentials-acl.ps1 -Apply   # 真的收口（由你本人执行）'
-        Write-Warn2 '          3) 之后**新增**的目标（新配置 / 新目录 / 每次重建的 token）都要重跑一次 -Apply'
-        Write-Warn2 '          4) 回滚必须两条都做（只做第一条会**更宽**）：'
-        Write-Warn2 '             icacls <目标> /inheritance:e'
-        Write-Warn2 '             icacls <目标> /remove:g "<当前账户>" "NT AUTHORITY\SYSTEM" "BUILTIN\Administrators" "NT AUTHORITY\Authenticated Users"'
-        Write-Warn2 '             或一条命令：powershell -NoProfile -File scripts\harden-credentials-acl.ps1 -Rollback'
-        if (-not $AllowUnprotectedAcl) {
-            Write-Host ''
-            Write-Bad '        拒绝启动：不把"没体检过 / 没修干净"当成"已收口"。'
-            if ($dryRun) {
-                Write-Bad '        [DRYRUN] 这是门禁的真实结论（与是否 spawn 无关），因此演练同样以 exit 1 结束。'
-            }
-            exit 1
-        }
-        Write-Host ''
-        Write-Host '  ============================================================' -ForegroundColor Red
-        Write-Host '  [风险] -AllowUnprotectedAcl 已生效：正在明确接受"凭据/配置/提权目录未收口"。' -ForegroundColor Red
-        Write-Host '         等于承认：同机的其他 Windows 账户可能读到控制台令牌 / API Key / RCON 口令，' -ForegroundColor Red
-        Write-Host '         也可能往 server\plugins 投 jar，从而以你的身份执行任意代码。仅供排障时短暂使用。' -ForegroundColor Red
-        Write-Host '         正路：跑一次 scripts\harden-credentials-acl.ps1 -Apply，再不带本参数重跑。' -ForegroundColor Red
-        Write-Host '  ============================================================' -ForegroundColor Red
-        Write-Host ''
+        # 只报告 + 指路，不阻断。注意措辞：这是"提示"，不是"你必须先做这个才能玩"。
+        Write-Warn2 '[提示] RCON 暴露：enable-rcon=true 且 server-ip 为空 ⇒ 25575 监听 0.0.0.0，'
+        Write-Warn2 '       同网段的人可以爆破 rcon.password（并且能直接发 RCON 指令）。仅提示，不影响启动。'
+        foreach ($r in @($rconGate.Reasons)) { Write-Warn2 ('       · ' + $r) }
+        Write-Warn2 '       想收紧就跑一次（需要管理员，幂等）：'
+        Write-Warn2 '         powershell -NoProfile -ExecutionPolicy Bypass -File scripts\deny-rcon-25575-in.ps1'
+        Write-Warn2 '       或者把 config/network.json 的 bind 保持 localhost（server-ip=127.0.0.1）—— 那就不会有这条提示。'
     }
 }
 
@@ -682,14 +578,14 @@ for ($i = 0; $i -lt 20 -and -not $tok; $i++) {
     }
     if (-not $tok) { Start-Sleep -Milliseconds 500 }
 }
-# ★ OPS-07：token 是**每次启动重建**的运行时产物 —— mindserver 用 writeFileSync 重新写它，
+# ★ OPS-07（保留）：token 是**每次启动重建**的运行时产物 —— mindserver 用 writeFileSync 重新写它，
 #   新文件按父目录 ACE 继承（mindcraft\ 对 Authenticated Users 是只读可遍历，而"只读"就足够
-#   读走 token 并接管控制台）。也就是说 harden 脚本的加固对它是**时点快照**。
-#   所以拿到 token 后立刻把它的 DACL 收到与 harden 脚本一致的三条：
-#     当前账户 / SYSTEM / Administrators（FullControl）。
+#   读走 token 并接管控制台）。
+#   所以拿到 token 后立刻把它的 DACL 收到 当前账户 / SYSTEM / Administrators（FullControl）三条。
+#   这一段是**静默保护自己刚写的 token**：不阻断、不需要用户做任何动作，也不指向任何"加固流程"。
 #   失败不阻断启动（token 已读到、面板马上要用），但必须说出来 —— 静默失败 = 以为收紧了其实没有。
 if ($tok) {
-    $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    # $me 已在脚本开头算好，这里直接用，不再重复求值。
     try {
         & icacls $tokenFile /inheritance:r | Out-Null
         & icacls $tokenFile /grant:r ($me + ':F') 'NT AUTHORITY\SYSTEM:F' 'BUILTIN\Administrators:F' | Out-Null
@@ -697,7 +593,6 @@ if ($tok) {
             Write-Ok '握手 token 的 DACL 已收紧（新生成的 token 不再继承目录 ACE）'
         } else {
             Write-Warn2 ('[注意] 收紧 token 的 DACL 失败（icacls 退出码 ' + $LASTEXITCODE + '）—— token 可能仍对本机其他账户可读')
-            Write-Warn2 '        修法：跑一次 scripts\harden-credentials-acl.ps1 -Apply，之后本脚本每次启动都会重收紧一次。'
         }
     } catch {
         Write-Warn2 ('[注意] 收紧 token 的 DACL 失败：' + $_.Exception.Message)

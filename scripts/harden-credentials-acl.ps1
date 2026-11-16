@@ -25,6 +25,32 @@
 #   RCON 口令）、backups\、logs\ 一直对 Authenticated Users 可写，脚本却把"文件都收口了"报成成功。
 #   现在 $dirTargets 默认全部按「去写保读」收口；-IncludeParents 仍是更强的整体锁定。
 #
+# ★ r12 门禁分级（2026-11-16，用户决策 C）：**只有 server\plugins 值得硬阻断**，其余降为提示。
+#   所以脚本多了一个聚焦模式，只体检/收紧这一个目录：
+#     powershell -NoProfile -File scripts\harden-credentials-acl.ps1 -Scope plugins          # 只看 plugins
+#     powershell -NoProfile -File scripts\harden-credentials-acl.ps1 -Scope plugins -Apply  # 只收紧 plugins
+#   判据与全量模式**同一份**（Get-Verdict / Show-Acl / Test-NeedsHardening），不另写一套。
+#   退出码沿用：0 = 无问题；3 = 仍有过宽 ACE；目录不存在 = 0（不存在就没人能往里投 jar）。
+#   -Root 只作测试接缝（默认仓库根），用于在 tmp 夹具上验证两条分支。
+#
+# 为什么本机不建议跑全量 -Apply（判决依据，不是笼统的"风险低"）：
+#   ① 本机 50 条过宽 ACE **几乎全部是从 E:\ 根继承**的（E:\ 本身给 Authenticated Users:(M)
+#      + (OI)(CI)(IO)(M)）—— 只收紧本仓库属局部修补，之后新建的目录/文件又会继承回来，
+#      收益与维护成本不成比例。
+#   ② 本机能交互的账户只有 zeh 与 Administrator，**两个都是管理员**；ACL 对管理员本就不设防
+#      （可 takeown / 改 ACL）⇒ 全量收口挡不住"真人提权"。它挡的是"另一个非管理员账户"，
+#      而本机没有这样的账户（Guest/DefaultAccount/WDAGUtilityAccount 均默认禁用）。
+#   ③ 全量 -Apply 会把 agent 沙箱注入的主体（S-1-4-… 等）一并收掉，可能锁死工具链。
+#   ④ 但 server\plugins 可写 = **投一个 jar 即以运营者身份执行代码**（Paper 加载 plugins\ 下所有 jar），
+#      这是本机唯一"既不需要管理员、也不需要交互"就能拿到代码执行的路径 ⇒ 它单独保留硬门禁。
+#
+# 定点收紧 server\plugins（等价的 icacls 一行，不需要全量 -Apply）：
+#   icacls "server\plugins" /inheritance:r `
+#          /grant:r "<当前账户>:(OI)(CI)F" "NT AUTHORITY\SYSTEM:(OI)(CI)F" `
+#                   "BUILTIN\Administrators:(OI)(CI)F" "NT AUTHORITY\Authenticated Users:(OI)(CI)RX"
+#   （或直接 ... -Scope plugins -Apply：效果相同，且自带复验）
+#   收完 `icacls server\plugins` 应只剩 F / F / F + RX，没有 (M)/(W)/(D)。
+#
 # 回滚（★ OPS-07：以前只给了危险的那一半 —— /inheritance:e 只恢复继承，脚本写下的显式 ACE 还在，
 #   回滚后反而**更宽**。真实可逆必须是两步）：
 #   1) icacls <目标> /inheritance:e            # 恢复继承
@@ -50,13 +76,38 @@ param(
     #   默认**不开**：Deny 优先级最高，而 Administrators 属于 Authenticated Users ⇒
     #   开了之后运营者自己也放不进 jar（要 takeown 才能救回来）。
     #   只在"插件集已定稿、不再手工投 jar"的机器上显式打开。
-    [switch]$DenyPluginsWrite
+    [switch]$DenyPluginsWrite,
+    # ★ r12 门禁分级：聚焦模式。'all' = 全量（默认，行为与以前完全一致）；
+    #   'plugins' = 只处理 server\plugins 一个目标（供 start-panel 的硬门禁用）。
+    #   判据复用同一份函数，不复制"哪些主体算过宽"的规则。
+    [ValidateSet('all', 'plugins')]
+    [string]$Scope = 'all',
+    # ★ r12：机器可读的一行摘要（供 start-panel 的「第二段软检查」用）。
+    #   为什么需要它：PS 5.1 里 Write-Host 走**信息流**，父进程无法捕获子进程
+    #   （`powershell.exe -File`）的 Write-Host ⇒ 想在 start-panel 里"抓输出再摘要"是做不到的
+    #   （子进程会直接刷屏）。所以摘要由**本脚本**产出：判据仍是同一份 Get-Verdict，
+    #   只是不打印逐条明细，只打印一行结论。
+    [switch]$Summary,
+    # ★ 测试接缝：目标根目录。默认 = 仓库根（$PSScriptRoot 的父目录）。
+    #   加它是为了能在 tmp 夹具上验证「松 ⇒ exit 3」「紧 ⇒ exit 0」「目录不存在 ⇒ exit 0」三条分支。
+    [string]$Root
 )
 
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
-$root = Split-Path -Parent $PSScriptRoot
+# ★ r12：-Root 是测试接缝。EAP=Stop 下路径不存在会直接抛，这里给出人能照做的错误。
+if ($Root) {
+    try {
+        if (-not (Test-Path -LiteralPath $Root)) { throw ('目录不存在：' + $Root) }
+        $root = (Resolve-Path -LiteralPath $Root -ErrorAction Stop).Path
+    } catch {
+        Write-Host ('[错误] -Root 无效：' + $_.Exception.Message) -ForegroundColor Red
+        exit 1
+    }
+} else {
+    $root = Split-Path -Parent $PSScriptRoot
+}
 $me   = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 
 # 三个真实存在的凭据/隐私文件（报告点名的位置）
@@ -209,25 +260,44 @@ function Set-DirWriteGuard([string]$path) {
     if ($LASTEXITCODE -ne 0) { throw ("icacls /grant:r 失败：" + $path) }
 }
 
+# ★ r12：-Summary 模式下**只允许一行输出**（供 start-panel 的软检查）。
+#   banner / 目标清单 / [跳过] 提示全部静默 —— 否则调用方拿到的就不是"一行摘要"。
+if (-not $Summary) {
 Write-Host '============================================================' -ForegroundColor DarkCyan
 Write-Host '  凭据文件 ACL 加固（OPS-004）' -ForegroundColor White
 Write-Host ("  模式：{0}" -f $(if ($Rollback) { 'ROLLBACK（恢复继承 + 清掉脚本的显式 ACE）' } elseif ($Apply) { 'APPLY（会真的改）' } else { '体检（不改；加 -Apply 才动手）' })) -ForegroundColor $(if ($Apply -or $Rollback) { 'Yellow' } else { 'Gray' })
 Write-Host ("  当前账户：{0}" -f $me) -ForegroundColor DarkGray
 Write-Host '============================================================' -ForegroundColor DarkCyan
 Write-Host ''
+}
 
 $targets = @()
+# ★ r12 聚焦模式：只处理 server\plugins 一个目录目标，**不走**文件清单。
+#   为什么只留它：全量清单里唯一"不需要管理员、不需要交互"就能拿到代码执行的是它（投 jar）。
+if ($Scope -eq 'plugins') {
+    $pluginsRel = 'server\plugins'
+    $pluginsPath = Join-Path $root $pluginsRel
+    if (-not (Test-Path -LiteralPath $pluginsPath)) {
+        # 「不存在 = 无需阻断」：目录都没有，就没人能往里投 jar。
+        # 明确说明，避免被读成"体检通过"（两者含义不同，但结论都是不阻断）。
+        Write-Host ('[聚焦/plugins] 目录不存在：{0}' -f $pluginsPath) -ForegroundColor DarkYellow
+        Write-Host '                ⇒ 不存在就没人能往里投 jar，无需阻断（exit 0）。' -ForegroundColor DarkGray
+        Write-Host '                （注意：这不是"体检通过"，只是"没有这个提权面"。）' -ForegroundColor DarkGray
+        exit 0
+    }
+    $targets += [pscustomobject]@{ Path = $pluginsPath; Dir = $true; Mode = $(if ($IncludeParents) { 'lockdown' } else { 'writeguard' }) }
+} else {
 foreach ($rel in $fileTargets) {
     # R6 #55：支持通配（profiles\*.json / vault\* / .env*），逐个展开成真实文件。
     if ($rel -match '[*?]') {
         $hits = @(Get-Item -Path (Join-Path $root $rel) -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer })
-        if ($hits.Count -eq 0) { Write-Host ("[跳过] 无匹配：{0}" -f $rel) -ForegroundColor DarkYellow; continue }
+        if ($hits.Count -eq 0) { if (-not $Summary) { Write-Host ("[跳过] 无匹配：{0}" -f $rel) -ForegroundColor DarkYellow }; continue }
         foreach ($h in $hits) { $targets += [pscustomobject]@{ Path = $h.FullName; Dir = $false; Mode = 'file' } }
         continue
     }
     $p = Join-Path $root $rel
     if (Test-Path -LiteralPath $p) { $targets += [pscustomobject]@{ Path = $p; Dir = $false; Mode = 'file' } }
-    else { Write-Host ("[跳过] 不存在：{0}" -f $rel) -ForegroundColor DarkYellow }
+    else { if (-not $Summary) { Write-Host ("[跳过] 不存在：{0}" -f $rel) -ForegroundColor DarkYellow } }
 }
 # ★ R5-009/R5-010：文件目标记 Mode='file'；目录目标按开关记 'lockdown' 或 'writeguard'
 # ★ SEC-01（2026-11-15）：目录**默认**就是目标（不再要 -GuardParentWrites 前置）。
@@ -235,22 +305,28 @@ foreach ($rel in $fileTargets) {
 #   只体检不改也仍然安全 —— 默认（无 -Apply）只读不写。
 $dirMode = if ($IncludeParents) { 'lockdown' } else { 'writeguard' }
 if ($GuardParentWrites -and -not $IncludeParents) {
-    Write-Host '[说明] -GuardParentWrites 已是默认行为（目录目标一律「去写保读」），本开关仅为兼容保留。' -ForegroundColor DarkGray
+    if (-not $Summary) { Write-Host '[说明] -GuardParentWrites 已是默认行为（目录目标一律「去写保读」），本开关仅为兼容保留。' -ForegroundColor DarkGray }
 }
 foreach ($rel in $dirTargets) {
     $p = Join-Path $root $rel
     if (Test-Path -LiteralPath $p) {
         $targets += [pscustomobject]@{ Path = $p; Dir = $true; Mode = $dirMode }
     } else {
-        Write-Host ("[跳过] 目录不存在：{0}" -f $rel) -ForegroundColor DarkYellow
+        if (-not $Summary) { Write-Host ("[跳过] 目录不存在：{0}" -f $rel) -ForegroundColor DarkYellow }
     }
+}
 }
 
 # ★ SEC-01 验收面：把"这一轮到底覆盖了哪些目标"打成一张清单。
 #   以前这份清单只存在于脚本内部（= 覆盖漏洞看不见），现在它就是验收证据：
 #   server\plugins / config / backups / logs 必须出现在这里，缺一个就是清单退回旧形态。
+if ($Scope -eq 'plugins' -and -not $Summary) {
+    Write-Host '--- 聚焦模式：server\plugins（判据与全量模式同一份）---' -ForegroundColor Cyan
+} elseif (-not $Summary) {
 Write-Host ('--- 目标清单（共 {0} 项：目录 {1} / 文件 {2}）---' -f `
     $targets.Count, @($targets | Where-Object { $_.Dir }).Count, @($targets | Where-Object { -not $_.Dir }).Count) -ForegroundColor Cyan
+}
+if (-not $Summary) {
 foreach ($t in @($targets | Where-Object { $_.Dir })) {
     Write-Host ("  [DIR /{0}] {1}" -f $t.Mode, $t.Path) -ForegroundColor DarkCyan
 }
@@ -258,6 +334,7 @@ foreach ($t in @($targets | Where-Object { -not $_.Dir })) {
     Write-Host ("  [FILE]     {0}" -f $t.Path) -ForegroundColor DarkGray
 }
 Write-Host ''
+}
 
 # ── OPS-07：-Rollback —— 真实可逆（两步都做，然后逐项复验）────────────────────
 # 为什么不是"只 /inheritance:e"：那只把父目录的 ACE 接回来，脚本写下的显式 Allow 仍在 ⇒
@@ -307,18 +384,75 @@ if ($Rollback) {
 }
 
 $problems = 0
+$pluginsProblems = 0
+# ★ r12：-Summary 用的静默计数 —— **复用同一份判据**（Get-Verdict / readOnlyRights），
+#   只是不调用 Show-Acl 的逐条打印。Show-Acl 的返回值本来就是这个表达式的计数，两者必须一致。
+function Count-BroadAces([string]$path, [bool]$allowReadOnlyForOthers = $false) {
+    $acl = Get-Acl -Path $path
+    return @($acl.Access | Where-Object {
+        (Get-Verdict $_ $allowReadOnlyForOthers) -notin @('ok', 'ok-readonly')
+    }).Count
+}
 foreach ($t in $targets) {
-    Write-Host ("--- {0}" -f $t.Path) -ForegroundColor Cyan
-    $problems += Show-Acl $t.Path ($t.Mode -eq 'writeguard')
-    Write-Host ''
+    if ($Summary) {
+        $n = Count-BroadAces $t.Path ($t.Mode -eq 'writeguard')
+    } else {
+        Write-Host ("--- {0}" -f $t.Path) -ForegroundColor Cyan
+        $n = Show-Acl $t.Path ($t.Mode -eq 'writeguard')
+        Write-Host ''
+    }
+    $problems += $n
+    # ★ r12：单独记住 plugins 目标的问题数 —— 收尾要"分两类"，而不是一句"跑全量 -Apply"。
+    if ($t.Dir -and ($t.Path -ieq (Join-Path $root 'server\plugins'))) { $pluginsProblems = $n }
 }
 
 if (-not $Apply) {
+    if ($Summary) {
+        # 机器可读的一行摘要：`BROAD=n;PLUGINS=m;REST=k`。
+        # 用 Write-Output（不是 Write-Host）：PS 5.1 里 Write-Host 走信息流，父进程抓不到。
+        # 目前**没有任何启动脚本依赖它**（r12 之后启动路径零门禁）；它只是给
+        # 想在自己脚本里复用同一份判据的人留的接口。
+        if ($problems -gt 0) {
+            $rest = $problems - $pluginsProblems
+            Write-Output ('BROAD={0};PLUGINS={1};REST={2}' -f $problems, $pluginsProblems, $rest)
+            exit 3
+        }
+        Write-Output 'BROAD=0;PLUGINS=0;REST=0'
+        exit 0
+    }
+    # ── 中性结论：这是**可选加固工具**，不是"必须跑完才能用"的前置步骤 ────────────
+    # ★ r12（2026-11-16，用户决策）：以前这里写的是「发现 N 条过宽 ACE。跑一次加 -Apply 收口」——
+    #   命令式口吻，把"可选加固"说成了"待办事项"。现在改成中性说明：它做什么、代价是什么、不跑会怎样。
     if ($problems -gt 0) {
-        Write-Host ("[体检结果] 发现 {0} 条过宽 ACE。跑一次加 -Apply 收口：" -f $problems) -ForegroundColor Yellow
-        Write-Host '            powershell -NoProfile -File scripts\harden-credentials-acl.ps1 -Apply' -ForegroundColor Yellow
-        Write-Host '            ★ 新增目标（新目录 / 新配置 / 新 token）必须**重跑** -Apply：本脚本是时点快照，不是常驻策略。' -ForegroundColor Yellow
+        if ($Scope -eq 'plugins') {
+            Write-Host ("[聚焦结果] server\plugins 有 {0} 条过宽 ACE（判定：非白名单主体可写/可删）。" -f $problems) -ForegroundColor Yellow
+            Write-Host '           这是本清单里最值得在意的一项：该目录可写 = 能往里放 jar，Paper 启动时会加载并执行。' -ForegroundColor DarkGray
+            Write-Host '           如果想收紧（可选，不做也不影响使用，本脚本不会自己动手）：' -ForegroundColor DarkGray
+            Write-Host '             powershell -NoProfile -File scripts\harden-credentials-acl.ps1 -Scope plugins -Apply' -ForegroundColor DarkGray
+            Write-Host ('           等价 icacls 一行： icacls "' + (Join-Path $root 'server\plugins') + '" /inheritance:r /grant:r "' + $me + ':(OI)(CI)F" "NT AUTHORITY\SYSTEM:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F" "NT AUTHORITY\Authenticated Users:(OI)(CI)RX"') -ForegroundColor DarkGray
+            exit 3
+        }
+        Write-Host ("[体检结果] 发现 {0} 条过宽 ACE。这是**只读报告**，不是待办清单：" -f $problems) -ForegroundColor Yellow
+        if ($pluginsProblems -gt 0) {
+            Write-Host ("           · server\plugins 有 {0} 条 —— 全部清单里最值得在意的一项（可写 ⇒ 能投 jar ⇒ 会被执行）" -f $pluginsProblems) -ForegroundColor DarkGray
+            Write-Host '             （要收紧就只收紧它： -Scope plugins -Apply）' -ForegroundColor DarkGray
+        } else {
+            Write-Host '           · server\plugins 无问题' -ForegroundColor DarkGray
+        }
+        $rest = $problems - $pluginsProblems
+        if ($rest -gt 0) {
+            Write-Host ("           · 其余 {0} 条（config/backups/logs 等，多为父目录继承）—— 本机不跑也没关系" -f $rest) -ForegroundColor DarkGray
+        }
+        Write-Host '' 
+        Write-Host '           要不要跑 -Apply 由你决定。代价（读清楚再决定）：' -ForegroundColor DarkGray
+        Write-Host '             · 会把未登记主体（如 agent 沙箱的 S-1-4-…）一并收掉，可能影响其它工具链账户；' -ForegroundColor DarkGray
+        Write-Host '             · 只收紧本仓库是局部修补：父目录（如 E:\\）的继承规则仍会给新文件同样的权限。' -ForegroundColor DarkGray
+        Write-Host '           不跑也不影响使用：启动脚本不会检查 ACL，也不会因此拒绝启动。' -ForegroundColor DarkGray
         exit 3
+    }
+    if ($Scope -eq 'plugins') {
+        Write-Host '[聚焦结果] server\plugins 无非白名单主体的写/删权限（投 jar 面已关闭）。' -ForegroundColor Green
+        exit 0
     }
     Write-Host '[体检结果] 已经是收口状态，无需改动。' -ForegroundColor Green
     Write-Host '           注意：本结论只覆盖上表列出的目标 —— 清单之外的文件/目录没有被检查过。' -ForegroundColor DarkGray
