@@ -64,7 +64,7 @@ if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 if (-not [System.IO.Path]::IsPathRooted($RepoRoot)) { $RepoRoot = Join-Path (Get-Location).Path $RepoRoot }
 $RepoRoot = [System.IO.Path]::GetFullPath($RepoRoot)
 
-if (-not $ServerDir) { $ServerDir = Join-Path $RepoRoot 'server' }
+if (-not $ServerDir) { $ServerDir = Join-Path $RepoRoot 'data/server' }
 elseif (-not [System.IO.Path]::IsPathRooted($ServerDir)) { $ServerDir = Join-Path $RepoRoot $ServerDir }
 $ServerDir = [System.IO.Path]::GetFullPath($ServerDir)
 

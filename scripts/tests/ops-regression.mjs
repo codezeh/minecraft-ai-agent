@@ -872,9 +872,10 @@ ConvertTo-Json -InputObject $out -Depth 8 -Compress
     // 门禁之前的两个前置检查：java 与 server.jar 只要"存在"就能过（-DryRun 不执行它们）
     fs.mkdirSync(path.join(tpl, '.tools', 'jdk-fake', 'bin'), { recursive: true })
     fs.writeFileSync(path.join(tpl, '.tools', 'jdk-fake', 'bin', 'java.exe'), '')
-    fs.mkdirSync(path.join(tpl, 'server'), { recursive: true })
-    fs.writeFileSync(path.join(tpl, 'server', 'server.jar'), '')
-    fs.writeFileSync(path.join(tpl, 'server', 'server.properties'),
+    // ★ 2026-11-16：仓库布局改为 data/server（见 scripts/lib/repo_paths.ps1），夹具同步。
+    fs.mkdirSync(path.join(tpl, 'data', 'server'), { recursive: true })
+    fs.writeFileSync(path.join(tpl, 'data', 'server', 'server.jar'), '')
+    fs.writeFileSync(path.join(tpl, 'data', 'server', 'server.properties'),
       ['enable-rcon=true', 'server-ip=', 'rcon.port=25575', ''].join('\r\n'))
     // 刻意不放 scripts/deny-rcon-25575-in.ps1 —— "自检跑不起来"必须被当成"未验证"
 

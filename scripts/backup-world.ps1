@@ -220,7 +220,7 @@ Write-Host ("口令：excludeSecrets={0}（来源：{1}）" -f [bool]$ExcludeSec
 if ($FromConfig) {
     Write-Host ("自动备份配置：enabled={0} dailyAt={1}" -f $backupCfg.enabled, $backupCfg.dailyAt) -ForegroundColor DarkGray
 }
-if (-not $OutDir) { $OutDir = Join-Path $root 'backups' }
+if (-not $OutDir) { $OutDir = Join-Path $root 'data/backups' }
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $finalName = "world-$stamp"
@@ -635,7 +635,7 @@ function Get-EntryCounts {
 # ════════════════════════════════════════════════════════════════════
 # 0) 前置：模式闸门（B1）
 # ════════════════════════════════════════════════════════════════════
-if (-not (Test-Path -LiteralPath (Join-Path $root 'server'))) {
+if (-not (Test-Path -LiteralPath (Join-Path $root 'data/server'))) {
     Write-Fail "找不到 server 目录（$root）"
     exit 1
 }
@@ -967,7 +967,7 @@ try {
                 #   读到的会是它自己合成的最小配置。写入侧保持不变（不为了好解压而改名），
                 #   剥前缀的责任在恢复侧，兼容逻辑也只在那一处。
                 Leaf = 'server-config'; Kind = 'config'; Source = 'server/*.json|*.yml|*.properties + server/config + config'
-                SourceAbs = (Resolve-Path -LiteralPath (Join-Path $root 'server')).Path
+                SourceAbs = (Resolve-Path -LiteralPath (Join-Path $root 'data/server')).Path
                 Files = $cfgFiles.ToArray(); Replace = @{}; DbTables = @{}
                 Databases = [ordered]@{}
             })

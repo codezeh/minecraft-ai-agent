@@ -118,7 +118,7 @@ $ComposeSmokeFile = Join-Path $MindDir 'docker-compose.smoke.yml'
 $Preflight   = Join-Path $PSScriptRoot 'docker-preflight.ps1'
 
 # ★ OPS-01：**生产**挂载源 —— 只用于硬门禁比对，绝不挂进容器、绝不写入。
-$ProdWorldDir = Join-Path $RepoRoot 'server/world'         # 基础文件： ../server/world:/app/world
+$ProdWorldDir = Join-Path $RepoRoot 'data/server/world'         # 基础文件： ../server/world:/app/world
 $ProdBotsDir  = Join-Path $MindDir 'bots'                  # 基础文件： ./bots:/app/bots
 
 # ★ OPS-01：烟测**实际**使用的挂载源 = 一次性副本（脚本创建、脚本清理）。

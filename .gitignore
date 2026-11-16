@@ -19,12 +19,34 @@ node_modules/
 /dist/
 
 # ---------- 运行期数据 / 临时产物（每次跑都会变，回了也没意义） ----------
-# 这几条不锚定根目录：server/logs/、docs/**/run/tmp/ 这类嵌套位置同样要排除。
+# ★ 2026-11-16 根目录整理：server / backups / logs / server-test / tmp 统一搬到 data/ 下。
+#   所以这一整棵 data/ 全部不进库（它合计 2GB+：存档、jar、备份、库里还有 .gitignore 的旧规则残留）。
+#   路径真源见 scripts/lib/repo_paths.ps1 —— 换盘/换布局只改那里，不改这里。
+/data/
+# ★ 例外：data/server 下有几个**该进库**的服务端配置模板（合计约 25KB 纯文本）。
+#   它们原来在 server/ 下被跟踪；目录搬进 data/ 后不能被整体忽略吞掉。
+#   判据：「配置模板/契约」进库，「运行时产出」（jar/存档/日志/缓存）一律不进。
+#
+#   git 规则是**后者覆盖前者**，所以顺序必须是：先放行父目录 → 再忽略所有子项 → 再逐个放行。
+!/data/
+/data/*
+!/data/server/
+/data/server/*
+!/data/server/bukkit.yml
+!/data/server/commands.yml
+!/data/server/eula.txt
+!/data/server/help.yml
+!/data/server/permissions.yml
+!/data/server/server.properties.example
+!/data/server/spigot.yml
+!/data/server/config/
+/data/server/config/*
+!/data/server/config/paper-global.yml
+!/data/server/config/paper-world-defaults.yml
+
+# 下面两条不锚定根目录：docs/**/run/tmp/ 这类嵌套位置同样要排除。
 tmp/
 logs/
-/backups/
-/server-test/
-/bots/
 /.acl-reports/
 /.tmp_probe/
 /.agent-teams/

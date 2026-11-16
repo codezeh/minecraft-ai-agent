@@ -45,8 +45,8 @@ const skipCheck = (name, detail = '') => { skip++; console.log(`SKIP ${name} ${d
 const TARGETS = [
   'mindcraft\\.mindserver-token',
   'mindcraft\\keys.json',
-  'server\\server.properties',
-  'server-test\\server.properties',   // t11 加固（R5-009）：测试服 RCON 口令
+  'data\\server\\server.properties',
+  'data\\server-test\\server.properties',   // t11 加固（R5-009）：测试服 RCON 口令
 ]
 
 // ════════════════════════════════════════════════════════════

@@ -36,7 +36,7 @@ foreach ($rel in @('settings.js', 'keys.json')) {
 
 # 阶段 3（2026-11-12）：世界目录现在是**必挂**的 —— world_id 的 sidecar 跟着存档走。
 # 不挂 ⇒ sidecar 落在容器可写层 ⇒ 重建容器 = 新 world_id ⇒ 板/队伍"看起来被清空"。
-foreach ($rel in @('../server/world')) {
+foreach ($rel in @('../data/server/world')) {
     $p = Join-Path $mc $rel
     if (-not (Test-Path -LiteralPath $p)) {
         Write-Bad2 "$rel 不存在（compose 会静默建**空目录**，世界就空了；且 world_id 会重新生）"
@@ -109,7 +109,7 @@ if (Get-Variable -Name IsLinux -ErrorAction SilentlyContinue) { $onLinux = [bool
 
 $containerUid = 1000   # Dockerfile: `USER node`（node 用户 uid 1000）
 $rwMounts = @(
-    @{ Rel = '../server/world';        Why = '存档目录：world-id.json sidecar 与区块数据' },
+    @{ Rel = '../data/server/world';        Why = '存档目录：world-id.json sidecar 与区块数据' },
     @{ Rel = 'bots';                   Why = 'bots 数据与任务板库 _worlds/<id>/_board/board.sqlite' },
     @{ Rel = 'profiles';               Why = 'bot 人设/权限（compose 里是 rw 挂载）' },
     @{ Rel = 'services/viaproxy';      Why = 'viaproxy 唯一可写目录（read_only 根下只开放这里）' }

@@ -53,7 +53,7 @@ function Get-CurrentWorldDirPath {
     if (-not [string]::IsNullOrWhiteSpace($serverOverride)) {
         $serverDir = [System.IO.Path]::GetFullPath($serverOverride.Trim())
     } else {
-        $serverDir = Join-Path $Root 'server'
+        $serverDir = Join-Path $Root 'data/server'
     }
     return (Join-Path $serverDir 'world')
 }

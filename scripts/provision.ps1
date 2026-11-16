@@ -111,7 +111,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $root   = Split-Path -Parent $PSScriptRoot
-$server = Join-Path $root 'server'
+$server = Join-Path $root 'data/server'
 $tools  = Join-Path $root '.tools'
 
 # ── 输出小工具（与 clone-all.ps1 / release.ps1 风格一致）──────────────

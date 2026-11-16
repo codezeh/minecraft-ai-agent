@@ -19,7 +19,7 @@
 
     用法：
         . (Join-Path $PSScriptRoot 'lib/server_jar.ps1')
-        $j = Resolve-ServerJar -ServerDir (Join-Path $root 'server')
+        $j = Resolve-ServerJar -ServerDir (Join-Path $root 'data/server')
         if (-not $j.Ok) { throw $j.Reason }
         Copy-Item -LiteralPath $j.Path -Destination ... -Force
 #>

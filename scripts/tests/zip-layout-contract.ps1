@@ -255,7 +255,7 @@ try {
     Write-Host '==> ⑤ 真实备份 zip（只读 + 真解压 + 逐字节比对）' -ForegroundColor Cyan
     $real = $RealZip
     if (-not $real) {
-        $cand = Get-ChildItem -LiteralPath (Join-Path $root 'backups') -Directory -Filter 'world-*' -ErrorAction SilentlyContinue |
+        $cand = Get-ChildItem -LiteralPath (Join-Path $root 'data/backups') -Directory -Filter 'world-*' -ErrorAction SilentlyContinue |
             Sort-Object Name -Descending |
             Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'server-config.zip') } |
             Select-Object -First 1

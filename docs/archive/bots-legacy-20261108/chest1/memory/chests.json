@@ -1,0 +1,17 @@
+{
+  "_v": 1,
+  "_updated": 1792649655249,
+  "data": [
+    {
+      "x": 10,
+      "y": 64,
+      "z": 10,
+      "note": "矿石箱",
+      "category": "ore",
+      "contents": {
+        "iron_ingot": 5
+      },
+      "lastUsed": 1792649655249
+    }
+  ]
+}

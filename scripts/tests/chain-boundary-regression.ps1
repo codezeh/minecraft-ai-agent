@@ -129,7 +129,7 @@ try {
 
     $repoA = Join-Path $tmpRoot 'repoA'
     $botsA = Join-Path $repoA 'mindcraft/bots'
-    $worldA = Join-Path $repoA 'server/world'
+    $worldA = Join-Path $repoA 'data/server/world'
     New-TouchFile -Path (Join-Path $botsA '_worlds/w-aaa/_board/board.sqlite') -Text 'AAA'
     New-TouchFile -Path (Join-Path $botsA '_worlds/w-bbb/_board/board.sqlite') -Text 'BBB'
     # 当前世界 sidecar 指 w-bbb

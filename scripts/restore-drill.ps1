@@ -311,7 +311,7 @@ if ($BackupDir) {
     if (-not [System.IO.Path]::IsPathRooted($cand)) { $cand = Join-Path $root $cand }
     if (Test-Path -LiteralPath $cand) { $resolved = (Resolve-Path -LiteralPath $cand).Path }
 } else {
-    $bk = Join-Path $root 'backups'
+    $bk = Join-Path $root 'data/backups'
     $cand = @(Get-ChildItem $bk -Directory -Filter 'world-*' -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -notlike '*.partial' -and (Test-Path (Join-Path $_.FullName 'manifest.json')) } |
             Sort-Object LastWriteTime -Descending)
@@ -382,7 +382,7 @@ try {
     #   于是"刚供给出来的机器"上恢复演练在前置条件就失败；本机恰好还留着 paper-*.jar
     #   会把这个问题完全掩盖（所以断言必须能在"只有 server.jar"时也成立）。
     #   现在用唯一判据 scripts/lib/server_jar.ps1：server.jar 优先 → paper-*.jar 兼容。
-    $jarState = Resolve-ServerJar -ServerDir (Join-Path $root 'server')
+    $jarState = Resolve-ServerJar -ServerDir (Join-Path $root 'data/server')
     if (-not $jarState.Ok) { throw ("找不到服务端 jar（server/server.jar 或 paper-*.jar）：" + $jarState.Reason) }
     $jar = $jarState.Path
     Write-Info ("服务端 jar：{0}（按 {1} 选中；正式启动入口认的就是 server.jar）" -f `

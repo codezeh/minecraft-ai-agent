@@ -73,7 +73,7 @@ $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 #   （MC_NODE_EXE → PATH → .tools\node*\node.exe），并在环境检查段真的执行 node --version
 #   要求 major >= 22。下方 $node 是**解析结果**，不再是常量。
 $panel = 'http://localhost:8080/console'
-$logDir = Join-Path $root 'logs'
+$logDir = Join-Path $root 'data/logs'
 if (-not (Test-Path $logDir)) {
     # ★ t20：EAP=Stop 之后这里会真的抛 —— 日志目录建不出来就别假装能启动（"日志全部重定向到
     #   文件"是本脚本的设计前提，建不出来等于后面所有诊断信息都没有）。给出人能照做的修法再退。
@@ -160,7 +160,7 @@ function Show-Tail([string]$file, [int]$n = 15) {
 }
 
 # 有没有还在跑的**本项目** server.jar 进程 —— 判据只有一份：scripts/lib/server_proc.ps1（P2-7）。
-# 只认 `<root>\server\server.jar` 绝对路径：别的目录的 server.jar（别人的 MC）不算本项目。
+# 只认 `<root>\data\server\server.jar` 绝对路径：别的目录的 server.jar（别人的 MC）不算本项目。
 function Get-ServerJava {
     param([string]$ProjectRoot)
     if (-not $ProjectRoot) { $ProjectRoot = $root }
@@ -271,8 +271,8 @@ if (-not $nodeState.Ok) {
 $node = $nodeState.Path
 # 启动前打一行"用的哪个 node／什么版本／从哪来"—— 换机排障第一现场就是它（第 5 项要求）。
 Write-Ok ('node：' + $nodeState.Path + '   版本=' + $nodeState.Version + '   来源=' + $nodeState.Source)
-if (-not (Test-Path (Join-Path $root 'server\server.jar'))) {
-    Write-Bad '[错误] 找不到 server\server.jar'
+if (-not (Test-Path (Join-Path $root 'data\server\server.jar'))) {
+    Write-Bad '[错误] 找不到 data\server\server.jar'
     Write-Bad '        修法（一次性供给）：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\provision.ps1'
     Write-Bad '        它会按 server\.paper-url 下载并按 sha256 校验（离线可用 -JarFile <本地 jar>）。'
     exit 1
@@ -294,7 +294,7 @@ if (-not (Test-Path -LiteralPath $rconLib)) {
 } else {
     . $rconLib
 
-    $rconProps = Join-Path $root 'server\server.properties'
+    $rconProps = Join-Path $root 'data\server\server.properties'
     $rconBinding = Read-RconBinding -PropertiesPath $rconProps
 
     if (-not $rconBinding.Known -and $rconBinding.Reason) {
@@ -399,7 +399,7 @@ $mcState = Resolve-McPortState -Listening $mcListening -OurJavaPresent ([bool](G
 if ($mcState -eq 'ours') {
     Write-Ok '本项目服务端已在运行（25565 已监听，且是本项目的 server.jar），跳过'
 } elseif ($mcState -eq 'foreign') {
-    Write-Bad '[错误] 25565 已被**别的程序**占用：端口在监听，但找不到本项目的 server\server.jar 进程。'
+    Write-Bad '[错误] 25565 已被**别的程序**占用：端口在监听，但找不到本项目的 data\server\server.jar 进程。'
     Write-Bad '        这不是"已启动"，也不是"本项目在跑"——继续下去只会连到别人的服务器上。'
     Write-Bad '        修法：netstat -ano | findstr :25565 找到 pid；若是别的整合包请先关掉，或改本项目端口。'
     exit 1
@@ -417,7 +417,7 @@ if ($mcState -eq 'ours') {
         Write-Ok "旧服务器已退出（${w}s）"
     }
 
-    $srvDir = Join-Path $root 'server'
+    $srvDir = Join-Path $root 'data/server'
     Write-SpawnContext '将启动 Minecraft 服务端' $srvDir
     if ($dryRun) {
         Write-Ok '[DRYRUN] 本应启动（已短路，不会 spawn）'

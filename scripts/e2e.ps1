@@ -67,7 +67,7 @@ $RepoRoot   = Split-Path -Parent $ScriptDir
 $MindDir    = Join-Path $RepoRoot 'mindcraft'
 $TemplateDir= Join-Path $RepoRoot 'test-template'
 $ServerJar  = Join-Path $RepoRoot 'server/server.jar'
-$SrvTestDir = Join-Path $RepoRoot 'server-test'
+$SrvTestDir = Join-Path $RepoRoot 'data/server-test'
 $RunRoot    = Join-Path $RepoRoot 'tmp/e2e'
 
 $RCON_PORT = 25576
