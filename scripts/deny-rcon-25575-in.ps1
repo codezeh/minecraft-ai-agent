@@ -264,7 +264,7 @@ function Get-RconEffectiveness {
 if ($Verify) {
     # ★ SEC-05：口令强度先核对（只读、不阻断、不改退出码）—— 它是"这条防线有多硬"的一部分，
     #   而旧注释恰恰在这里说过谎（见文件头更正）。
-    $pwPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'server\server.properties'
+    $pwPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'data\server\server.properties'
     $pwAudit = Get-RconPasswordAudit -PropertiesPath $pwPath
     foreach ($l in @($pwAudit.Lines)) {
         Write-Host ('      ' + $l) -ForegroundColor $(if ($pwAudit.Warn) { 'Yellow' } else { 'DarkGray' })
@@ -391,7 +391,7 @@ if ($effAfter.Code -eq 0) {
 }
 
 # ★ SEC-05：装完也把口令强度实测一遍（同一份判据，只读）。
-$pwAudit = Get-RconPasswordAudit -PropertiesPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'server\server.properties')
+$pwAudit = Get-RconPasswordAudit -PropertiesPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'data\server\server.properties')
 Write-Host '  ── rcon.password 强度（实测，不是注释）───────────────' -ForegroundColor Cyan
 foreach ($l in @($pwAudit.Lines)) {
     Write-Host ('      ' + $l) -ForegroundColor $(if ($pwAudit.Warn) { 'Yellow' } else { 'DarkGray' })

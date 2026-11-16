@@ -185,7 +185,7 @@ function Wait-Port([int]$port, [int]$seconds, [string]$label) {
 
 # 等 Paper 输出 Done（认本次启动后写过的 latest.log）
 function Wait-ServerReady([datetime]$launchedAt, [int]$seconds) {
-    $log = Join-Path $root 'server\logs\latest.log'
+    $log = Join-Path $root 'data\server\logs\latest.log'
     $elapsed = 0
     while ($elapsed -lt $seconds) {
         if ($null -eq (Get-ServerJava)) {

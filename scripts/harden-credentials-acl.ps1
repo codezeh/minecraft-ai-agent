@@ -115,8 +115,8 @@ $me   = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $fileTargets = @(
     'mindcraft\.mindserver-token',
     'mindcraft\keys.json',
-    'server\server.properties',
-    'server-test\server.properties',
+    'data\server\server.properties',
+    'data\server-test\server.properties',
     'mindcraft\profiles\*.json',
     'mindcraft\.env*',
     'mindcraft\vault\*',
@@ -127,7 +127,7 @@ $fileTargets = @(
 )
 # ★ SEC-01：目录清单 = 提权面清单。server\plugins 单独列出：Paper 会加载 plugins\ 下所有 jar，
 #   对 plugins\ 可写 ⇒ 以运营者身份任意代码执行（这是本清单里最该守住的一条）。
-$dirTargets = @('mindcraft', 'server', 'server\plugins', 'config', 'backups', 'logs', 'web', 'scripts')
+$dirTargets = @('mindcraft', 'server', 'data\server\plugins', 'config', 'backups', 'logs', 'web', 'scripts')
 
 # 允许的三类主体
 $allowed = @($me, 'NT AUTHORITY\SYSTEM', 'BUILTIN\Administrators')
@@ -275,7 +275,7 @@ $targets = @()
 # ★ r12 聚焦模式：只处理 server\plugins 一个目录目标，**不走**文件清单。
 #   为什么只留它：全量清单里唯一"不需要管理员、不需要交互"就能拿到代码执行的是它（投 jar）。
 if ($Scope -eq 'plugins') {
-    $pluginsRel = 'server\plugins'
+    $pluginsRel = 'data\server\plugins'
     $pluginsPath = Join-Path $root $pluginsRel
     if (-not (Test-Path -LiteralPath $pluginsPath)) {
         # 「不存在 = 无需阻断」：目录都没有，就没人能往里投 jar。
@@ -403,7 +403,7 @@ foreach ($t in $targets) {
     }
     $problems += $n
     # ★ r12：单独记住 plugins 目标的问题数 —— 收尾要"分两类"，而不是一句"跑全量 -Apply"。
-    if ($t.Dir -and ($t.Path -ieq (Join-Path $root 'server\plugins'))) { $pluginsProblems = $n }
+    if ($t.Dir -and ($t.Path -ieq (Join-Path $root 'data\server\plugins'))) { $pluginsProblems = $n }
 }
 
 if (-not $Apply) {
@@ -429,7 +429,7 @@ if (-not $Apply) {
             Write-Host '           这是本清单里最值得在意的一项：该目录可写 = 能往里放 jar，Paper 启动时会加载并执行。' -ForegroundColor DarkGray
             Write-Host '           如果想收紧（可选，不做也不影响使用，本脚本不会自己动手）：' -ForegroundColor DarkGray
             Write-Host '             powershell -NoProfile -File scripts\harden-credentials-acl.ps1 -Scope plugins -Apply' -ForegroundColor DarkGray
-            Write-Host ('           等价 icacls 一行： icacls "' + (Join-Path $root 'server\plugins') + '" /inheritance:r /grant:r "' + $me + ':(OI)(CI)F" "NT AUTHORITY\SYSTEM:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F" "NT AUTHORITY\Authenticated Users:(OI)(CI)RX"') -ForegroundColor DarkGray
+            Write-Host ('           等价 icacls 一行： icacls "' + (Join-Path $root 'data\server\plugins') + '" /inheritance:r /grant:r "' + $me + ':(OI)(CI)F" "NT AUTHORITY\SYSTEM:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F" "NT AUTHORITY\Authenticated Users:(OI)(CI)RX"') -ForegroundColor DarkGray
             exit 3
         }
         Write-Host ("[体检结果] 发现 {0} 条过宽 ACE。这是**只读报告**，不是待办清单：" -f $problems) -ForegroundColor Yellow
@@ -470,7 +470,7 @@ foreach ($t in $targets) {
         Set-DirWriteGuard $t.Path
         # ★ SEC-01 纵深：server\plugins 是"投 jar 即执行"的入口。默认只靠 writeguard（非白名单主体
         #   只剩 RX）；-DenyPluginsWrite 再叠一条 Deny（写/追加/删/删子项），Deny 优先于任何 Allow。
-        if ($DenyPluginsWrite -and ($t.Path -ieq (Join-Path $root 'server\plugins'))) {
+        if ($DenyPluginsWrite -and ($t.Path -ieq (Join-Path $root 'data\server\plugins'))) {
             & icacls $t.Path /deny "NT AUTHORITY\Authenticated Users:(OI)(CI)(WD,AD,DE,DC)" | Out-Null
             if ($LASTEXITCODE -ne 0) {
                 Write-Host ("  !! 追加 Deny 失败（退出码 {0}）：{1}" -f $LASTEXITCODE, $t.Path) -ForegroundColor Red

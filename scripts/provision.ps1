@@ -573,7 +573,7 @@ if (Test-Path -LiteralPath $eulaPath) {
         Write-Ok '已就绪：server\eula.txt（eula=true）'
     }
     else {
-        Write-Warn2 'server\eula.txt 存在但不是 eula=true —— 服务端会拒绝启动'
+        Write-Warn2 'data\server\eula.txt 存在但不是 eula=true —— 服务端会拒绝启动'
         Write-Info '  修法：把该文件改成 eula=true（同意 Minecraft EULA：https://aka.ms/MinecraftEULA）'
         $script:needAction = $true
     }
@@ -784,8 +784,8 @@ Write-Host '[结果] 四项前置' -ForegroundColor Cyan
 
 $rows = @(
     [pscustomobject]@{ name = 'JDK 21'; ok = $jdkOk; where = '.tools\jdk*\bin\java.exe' },
-    [pscustomobject]@{ name = 'Paper jar'; ok = $jarOk; where = 'server\server.jar' },
-    [pscustomobject]@{ name = '服务端配置'; ok = $cfgOk; where = 'server\server.properties + eula.txt' },
+    [pscustomobject]@{ name = 'Paper jar'; ok = $jarOk; where = 'data\server\server.jar' },
+    [pscustomobject]@{ name = '服务端配置'; ok = $cfgOk; where = 'data\server\server.properties + eula.txt' },
     [pscustomobject]@{ name = '网络绑定'; ok = $bindOk; where = ("server-ip=$bindLabel（SEC-02 / config/network.json）") }
 )
 foreach ($r in $rows) {

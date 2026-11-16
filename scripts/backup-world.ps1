@@ -758,7 +758,7 @@ $exitCode = 0
 # RCON 实现见 scripts/lib/rcon.ps1（dot-source 在上面）
 
 if ($Mode -eq 'Hot') {
-    $propsPath = Join-Path $root 'server\server.properties'
+    $propsPath = Join-Path $root 'data\server\server.properties'
     if (Test-Path -LiteralPath $propsPath) {
         $kv = @{}
         foreach ($line in Get-Content -LiteralPath $propsPath) {
