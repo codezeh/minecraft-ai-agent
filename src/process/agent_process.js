@@ -1,4 +1,7 @@
 import { spawn } from 'child_process';
+// ★ 2026-11-17：子进程独立日志（排查用）
+import { createWriteStream, mkdirSync } from 'node:fs';
+import { join, dirname } from 'node:path';
 // F-EXEC-102：停子进程要"等 + 强杀 + 确认"，不是发个信号就返回
 import { stopChildAndWait } from './proc_lifecycle.js';
 import { fileURLToPath } from 'url';
@@ -148,9 +151,34 @@ export class AgentProcess {
         args.push('-p', this.port);
 
         const gen = ++this._gen;               // 「这一代」子进程代号（迟到事件靠它识别）
+        // ★★ 2026-11-17：`stdio: 'inherit'` 改为 `'pipe'` + **双写**。
+        //   为什么（真实痛点）：inherit 时子进程输出混进父进程流，
+        //   而父进程被 start-panel 重定向到文件后，**子进程死时
+        //   缓冲区里最后几行会丢** —— 排查时只看到“权限行之后就没了”，
+        //   根本看不到真正的错误（实测一只新 bot 静默退出，花了很久才定位到白名单）。
+        //   现在：每只 bot 一份 `data/logs/agent-<name>.log`（追加），同时继续回放到控制台
+        //   —— 面板体验不变，但下次再有静默秒退能直接看到原因。
+        const agentLogPath = (() => {
+            try {
+                const logsDir = join(dirname(fileURLToPath(import.meta.url)), '../../../data/logs');
+                mkdirSync(logsDir, { recursive: true });
+                return join(logsDir, `agent-${this.name}.log`);
+            } catch { return null; }
+        })();
+        const childStream = (() => {
+            try { return agentLogPath ? createWriteStream(agentLogPath, { flags: 'a' }) : null; } catch { return null; }
+        })();
+        const relay = (stream, sink) => {
+            if (!stream) return;
+            stream.setEncoding('utf8');
+            stream.on('data', (chunk) => {
+                try { sink.write(chunk); } catch { /* 父流已关不致命 */ }
+                try { childStream?.write(chunk); } catch { /* 磁盘满不致命 */ }
+            });
+        };
+
         const agentProcess = this._spawn(process.execPath, args, {
-            stdio: 'inherit',
-            stderr: 'inherit',
+            stdio: ['ignore', 'pipe', 'pipe'],
             // ★ F-EXEC-102（2026-11-06）：把自己的 pid 告诉子进程，子进程据此做**孤儿自杀**。
             // 为什么需要：agent 用 stdio:'inherit' 起，**没有 IPC**（拿不到 'disconnect'），
             // 而 Windows 上父进程死掉后 process.ppid 不会变成 1 ⇒ 只能靠"定期问 pid 还活着吗"。
@@ -162,6 +190,9 @@ export class AgentProcess {
                 ...(this.agentToken ? { MINDSERVER_TOKEN: this.agentToken } : {}),
             },
         });
+        relay(agentProcess.stdout, process.stdout);
+        relay(agentProcess.stderr, process.stderr);
+
         this._spawnedAt = Date.now();
         
         agentProcess.on('exit', (code, signal) => {

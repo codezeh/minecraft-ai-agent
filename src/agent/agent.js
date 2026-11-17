@@ -11,6 +11,8 @@ import { inspectChatText, resolveLevel, canRunCommand, commandLevel, LEVEL } fro
 // ★ PANEL_SOURCE 已移到 src/model/identity_constants.js（叶子模块），
 //   避免 proxy 为了它反向 import agent.js 形成循环依赖。见下面的 import。
 import { PANEL_SOURCE } from '../model/identity_constants.js';
+// ★ 2026-11-17（用户决策 ③）：公频接话判据的纯函数（可离线测）
+import { shouldRespondToPublicChat } from '../model/chat_routing.js';
 // F-AI-205：这一轮是否算"用过命令"（被权限拒绝不算，否则自提示循环永不自停）
 import { isPermissionDeniedResult, shouldCountAsUsedCommand } from './used_command.js';
 import { ActionManager } from './action_manager.js';
@@ -660,14 +662,13 @@ export class Agent {
             // 第一只就**完全不接公频**。多 bot 场景下表现就是"她突然不理我了"。
             // 现在：多 bot 时只接**点了名的**（消息里出现我的名字）；
             //   单 bot 时保持原样（所有公频都接）。私聊（whisper）两种情况都不受影响。
-            if (serverProxy.getNumOtherAgents() > 0) {
-                const text = String(message ?? '');
-                const me = String(this.name ?? '');
-                // 字符串包含即可：中文玩家习惯写「deepseek 帮我…」也不带 @。
-                // 用 toLowerCase 做不区分大小写的匹配，但保留原名供后续权限判定。
-                const addressed = me.length > 0 && text.toLowerCase().includes(me.toLowerCase());
-                if (!addressed) return;
-            }
+            // ★ 判据抽成纯函数（src/model/chat_routing.js），便于离线穷举边界：
+            //   真机验证要两只 bot + 真人在公频说话，而 RCON 的 say 走 whisper 路径到不了这里。
+            if (!shouldRespondToPublicChat({
+                myName: this.name,
+                message,
+                otherAgentsOnline: serverProxy.getNumOtherAgents(),
+            })) return;
             // ★ R11 CORE-02（相邻点，与 ① 同一条链）：`respondFunc` 是 async，
             //   原来在这里裸调用。它内部虽然有 try/catch，但"以后有人在 try 之前加一行
             //   会抛的代码"就是一次 unhandled rejection ⇒ 顺手接住（成本一行）。

@@ -308,7 +308,13 @@ export class Task {
         if (task_data) {
             console.log('Starting task', task_data.task_id);
             console.log("Task start time set to", this.taskStartTime);
-            if (task_data.task_id.endsWith('hells_kitchen')) {
+            // ★★ 2026-11-17（真 bug）：`task: {}`（有对象但没 task_id）会让这里直接崩 ——
+            //   `task_data` 是 truthy，但 `task_data.task_id` 是 undefined ⇒ `.endsWith` TypeError
+            //   ⇒ agent 进程启动失败、无限重试、**日志里只看到“起不到 10 秒就退出”**。
+            //   实测：用面板 create-agent 建一只新 bot（task 传 {}）必崩。
+            //   修法：先确认 task_id 是非空字符串，再调字符串方法。
+            const _tid = typeof task_data.task_id === 'string' ? task_data.task_id : null;
+            if (_tid && _tid.endsWith('hells_kitchen')) {
                 // Reset hells_kitchen progress when a new task starts
                 hellsKitchenProgressManager.resetTask(task_data.task_id);
                 console.log('Reset Hells Kitchen progress for new task');
