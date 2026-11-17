@@ -30,13 +30,14 @@ import { validateNameFormat } from '../agent/connection_handler.js';
 import {
     identityFileOf, codesFileOf, readStore, writeStore, mutateStore,
     makeCode, addCode, previewStatus, revokeBinding, revokeSessionCodes,
+    bindFromCode,
     DEFAULT_CODE_TTL_MS,
 } from './identity_store.js';
 // 阶段 2 收尾（决策 A）：people 是权威人表；面板人表 + 恢复码 + 改挂 avatar 都在本文件落地
 import {
     peopleFileOf, readPeopleStore, previewPeople, previewRecoveries, personForAvatar,
     mutatePeople, addRecoveryCode, revokeRecoveryCodes, makeRecoveryCode,
-    retireAvatar, linkAvatar, DEFAULT_RECOVERY_TTL_MS, PERSON_STATE, AVATAR_STATE,
+    retireAvatar, linkAvatar, ensurePerson, DEFAULT_RECOVERY_TTL_MS, PERSON_STATE, AVATAR_STATE,
 } from './people_store.js';
 // OPS-003（2026-11-06）：离线模式 + 监听所有网卡 ⇒ 名字可冒用为主人。启动时给出可见告警。
 import {
@@ -2508,6 +2509,11 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
             forgetAgentConn,
             idempotentHandler,
             identityFileOf,
+            // ★ 2026-11-17（面板直接绑定在线玩家）：这三个是 claim 那条路的落库原语乒，
+            //   面板路径跳过“核销码”但必须走**同一套** 人表与绑定写入。
+            ensurePerson,
+            bindFromCode,
+            writeStore,
             isAgentIdentity,
             isStaleAgentConn,
             linkAvatar,

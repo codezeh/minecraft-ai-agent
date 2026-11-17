@@ -32,6 +32,9 @@ export function registerIdentityController(socket, deps) {
         mutateStoreFile, peopleFileOf, personForAvatar, previewPeople, previewRecoveries, previewStatus,
         readPeopleStore, readServerOnlineMode, readStore, recordIdentityEvent, resolveIdentityPolicy,
         retireAvatar, revokeBinding, revokeRecoveryCodes, rootSettings, sourceIpOf, takeToken,
+        // ★ 2026-11-17（identity-bind-player）：面板绑定要用的三个落库原语。
+        //   controller 不许 import 历史目录，必须由装配点注入。
+        ensurePerson, bindFromCode, writeStore,
     } = deps;
 
     // ⚠️ 以下整段从 mindserver.js 的 `io.on('connection')` 内**原样搬来**（连缩进都没动）。
@@ -159,6 +162,70 @@ export function registerIdentityController(socket, deps) {
                     { person: null, avatar: name, by: 'panel' },
                     { avatarId: name, sourceIp: sourceIpOf(socket) });
                 cb({ ok: true, agent: name, code, expiresAt: added.result.expiresAt, ttlMs: DEFAULT_CODE_TTL_MS });
+            } catch (e) {
+                cb({ ok: false, reason: String(e?.message ?? e) });
+            }
+        });
+
+        /**
+         * ★ 2026-11-17（用户决策 ①）：**面板直接把在线玩家设为 owner**。
+         *
+         * 为什么需要它：原来要让玩家拿 owner 权限，必须面板生成码
+         * → 玩家进游戏输 `!claim <码>`。用户反馈「又要进游戏绑定，很麻烦」。
+         *
+         * 安全性：这条路径**不新开口子**——
+         *   · 面板访问本身要 token，而 token 已能启停/销毁 agent（凭据强度原就≥ owner）；
+         *   · 写入走的是和 `!claim` **完全相同** 的三步：ensurePerson → linkAvatar → bindFromCode；
+         *   · 只能绑**人表里已存在或合法名字**，且同一分身已归别人时拒绝（avatar-taken）。
+         *
+         * 与多人多 agent 设计的关系（重要）：
+         *   这里**不碰** `permissions.owner`（单值字符串，改它等于把多人模型降级成单人），
+         *   而是写入「每 agent 一份」的 binding 表 + 共享的 people 表 ——
+         *   于是多个玩家、多只 bot 各自独立认人，且同一个人可以挂多个分身。
+         *   权限判定走 `resolveIdentityAuthority`（people 校真， fail-closed）。
+         */
+        socket.on('identity-bind-player', (agentName, who, callback) => {
+            if (typeof who === 'function') { callback = who; who = {}; }
+            const cb = typeof callback === 'function' ? callback : () => { };
+            if (!isPanelConnection()) {
+                console.warn('[mindserver] 拒绝 identity-bind-player：只允许面板连接');
+                cb({ ok: false, reason: 'panel_only' }); return;
+            }
+            const name = knownAgent(agentName);
+            if (!name) { cb({ ok: false, reason: 'unknown_agent' }); return; }
+            if (!takeToken(socket, 'identity-bind-player', 10, 60000)) { cb({ ok: false, reason: 'rate_limited' }); return; }
+            const playerName = typeof who?.name === 'string' ? who.name.trim() : '';
+            const uuid = typeof who?.uuid === 'string' && who.uuid ? who.uuid : null;
+            const level = typeof who?.level === 'string' && who.level ? who.level : 'owner';
+            if (!playerName) { cb({ ok: false, reason: 'name_required' }); return; }
+            try {
+                // 1) 人表：同一个人可跳 bot / 跳存档（people 是权威表）
+                const linked = mutatePeople((store) => {
+                    const ens = ensurePerson(store, { name: playerName });
+                    const person = ens.result.person;
+                    if (person.state === PERSON_STATE.REVOKED) {
+                        return { store, result: { ok: false, reason: 'person-revoked', name: person.name } };
+                    }
+                    const link = linkAvatar(ens.store, { avatarName: name, personId: person.id });
+                    if (!link.result.ok) return { store: ens.store, result: { ok: false, reason: link.result.reason } };
+                    return { store: ens.store, result: { ok: true, person } };
+                });
+                if (!linked.ok || linked.result?.ok === false) {
+                    cb({ ok: false, reason: linked.result?.reason ?? linked.reason ?? 'people-write-failed' });
+                    return;
+                }
+                // 2) 本 agent 的 binding（uuid 优先；离线服时 uuid 由名字派生，会被标成 weak）
+                const idPath = identityFileOf(name);
+                const idRead = readStore(idPath);
+                const bound = bindFromCode(idRead.store, { code: null, uuid, name: playerName, level });
+                const idWrite = writeStore(idPath, bound.store);
+                if (!idWrite.ok) { cb({ ok: false, reason: `写绑定表失败：${idWrite.reason}` }); return; }
+                console.log(`[mindserver] 面板把玩家 ${playerName} 绑为 ${name} 的 ${level}`
+                    + `（${uuid ? `uuid=${uuid}` : '无 uuid，仅按名字'}）`);
+                recordIdentityEvent('identity.bind.player',
+                    { person: linked.result?.person?.id ?? null, avatar: name, by: 'panel' },
+                    { avatarId: name, sourceIp: sourceIpOf(socket) });
+                cb({ ok: true, agent: name, name: playerName, level, weak: bound.binding?.weak === true });
             } catch (e) {
                 cb({ ok: false, reason: String(e?.message ?? e) });
             }

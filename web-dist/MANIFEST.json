@@ -1,11 +1,11 @@
 {
   "schemaVersion": 2,
   "generatedFrom": "web/dist (Vue3 + Vite console)",
-  "generatedAt": "2026-11-17T09:59:46Z",
+  "generatedAt": "2026-11-17T11:32:04Z",
   "source": {
     "root": "web/",
     "files": 48,
-    "hash": "sha256:89e628563a0b808dc92e7f2c9542ecf70e492eaed6d3f0cdfb4865e6fb75b849",
+    "hash": "sha256:9af449f9d6164d5a4d9f6069c4b01f2496fc804ce1a7046e9b2f6139f4a15ffc",
     "inputs": [
       "src",
       "index.html",
@@ -17,30 +17,30 @@
   },
   "artifact": {
     "files": 17,
-    "hash": "sha256:71d6543f85d0d27e71da42766ed61284d93b8410848ce6d32642cb170f25035e"
+    "hash": "sha256:bab636712a488a1a6923879e85b111749fdf6c46a2396593e2f7f0c18b9d7fef"
   },
   "entryAssets": [
-    "assets/index-ZvlR_-Cc.js",
-    "assets/index-zWUR-IbC.css"
+    "assets/index-95Oah4r4.css",
+    "assets/index-BwnvODcr.js"
   ],
   "note": "镜像用的固化产物。改过 web/ 之后必须重新生成；本清单供 web_dist_manifest_unit 做漂移检测。",
   "files": {
     "assets/BoardView-BbQGd-9e.css": "513c1aae0e6cd1a8fa137e3ab0422d627568db0db461dbb7ab0c39c845b42a0c",
-    "assets/BoardView-Bj2xNuDu.js": "1e415cf8c3b5bdd280b869576e3cf9279e3a1e9c29b952745c00f9fe48d144c3",
+    "assets/BoardView-CXtC0JX9.js": "09496cc45af2f28220a786268e94ef170288f30973418c65d9e21a77a2126888",
     "assets/DebugView-BCrsMnpK.css": "584ec09f0c6f0400209180ca668a029448adb99405c3c0757c31956b3f345b3f",
-    "assets/DebugView-BdWSZHCj.js": "1ffa16f5221352c1264b3e6959fa850cf4db0ecaf233cd8532e9270ca93f011e",
-    "assets/index-ZvlR_-Cc.js": "9c105d629bc5bc20ed34eb155f97446c118a11491c0e2e010bb24903880665e9",
-    "assets/index-zWUR-IbC.css": "3d83996fe78342e2d213358dc52118a5068b72dcf0d356911b716a35b18e09b7",
-    "assets/SettingsView-BPuqO-Aw.js": "dd01ab6d4022ce767503a2cfefb29d3c43339f490540302314dde4b28146c186",
+    "assets/DebugView-QAus59dR.js": "9ef2550eea3c2ab9087ee04ba1066853831ae96149a31b47e24d3cedba31eb7e",
+    "assets/index-95Oah4r4.css": "dfa67624f16dc2c78e259f0488204d3fdf7061632acc833b806c2f42f39c7b34",
+    "assets/index-BwnvODcr.js": "02a026316a76e79ba5813c23006af05179500d807a6d9bceffc7282da4abeacc",
+    "assets/SettingsView-C0knhwe6.js": "9a1bb2ea4046861251ac32faa3706d25516c966c7386f6e5239519d8e81d7ea1",
     "assets/SettingsView-DEUDKg6-.css": "b69036a71ba8981c5bc7460ddbf69f68696a8456a743eae5ea59511f80dfb96b",
     "assets/SetupView-BqKzODKg.css": "0f0589a38ca37ab4614996ad04f01046af2d6ccd2c0d9b58083be9e9c9da7e70",
-    "assets/SetupView-iX_RyoxF.js": "b3c423a227b5bab027b9b0a1554b0c0de46105f45a790382cffa828f8cc8df58",
+    "assets/SetupView-RnZp3b2l.js": "ec16ba4f57c9ee4ea31a18a7ed6db685e22967ca97ae6964b81d460abfe7df83",
+    "assets/TerrainView-BPfccNLW.js": "605ddf19b1863b320f293d0921cae8b497ae3e884aa686461ccb40c5bb56b03a",
     "assets/TerrainView-BQnAFgbc.css": "cdc64c2a4876bfeefb4b8a0ab5d20dfb9d10581d1f8c2387f64cdbd854e98888",
-    "assets/TerrainView-DjNOdVap.js": "c56a13738fddf2028d54a54c07f32a12fc2dfb13d130253289704c94b8e14075",
-    "assets/VaultView-C-U5SSQO.js": "59caa5853b4f4ac6f59e612baddd3772d2d8a90cc2e0ca1216368dc506d90208",
+    "assets/VaultView-BMCFMa24.js": "47ea4baab622eacd898aa78727872845feefcd7071c0c525df175b2624f057a4",
     "assets/VaultView-Q2fX6J0G.css": "1c866b707a6493d09c159e260229c0097de32a2507fad3ef451775e29caf6a64",
-    "assets/WorldView-BOQokzd3.js": "e7633ef85da73d16672c1df4834c9f6279f7c50b3b3c6978ee31d51a6e6fa311",
     "assets/WorldView-DaAOR01q.css": "680f3eea8ade8cfe56fd884fc36b404650fc6f4e5980cdfa21ff9744c391ea36",
-    "index.html": "ae4d279fbc93fd978c2ed9e9fe3a5eb4fdd594d5574c887a8a06e2e682345eb2"
+    "assets/WorldView-RRymjtgT.js": "ce0e99b5b859d056c6cc8d7ecff1dbd5c6fad5cee1f56bf735194b5b4ad1c7a0",
+    "index.html": "99e0545c971476789398790a5afb054c81d1f2fb814662da28bd10485e054414"
   }
 }
