@@ -196,10 +196,13 @@ export function parseCommandMessage(message) {
     for (let i = 0; i < params.length; i++) {
         const param = params[i];
         if (i >= args.length) {
-            // 只有声明了 default 的参数才允许省略；否则照旧报缺参数
-            if (!Object.prototype.hasOwnProperty.call(param, 'default'))
+            // ★ 2026-11-17：可省略有**两种**声明方式，此前只认 'default'，
+            //   导致 `optional: true` 是死标记（actions.js/queries.js 各有一处写了但不生效）。
+            //   两者语义同一件事：“可以不传”。
+            const canOmit = Object.prototype.hasOwnProperty.call(param, 'default') || param.optional === true;
+            if (!canOmit)
                 return `Command ${command.name} is missing param '${paramNames[i]}'.`;
-            args.push(param.default);
+            args.push(Object.prototype.hasOwnProperty.call(param, 'default') ? param.default : undefined);
             continue;
         }
         //Remove any extra characters

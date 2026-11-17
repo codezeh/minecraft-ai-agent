@@ -214,7 +214,10 @@ export const actionsList = [
         description: 'Go to the given player.',
         params: {
             'player_name': {type: 'string', description: 'The name of the player to go to.'},
-            'closeness': {type: 'float', description: 'How close to get to the player.', domain: [0, Infinity]}
+            // ★ 2026-11-17：perform 里本来就有 `closeness ?? 3` 兜底，但参数声明没给
+            //   default ⇒ 校验先报“缺参数”，兜底永远走不到。
+            //   声明与实现对齐：给与实现相同的默认值 3。
+            'closeness': {type: 'float', description: 'How close to get to the player (default 3).', domain: [0, Infinity], default: 3}
         },
         perform: runAsAction(async (agent, player_name, closeness) => {
             // ★ 2026-10-27：去掉 companion_mode 开关，!goToPlayer **无条件**走 goToPlayerTask。
