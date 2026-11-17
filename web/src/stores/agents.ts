@@ -684,6 +684,24 @@ export function issueIdentityCode(agentName = currentAgent.value?.name): Promise
   return request<IssuedIdentityCode>('identity-issue-code', agentName)
 }
 
+/**
+ * ★ 2026-11-17：面板直接把**在线玩家**设为身份（不用让玩家进游戏输 !claim）。
+ *
+ * 服务端写入走的是和 `!claim` 完全相同的三步（ensurePerson → linkAvatar → bindFromCode），
+ * 只是跳过了“核销码”——因为面板持有人已经过 token 鉴权。
+ * 不会碰 `permissions.owner`（单值），所以多人多 agent 各自独立认人不受影响。
+ */
+export function bindIdentityPlayer(
+  playerName: string,
+  level: 'owner' | 'trusted' = 'owner',
+  opts: { uuid?: string | null; agentName?: string } = {},
+): Promise<{ ok: boolean; agent?: string; name?: string; level?: string; weak?: boolean; reason?: string }> {
+  const agentName = opts.agentName ?? currentAgent.value?.name
+  if (!agentName) return Promise.reject(new Error('没有选中的 agent'))
+  if (!playerName) return Promise.reject(new Error('缺少玩家名'))
+  return request('identity-bind-player', agentName, { name: playerName, level, uuid: opts.uuid ?? null })
+}
+
 /** 查当前绑定与未核销的码（不含码本身）。 */
 export function identityStatus(agentName = currentAgent.value?.name): Promise<IdentityStatus> {
   if (!agentName) return Promise.reject(new Error('没有选中的 agent'))

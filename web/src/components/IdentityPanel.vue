@@ -15,7 +15,8 @@
  */
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import {
-  currentAgent, issueIdentityCode, identityStatus, unbindIdentity,
+  currentAgent, currentState, issueIdentityCode, identityStatus, unbindIdentity,
+  bindIdentityPlayer,
   issueRecoveryCode, revokeRecoveryCode, relinkAvatar,
   type IdentityBindingRow, type IdentityMode, type IdentityPersonRow, type IdentityRecoveryRow,
 } from '../stores/agents'
@@ -80,6 +81,39 @@ const remainSec = computed(() => {
 const hasCode = computed(() => code.value !== '' && remainSec.value > 0)
 
 const agentName = computed(() => currentAgent.value?.name || '')
+
+// ★ 2026-11-17（用户决策 ①）：在线玩家一键设为身份，不用让玩家进游戏输 !claim。
+//   数据源是已有的 state.nearby.humanPlayers（QuickCommands 也用它做补全），不新增任何数据通道。
+const onlinePlayers = computed<string[]>(() => {
+  const st: any = currentState.value
+  const list = st?.nearby?.humanPlayers
+  return Array.isArray(list) ? list.filter((x: unknown) => typeof x === 'string' && x) : []
+})
+const bindBusy = ref<string | null>(null)
+const bindMsg = ref<{ kind: 'ok' | 'bad'; text: string } | null>(null)
+
+async function bindPlayer(playerName: string) {
+  if (!agentName.value || bindBusy.value) return
+  bindBusy.value = playerName
+  bindMsg.value = null
+  try {
+    const r = await bindIdentityPlayer(playerName, 'owner')
+    if (r?.ok) {
+      bindMsg.value = {
+        kind: 'ok',
+        text: `已把「${playerName}」设为主人`
+          + (r.weak ? '（注意：离线服下这是弱绑定，同名可冒用）' : ''),
+      }
+      await refresh()
+    } else {
+      bindMsg.value = { kind: 'bad', text: '绑定失败：' + humanize(r?.reason ?? 'unknown') }
+    }
+  } catch (e: any) {
+    bindMsg.value = { kind: 'bad', text: '绑定失败：' + (e?.message ?? String(e)) }
+  } finally {
+    bindBusy.value = null
+  }
+}
 
 /**
  * ★ P2-9：两个**独立**的回执守卫（身份状态 / 绑定码）。
@@ -322,6 +356,21 @@ onUnmounted(() => { /* 无本地定时器需要清理（PERF-12） */ })
       <b>你用面板就不用绑定</b>：面板已经按主人级限认可（靠 token），
       直接就能让她做任何事。
       <b>绑定只为了游戏内玩家</b>：他们在游戏里发指令时，靠这张表定等级。不给他们开权就不用管。
+    </div>
+
+    <!-- ★ 2026-11-17：一键绑定在线玩家（替代「生成码 → 进游戏输 !claim」） -->
+    <div class="small" style="margin:6px 0;padding:6px 8px;background:#f6f8fa;border-radius:4px">
+      <template v-if="onlinePlayers.length">
+        <div><b>在线玩家</b>：点一下就设为主人（不用让他输码）</div>
+        <div style="margin-top:4px">
+          <button v-for="p in onlinePlayers" :key="p" class="tiny" style="margin-right:6px"
+                  :disabled="bindBusy !== null" @click="bindPlayer(p)">
+            {{ bindBusy === p ? '绑定中…' : '把「' + p + '」设为主人' }}
+          </button>
+        </div>
+      </template>
+      <div v-else class="faint">现在没人在线。玩家进入游戏后，这里会出现他的名字。</div>
+      <div v-if="bindMsg" :class="bindMsg.kind === 'ok' ? 'ok' : 'bad'" style="margin-top:4px">{{ bindMsg.text }}</div>
     </div>
 
     <!-- ★ t27：当前模式（离线 / 正版验证）+ 生效的 owner 策略 -->
