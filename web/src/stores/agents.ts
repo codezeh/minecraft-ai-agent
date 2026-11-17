@@ -485,7 +485,10 @@ export async function say(text: string): Promise<boolean> {
     return false
   }
   // WEB-001：断线时不发（否则事件躺在 sendBuffer 里，重连后突然执行一条"迟到指令"）。
-  const r = await emitControl('send-message', a.name, { from: 'ADMIN', message: msg })
+  // ★ 2026-11-17（用户决策 ②）：`from` 不再用假玩家名 'ADMIN'。
+  //   服务端已强制改成 PANEL_SOURCE（中文「面板」，不可能是 MC 玩家名），
+  //   这里传同一个值，避免两边不一致、也避免日志里出现一个假玩家。
+  const r = await emitControl('send-message', a.name, { from: '面板', message: msg })
   if (!r.ok) {
     setError(humanizeControl(r.code, r.message))
     return false
