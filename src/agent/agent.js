@@ -888,6 +888,23 @@ export class Agent {
      *              `self_prompter.author`（设 !goal 的那个人）的主人权限；
      *              其它内部回合（初始化/死亡/对话超时/模式重提示）一律 author=null ⇒ 信任级。
      */
+    /**
+     * ★ 2026-11-17（C）：「进度签名」——位置 + 背包总件数。
+     *
+     * 为什么用这两个：用户那次的死局里她试了 15 次，
+     * 而**位置一直没变、背包一直没变** —— 这就是「卡住」的
+     * 可度量定义，不需要靠錮误文案猜。
+     */
+    progressSignature() {
+        try {
+            const pos = this.bot?.entity?.position;
+            const p = pos ? `${Math.round(pos.x)},${Math.round(pos.y)},${Math.round(pos.z)}` : 'nopos';
+            let n = 0;
+            try { n = (this.bot?.inventory?.items?.() ?? []).reduce((a, i) => a + (i?.count ?? 1), 0); } catch { n = 0; }
+            return `${p}|${n}`;
+        } catch { return 'unknown'; }
+    }
+
     async handleMessage(source, message, max_responses=null, opts={}) {
         // ★★★ r12 / R3（加固，2026-11-15）：**回合内嵌套调用**的检测。
         //
@@ -1042,8 +1059,35 @@ export class Agent {
                     this.history.add(source, message);
                 }
                 let execute_res = await executeCommand(this, message, perm);
-                if (execute_res) 
+                if (execute_res)
                     this.routeResponse(source, execute_res, { internal: is_internal });
+
+                // ★ 2026-11-17（C）：**连续 3 次无进展就停手**，不许无限重试。
+                //   实测证据：18:50–18:53 三分钟内她试了 15 次（换名字/换位置/垫脚/
+                //   采海带/找 ADMIN…），每次都是一轮完整 LLM 调用。
+                //   判据用「进度签名」而不是错误文案：查询/待机类命令本来就不改状态。
+                const NO_STATE_CHANGE = new Set(['!map', '!stop', '!stay']);
+                if (!NO_STATE_CHANGE.has(user_command_name)) {
+                    const w = this._stallWatch || (this._stallWatch = { sig: null, count: 0, msg: null });
+                    // 换了一条新指令 ⇒ 重新计数（新意图不算重试）
+                    if (w.msg !== message) { w.count = 0; w.msg = message; }
+                    const sig = this.progressSignature();
+                    if (w.sig === sig) w.count += 1;
+                    else { w.sig = sig; w.count = 0; }
+                    if (w.count >= 3) {
+                        w.count = 0;
+                        const inWater = this.bot?.entity?.isInWater === true;
+                        const hint = inWater
+                            ? '我在水里/水下，放不了方块、也够不到目标（需要先上岸）'
+                            : '目标可能够不到、方块名不对、或环境不允许';
+                        this.routeResponse(source,
+                            `我已经连续 3 次没有进展（位置与背包都没变）。${hint}。`
+                            + '我先停下，不再重试——你给个新方向，或把我带过去就行。',
+                            { internal: is_internal });
+                        // 停掉目标循环，否则心跳会继续重试
+                        try { this.self_prompter?.pause?.(); } catch { /* 暂停失败不影响主流程 */ }
+                    }
+                }
                 return true;
             }
         }

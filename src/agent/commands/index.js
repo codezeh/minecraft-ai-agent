@@ -57,9 +57,66 @@ export const COMPANION_COMMANDS = [
  * 配套：`settings_spec.json` 已正式声明该键（default `true` = 收敛），
  * 它因此不再挂在 `tools/settings_check.mjs` 的 KNOWN_UNDECLARED 例外里。
  */
-export function isVisibleToModel(commandName) {
+// ────────────────────────────────────────────────────────────────────────
+// ★ 2026-11-17（用户反馈「随机应变能力太差」）：按场景开放工具。
+//
+// 真实证据：她在海里泡了 8 分钟、试了 15 次都没出来，而 `!goToSurface`
+// **就在仓库里**（actions.js 的 `!goToSurface`），只是不在那 8 条白名单里 ⇒ 她看不见。
+// 同理：背包里有 192 个圆石却说「没有递东西的操作」，而 `!givePlayer` 存在且描述写着
+// 「ALWAYS use this when a player asks for items」。
+//
+// 所以问题不是技能太少（68 条命令），是**88% 的工具被藏了**。
+// 但也不能全塞进提示词（上下文变长、选择困难），所以按场景加：
+//   · 水里  ⇒ `!goToSurface`（直接解决那次的死局）
+//   · 有物品 + 有玩家在线 ⇒ `!givePlayer` / `!discard`
+//   · 背包有食物 ⇒ `!consume`；有可穿戴 ⇒ `!equip`
+//   · 始终可用 ⇒ `!goToCoordinates`（地图给了坐标却没办法走过去，就是这一条缺失）
+// 控制在 ≤ 15 条（基础 8 + 场景最多 7）。
+// ────────────────────────────────────────────────────────────────────────
+
+/** 无条件可用的工具（不依赖环境）。 */
+const ALWAYS_ON_UTILITY = ['!goToCoordinates'];
+
+/**
+ * 从 agent/bot 提取廉价场景信号（**不做世界扫描**，避免每轮提示词都跑重请求）。
+ * 只读 bot.entity / inventory / players 三个已在内存里的东西。
+ */
+export function commandContextOf(agent) {
+    const bot = agent?.bot;
+    const ent = bot?.entity;
+    let items = [];
+    try { items = bot?.inventory?.items?.() ?? []; } catch { items = []; }
+    const selfName = bot?.username;
+    let others = [];
+    try { others = Object.keys(bot?.players ?? {}).filter((n) => n !== selfName); } catch { others = []; }
+    const nameOf = (i) => String(i?.name ?? '');
+    return {
+        inWater: !!(ent?.isInWater === true
+            || (typeof ent?.oxygenLevel === 'number' && ent.oxygenLevel < 20)),
+        hasItems: items.length > 0,
+        hasFood: items.some((i) => /(bread|apple|carrot|potato|beetroot|beef|porkchop|chicken|mutton|rabbit|cod|salmon|tropical_fish|kelp|cookie|melon|berries)/.test(nameOf(i))),
+        hasEquippable: items.some((i) => /_(helmet|chestplate|leggings|boots)$|_(sword|pickaxe|axe|shovel|hoe)$/.test(nameOf(i))),
+        otherPlayersOnline: others.length > 0,
+    };
+}
+
+/** 根据场景得到额外可见的命令。 */
+export function scenarioCommandsFor(ctx) {
+    const out = [...ALWAYS_ON_UTILITY];
+    if (!ctx) return out;
+    if (ctx.inWater) out.push('!goToSurface');
+    if (ctx.hasItems && ctx.otherPlayersOnline) out.push('!givePlayer', '!discard');
+    if (ctx.hasFood) out.push('!consume');
+    if (ctx.hasEquippable) out.push('!equip');
+    return out;
+}
+
+export function isVisibleToModel(commandName, ctx = null) {
     if (settings.companion_mode === false) return true;   // 显式关闭收敛 ⇒ 全开
-    return COMPANION_COMMANDS.includes(commandName);      // 默认（含键缺失）⇒ 收敛
+    if (COMPANION_COMMANDS.includes(commandName)) return true;
+    // ★ 场景覆盖：传了 ctx 就按环境多给几条；没传（旧调用点）保持原行为。
+    if (!ctx) return false;
+    return scenarioCommandsFor(ctx).includes(commandName);
 }
 
 let suppressNoDomainWarning = true;
@@ -591,6 +648,8 @@ export async function executeCommand(agent, message, perm = {}) {
 }
 
 export function getCommandDocs(agent) {
+    // ★ 每次生成文档只取一次场景信号（廉价：读内存里的 entity/inventory/players）
+    const _ctx = commandContextOf(agent);
     const typeTranslations = {
         //This was added to keep the prompt the same as before type checks were implemented.
         //If the language model is giving invalid inputs changing this might help.
@@ -609,7 +668,7 @@ export function getCommandDocs(agent) {
             continue;
         }
         // 陪玩模式：只把 7 条命令写进提示词（方案 §12）。
-        if (!isVisibleToModel(command.name)) {
+        if (!isVisibleToModel(command.name, _ctx)) {
             continue;
         }
         docs += command.name + ': ' + command.description + '\n';
