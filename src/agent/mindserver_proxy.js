@@ -7,6 +7,8 @@ import { bindSocket, sendBotChat } from './mindserver_wire.js';
 import { botsRootOf, mapDirOf } from './library/bot_paths.js';
 import { setSettings } from './settings.js';
 import { getFullState } from './library/full_state.js';
+// ★ 2026-11-17（用户决策 ②）：面板消息的发言人标识（非玩家名，玩家名只允许 [A-Za-z0-9_]）
+import { PANEL_SOURCE } from '../model/identity_constants.js';
 import { since as traceSince, stats as traceStats, clear as traceClear, onPush as traceOnPush } from './library/trace_bus.js';
 import { startLoopLagWatch, describeLoopLag } from '../utils/loop_lag.js';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -466,7 +468,9 @@ class MindServerProxy {
         try {
             // ★ 2026-11-17：这条来自**面板**（socket 已过 token 鉴权）。
             //   传 fromPanel 让命令按 owner 级执行；否则用户必须进游戏 !claim 才能用高级命令。
-            const running = this.agent.respondFunc(data?.from, data?.message, { fromPanel: true });
+            // ★ 2026-11-17（用户决策 ②）：发言人**强制改成 PANEL_SOURCE**，不用面板传来的
+            //   `from`（前端写的 'ADMIN' 是个假玩家名，她会去 !goToPlayer("ADMIN")）。
+            const running = this.agent.respondFunc(PANEL_SOURCE, data?.message, { fromPanel: true });
             // 同步实现（测试桩 / 异常路径）返回 undefined 时没有 rejection 可接
             if (running && typeof running.catch === 'function') {
                 running.catch((error) => {

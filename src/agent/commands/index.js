@@ -425,6 +425,10 @@ export function playerUuidOf(agent, author) {
  * @returns {{enabled:boolean, legacyNames:boolean, resolve:Function|null}}
  */
 export function identityContextOf(agent) {
+    // ★ 2026-11-17：**测试注入点**。单元测试要验三级闸门，但不该为此去建一套
+    //   identity.json 磁盘目录。它只在对象上显式存在时生效，生产路径（agent 实例）永远不会有这个字段。
+    //   为什么不去读真实绑定表：那会让每次判权都碰磁盘，而且用例得先造一个真实存档目录。
+    if (agent && typeof agent === 'object' && agent.__identityStub) return agent.__identityStub;
     const perms = agent?.prompter?.profile?.permissions ?? {};
     const profileCfg = (perms && typeof perms.identity === 'object' && perms.identity) ? perms.identity : {};
     const settingsCfg = (settings && typeof settings.identity_binding === 'object' && settings.identity_binding)

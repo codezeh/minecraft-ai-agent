@@ -7,6 +7,10 @@ import { initBot } from '../utils/mcdata.js';
 import { containsCommand, commandExists, executeCommand, truncCommandMessage, isAction, blacklistCommands } from './commands/index.js';
 // 聊天输出安检 + 斜杠命令白名单（M1 安全，08 §5 / 09 §4）
 import { inspectChatText, resolveLevel, canRunCommand, commandLevel, LEVEL } from './permissions.js';
+
+// ★ PANEL_SOURCE 已移到 src/model/identity_constants.js（叶子模块），
+//   避免 proxy 为了它反向 import agent.js 形成循环依赖。见下面的 import。
+import { PANEL_SOURCE } from '../model/identity_constants.js';
 // F-AI-205：这一轮是否算"用过命令"（被权限拒绝不算，否则自提示循环永不自停）
 import { isPermissionDeniedResult, shouldCountAsUsedCommand } from './used_command.js';
 import { ActionManager } from './action_manager.js';
@@ -650,8 +654,20 @@ export class Agent {
         this.bot.on('whisper', respondFunc);
         
         this.bot.on('chat', (username, message) => {
-            if (serverProxy.getNumOtherAgents() > 0) return;
-            // only respond to open chat messages when there are no other agents
+            // ★ 2026-11-17（用户决策 ③）：**多 bot 时按名字路由**，不再一刀切。
+            //
+            // 原来：`getNumOtherAgents() > 0` 就 `return` —— 只要在线第二只 bot，
+            // 第一只就**完全不接公频**。多 bot 场景下表现就是"她突然不理我了"。
+            // 现在：多 bot 时只接**点了名的**（消息里出现我的名字）；
+            //   单 bot 时保持原样（所有公频都接）。私聊（whisper）两种情况都不受影响。
+            if (serverProxy.getNumOtherAgents() > 0) {
+                const text = String(message ?? '');
+                const me = String(this.name ?? '');
+                // 字符串包含即可：中文玩家习惯写「deepseek 帮我…」也不带 @。
+                // 用 toLowerCase 做不区分大小写的匹配，但保留原名供后续权限判定。
+                const addressed = me.length > 0 && text.toLowerCase().includes(me.toLowerCase());
+                if (!addressed) return;
+            }
             // ★ R11 CORE-02（相邻点，与 ① 同一条链）：`respondFunc` 是 async，
             //   原来在这里裸调用。它内部虽然有 try/catch，但"以后有人在 try 之前加一行
             //   会抛的代码"就是一次 unhandled rejection ⇒ 顺手接住（成本一行）。
@@ -1349,12 +1365,47 @@ export class Agent {
             // if we're in an ongoing conversation with the other bot, send the response to it
             convoManager.sendToBot(to_player, message);
         }
+        else if (to_player === PANEL_SOURCE) {
+            // ★ 2026-11-17（用户决策 ②）：面板来源的回复**不进游戏公频**。
+            //   原来也走 openChat ⇒ 你在面板说的话她会在游戏里念一遍，别人都看得见。
+            //   现在只走面板通道（sendOutputToServer），实现「更隐蔽」。
+            this.openPanelOnly(message);
+        }
         else {
             // otherwise, use open chat
             this.openChat(message);
             // note that to_player could be another bot, but if we get here the conversation has ended
         }
         return Promise.resolve(); // 契约：恒返回 Promise（原来靠 async 关键字保证）
+    }
+
+    /**
+     * ★ 2026-11-17：只回面板，不进游戏公频。
+     *
+     * 为什么需要它：`routeResponse` 原来一律走 `openChat`，而 `openChat` 里有
+     * `this.bot.chat(message)` —— 于是你在面板上跟她说的话，她会在游戏里公开念一遍。
+     * 面板通道本来就有 `sendOutputToServer`（面板能看到），所以只需跳过游戏那两步。
+     *
+     * 保留的：安全检查（以 `/` 开头被拦）与翻译——它们与“发到哪”无关。
+     */
+    async openPanelOnly(message) {
+        let to_translate = message;
+        let remaining = '';
+        const command_name = containsCommand(message);
+        const translate_up_to = command_name ? message.indexOf(command_name) : -1;
+        if (translate_up_to != -1) {
+            to_translate = to_translate.substring(0, translate_up_to);
+            remaining = message.substring(translate_up_to);
+        }
+        let text = message;
+        try { text = (await handleTranslation(to_translate)).trim() + ' ' + remaining; } catch { text = message; }
+        const chat_verdict = inspectChatText(text);
+        if (!chat_verdict.allowed) {
+            console.warn(`[安全] ${this.name} 的回复以 / 开头，已拦截（${chat_verdict.reason}）：${text.slice(0, 80)}`);
+            sendOutputToServer(this.name, '[已拦截：回复以 / 开头] ' + text);
+            return;
+        }
+        sendOutputToServer(this.name, text.replaceAll('\n', ' '));
     }
 
     async openChat(message) {

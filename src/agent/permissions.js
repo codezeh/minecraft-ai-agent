@@ -192,10 +192,12 @@ function warnBindingRequiredOnce() {
     //   为什么强调：这行在"未绑定玩家每次发言"的路径上，任何未定义标识符都会让
     //   resolveLevel 抛异常（连降级为 guest 都做不到）—— 所以只用**本模块已定义的常量**，
     //   不要把按钮名再抄一遍字面量（那样改文案时会漏改，退回"话术指向不存在的按钮"）。
-    console.warn('[permissions] 取码：打开面板 → ' + PANEL_CODE_LOCATION
-        + '；让玩家在游戏里输入 !claim <那个码> 完成绑定。');
-    console.warn('[permissions] 想退回"按名字"的老行为：profile 里设 '
-        + '"permissions": { ..., "identity": { "legacy_profile_names": true } }。');
+    // ★ 2026-11-17（用户决策 ①）：**没有"退回按名字"这条路了**，所以不能再这样指引。
+    //   现在绑定有两条路：面板一键绑定在线玩家（推荐），或游戏内 !claim。
+    console.warn('[permissions] 绑定方法：面板 →「玩家身份」→ 在线玩家旁点一下（推荐）；'
+        + '或在游戏里输 !claim <码>（码从 ' + PANEL_CODE_LOCATION + '取）。');
+    console.warn('[permissions] 注意：profile 里的 permissions.owner **不再直接授权**，'
+        + '它只能作为初始绑定的种子。');
 }
 
 /**
@@ -228,55 +230,56 @@ export function resolveLevel({ author, permissions, isOtherBot = false, internal
     //   为什么要 uuid 优先：离线服务器（online-mode=false）**不校验名字**，
     //   名字是客户端自己报的；uuid 至少在"同一个客户端"内稳定（换客户端仍可造假，
     //   所以这套机制的本质是"面板持有人 = 主人"，而不是"我认得你的 uuid"）。
+    // 2) ★ 2026-11-17（修复）：**别的 bot 必须在绑定查询之前被排除**。
+    //   原来 `isOtherBot` 在 binding 之后，于是"另一只同名 bot" 能命中绑定表拿到 owner 权限。
+    //   注释自己就写着「判在 owner 之前，免得同名 bot 混过去」—— 实现却在后面。
+    //   现在顺序对了：内部 → 别的 bot → 绑定表 → 其余。
+    if (isOtherBot) return LEVEL.OTHER;
+
+    // 3) 身份绑定（唯一权威）。查不到 ⇒ 下面按是否启用了身份系统决定。
     const binding = identity && identity.enabled && typeof identity.resolve === 'function'
         ? identity.resolve({ uuid, name })
         : null;
     if (binding && binding.level) return binding.level;
 
-    // 2) 没有发言人（代码路径漏传 author）：给「信任」，不给主人权。
-    //    为什么不给主人权：主人级必须伴随真主人的 author；空 author 只可能是内部漏传。
-    //    注意：玩家聊天一定带非空 username，所以这一条**不可能**被玩家命中
-    //    （BOT-001 之前它同时命中 'system'/'internal'/'self' 和同名玩家，那是漏洞）。
+    // 4) 没有发言人（代码路径漏传 author）：给「信任」，不给主人权。
+    //    注意：玩家聊天一定带非空 username，所以这一条**不可能**被玩家命中。
     if (!name) return LEVEL.TRUSTED;
 
-    // 3) 别的 bot：只聊天（08 §5）。判在 owner 之前，免得同名 bot 混过去
-    if (isOtherBot) return LEVEL.OTHER;
-
-    // 4) ★ 身份绑定已启用、且没显式打开"按名字兼容回退" ⇒ **一律 guest**。
-    //    这就是"改客户端名冒充 owner"被堵死的地方：名字在这条路上不再产生任何权限。
-    if (identity && identity.enabled && identity.legacyNames !== true) {
+    // ★ 2026-11-17（用户决策 ①）：**启用了身份系统就只信绑定表**（上面 1.5 步），
+    //   名字在这条路上不再产生任何权限。
+    if (identity && identity.enabled) {
         warnBindingRequiredOnce();
         return LEVEL.OTHER;
     }
 
-    // 4) 配了主人：主人 / 信任名单 / 其余
+    // ── 以下为**未启用身份系统**时的名字口径（老调用方 / 离线单元测试依赖它）──
+    // 保留理由：r6_agent_runtime_unit 的 #43 明确要求「不传 identity 仍按老口径」。
+    // 它不是后门：生产启动时 identity 总是已启用的（mindserver 绑定 identityContextOf），
+    // 所以这条只在单测 / 未接入身份的调用上生效。
     if (owner) {
-        if (name === owner) return LEVEL.OWNER;      // 原样比较，区分大小写
+        if (name === owner) return LEVEL.OWNER;
         if (trusted.includes(name)) return LEVEL.TRUSTED;
         return LEVEL.OTHER;
     }
+    return LEVEL.OTHER;
 
-    // 5) 没配主人：**默认拒绝**（F-AI-201，2026-11-06 变更；原来是「人人按信任」）
+    // ★★ 2026-11-17（用户决策 ①）：**删掉「按名字认人」整条静默回退**。
     //
-    // 为什么改：原来"没配 owner ⇒ 人人 TRUSTED"意味着**新装的机器上任何一个进服的玩家**
-    // 都能用 48 条信任级命令驱动 bot —— 而模型回合本身也按 TRUSTED 执行，于是"提示注入
-    // → 驱动工具调用"这条链在默认配置下完全打开。提示层围栏可以被绕过，所以必须有执行侧判据，
-    // 而最省事、最不会误伤的就是这条：**没声明主人，就不要替任何人做事**。
-    //
-    // 为什么不需要保留"急停"：既然没人能设目标（`!goal` 已是 OWNER_ONLY，见 F-AI-202），
-    //   也就不存在"需要别人来叫停的失控目标"这个场景。owner 一旦配上，TRUSTED/OWNER 全部恢复。
-    //
-    // 运维要求：profile 里必须写 `permissions.owner`。本仓 `deepseek` / `defaults/*` 实测 owner
-    //   为 null ⇒ 用这些 profile 会"什么命令都没反应"，这是**有意的 fail-closed**，不是 bug。
-    // ★ 一次性警告（captain 补）：这条 fail-closed 会让"没配 owner 的 profile"里
-    //   所有聊天命令静默失效 —— 用户只会看到"她不听我说话了"，无从判断原因。
-    //   实测 profiles/defaults/*、deepseek.json、claude.json 等 owner 全为 null。
-    //   把静默故障变成有解释的故障：第一次命中时打印一次修法。
-    if (!globalThis.__noOwnerWarned) {
-        globalThis.__noOwnerWarned = true;
-        console.warn('[permissions] 这个 profile 没有配置 permissions.owner ⇒ 所有玩家聊天命令都不响应（F-AI-201 fail-closed）。');
-        console.warn('[permissions] 修法：在该 profile 里加 "permissions": { "owner": "<你的游戏名>" }。');
+    // 为什么删：原来有两套判据并存——people 表（权威）和
+    // profile.permissions.owner（单值字符串）。两套并存的后果是：
+    //   · 多人场景下 owner 只能写一个人，第二个人永远进不来；
+    //   · 名字在离线服上是客户端自报的，「改名冒充」这条口子又回来了。
+    // 现在只信**一个**地方：第 1.5 步的 identity binding（底层是 people 表校真）。
+    // profile.permissions.owner 不再直接产生任何权限；它只能作为
+    // 「启动时写进 people 表的种子」（种子物化在面板/装配层做，不在判据里）。
+    // 代价（已知且接受）：没在面板绑定过的人一律 OTHER（只聊天）—— fail-closed。
+    if (!globalThis.__noBindingWarned) {
+        globalThis.__noBindingWarned = true;
+        console.warn('[permissions] 现在只信身份绑定表（people 表校真）：没绑定过的人一律只能聊天。');
+        console.warn('[permissions] 绑定方法：打开面板 → 「玩家身份」→ 在线玩家旁边点一下。');
     }
+    return LEVEL.OTHER;
 
     return LEVEL.OTHER;
 }

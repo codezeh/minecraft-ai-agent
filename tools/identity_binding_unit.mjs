@@ -176,12 +176,14 @@ const now = Date.now();
     check('B4 ★ 面板解绑 → guest（立刻生效，不用重启）',
         removed === 1 && afterUnbind === LEVEL.OTHER, `${afterUnbind} removed=${removed}`);
 
-    // 兼容回退：只有显式打开 legacy 才按名字给权限（且它不安全，要有日志）
+    // ★ 2026-11-17（用户决策 ①）：**逃生门已删**。旧断言是「设 legacy=true 就按名字给 owner」；
+    //   现在是反向：**即使设了也不授权**（名字在启用身份系统后不再产生任何权限）。
+    //   这是把可能被误用的开关彻底关死，不是放宽。
     const legacy = resolveLevel({
         author: 'Zeh', uuid: 'uuid-impostor', permissions: OWNER_PERMS,
-        identity: { enabled: true, legacyNames: true, resolve: null },
+        identity: { enabled: true, legacyNames: true, resolve: () => null },
     });
-    check('B5 legacy_profile_names=true 才回退"按名字给 owner"（默认关）', legacy === LEVEL.OWNER);
+    check('B5 legacy_profile_names=true 也不再按名字授 owner（逃生门已删）', legacy === LEVEL.OTHER);
 
     // 关掉绑定 = 回到审计前行为（留给没迁移的部署）
     const off = resolveLevel({

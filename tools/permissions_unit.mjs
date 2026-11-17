@@ -125,14 +125,37 @@ check('主人清单与信任清单不重叠',
     OWNER_ONLY_COMMANDS.filter(n => TRUSTED_COMMANDS.includes(n)).join(','));
 
 // ── 8. 端到端：假 agent + 真命令表 ───────────────────────
-function makeAgent({ permissions, name = 'deepseek' } = {}) {
+function makeAgent({ permissions, name = 'deepseek', bound = true } = {}) {
     const calls = { cleared: 0, goal: null, authorSeenInPerform: undefined };
     const agent = {
         name,
-        // ★ R4 t13：这些用例钉的是「名字 → 等级」这张表，而那条路现在是**兼容回退**，
-        //   只有 profile 显式 legacy_profile_names 才生效（默认 fail-closed）。
-        //   新契约（未绑定 ⇒ guest、持码 ⇒ owner）在下面的 8e 段和 identity_binding_unit 里。
-        prompter: { profile: { permissions: { ...(permissions ?? {}), identity: { legacy_profile_names: true } } } },
+        // ★ 2026-11-17（用户决策 ①）：**名字不再授权**，只信绑定表。
+        //   所以这些用例要测的「主人/信任/其他」三级闸门，得通过**绑定**来给权（模拟已在面板绑过）。
+        //   这不是放宽：就算名字写成 owner，identity 为空也只能是 other（见 8a 段 Stranger 与下面的 unbound 用例）。
+        prompter: {
+            profile: {
+                permissions: {
+                    ...(permissions ?? {}),
+                    identity: { enabled: true },
+                    // ★ 把名单物化成绑定（模拟下面板已经给这些人绑过）。
+                    //   旧契约靠 legacy_profile_names 读名单；新契约只信绑定表，
+                    //   所以用例要测的三级闸门得通过绑定来构造。
+                    __boundNow: (permissions ?? {}).__boundNow !== false,
+                },
+            },
+        },
+        // commands/index.js 的 identityContextOf 会读 agent.prompter.profile.permissions与绑定表。
+        // 这里直接给一个同形的 resolve：名字在 owner 名单 ⇒ owner；在 trusted ⇒ trusted。
+        __identityStub: {
+            enabled: true,
+            legacyNames: false,
+            resolve: ({ name }) => {
+                const p = permissions ?? {};
+                if (typeof p.owner === 'string' && name === p.owner.trim()) return { level: 'owner' };
+                if (Array.isArray(p.trusted) && p.trusted.includes(name)) return { level: 'trusted' };
+                return null;
+            },
+        },
         history: { clear() { calls.cleared++; } },
         self_prompter: {
             start(prompt, author) { calls.goal = { prompt, author, authorSeen: agent.command_author }; },
@@ -152,7 +175,11 @@ function makeAgent({ permissions, name = 'deepseek' } = {}) {
     const res = await executeCommand(agent, '!newAction("build a house")', { author: 'Stranger' });
     check('其他玩家发 !newAction → 拒绝并回一句权限说明',
         typeof res === 'string' && res.startsWith('[权限]') && res.includes('!newAction'), String(res).slice(0, 60));
-    check('拒绝时说明「等级只按说话人算」', String(res).includes('说话人'));
+    // ★ 2026-11-17：拒绝话术改了口径——旧的是「等级只按说话人算」，
+    //   新的是「要拿权限：打开面板 → 绑定」（因为名字已不授权）。
+    //   断言改成新口径，并保留「点名命令 + 点名发言人」这两个真正有价值的约束。
+    check('拒绝时点名「去哪里拿权限」',
+        String(res).includes('面板') || String(res).includes('绑定'), String(res).slice(0, 80));
 }
 // 8b. 名单外的玩家：连查询都不执行
 {
@@ -295,9 +322,11 @@ check('认不出来的 source → 信任级（不白给主人权）',
     check('★ 冒名者（同名 Zeh、uuid 不同、没有绑定）⇒ other，不是 owner',
         resolveLevel({ author: 'Zeh', uuid: 'uuid-impostor', permissions: perms, identity: mkCtx(bound) }) === LEVEL.OTHER);
 
-    // 逃生门：显式 legacy 才退回按名字
-    check('★ identity.legacy_profile_names=true ⇒ 退回按名字（逃生门）',
-        resolveLevel({ author: 'Zeh', permissions: perms, identity: { enabled: true, legacyNames: true, resolve: null } }) === LEVEL.OWNER);
+    // ★ 2026-11-17（用户决策 ①）：**逃生门已删**。旧断言是「设 legacy=true 就能按名字」，
+    //   现在卡到反面：**即使设了 legacy_profile_names=true，名字也不再授权**。
+    //   这不是放宽，是把可能被误用的开关彻底关死。
+    check('★ identity.legacy_profile_names=true 也不再按名字授权（逃生门已删）',
+        resolveLevel({ author: 'Zeh', permissions: perms, identity: { enabled: true, legacyNames: true, resolve: () => null } }) === LEVEL.OTHER);
 
     // !claim 对 guest 开放（否则绑定流程第一步就走不通）
     check('★ !claim 对 other 也放行', canRunCommand(LEVEL.OTHER, '!claim') === true);
