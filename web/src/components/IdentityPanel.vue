@@ -315,6 +315,15 @@ onUnmounted(() => { /* 无本地定时器需要清理（PERF-12） */ })
       </button>
     </div>
 
+    <!-- ★ 2026-11-17（用户反馈「又要进游戏绑定，很麻烦」）：把边界说在最上面。
+         面板消息走 token 鉴权，**已直接按主人级执行命令** —— 不需要绑定。
+         绑定只影响「游戏里的玩家」：他们在游戏内输入命令时，靠绑定表定等级。 -->
+    <div class="small" style="background:#f6f8fa;border-left:3px solid #2da44e;padding:6px 8px;margin:6px 0;line-height:1.5">
+      <b>你用面板就不用绑定</b>：面板已经按主人级限认可（靠 token），
+      直接就能让她做任何事。
+      <b>绑定只为了游戏内玩家</b>：他们在游戏里发指令时，靠这张表定等级。不给他们开权就不用管。
+    </div>
+
     <!-- ★ t27：当前模式（离线 / 正版验证）+ 生效的 owner 策略 -->
     <div v-if="mode" class="mode" :class="mode.onlineMode === true ? 'premium' : 'offline'">
       <span class="badge">{{ mode.onlineMode === true ? '正版验证' : '离线模式' }}</span>

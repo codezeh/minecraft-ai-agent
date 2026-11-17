@@ -396,11 +396,11 @@ export function initStore() {
     if (code === 'AUTH_REQUIRED' || code === 'AUTH_BAD_TOKEN') {
       store.authFailed = true
       setError('握手 token 已失效：mindserver 重启会换 token。请用新值重新打开 '
-        + `http://${location.hostname}:8080/?token=<mindcraft/.mindserver-token 里的值>`)
+        + `http://${location.hostname}:8091/?token=<mindcraft/.mindserver-token 里的值>`)
       pauseReconnect()   // 不再 0.5s 一次地刷重连
       return
     }
-    setError('连不上 mindserver(8080)：' + (e?.message || 'unknown'))
+    setError('连不上 mindserver(8091)：' + (e?.message || 'unknown'))
   })
 
   // #57：服务端四类失败帧（原来前端一个都没监听 ⇒ 控制命令"点了没反应也不知道"）。

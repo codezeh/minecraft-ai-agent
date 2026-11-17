@@ -464,13 +464,13 @@ check('R6#52 镜像非 root 运行', /^USER node$/m.test(dockerfileSrc))
   const probe = `param([string]$Lib, [string]$Root)
 $ErrorActionPreference = 'Stop'
 . $Lib
-$own = 'C:\\Java\\bin\\java.exe -Xmx2G -jar E:\\proj\\server\\server.jar nogui'
+$own = 'C:\\Java\\bin\\java.exe -Xmx2G -jar E:\\proj\\data\\server\\server.jar nogui'
 $other = 'C:\\Java\\bin\\java.exe -jar D:\\OtherMC\\server.jar nogui'
-$adjacent = 'C:\\Java\\bin\\java.exe -jar E:\\proj2\\server\\server.jar nogui'
+$adjacent = 'C:\\Java\\bin\\java.exe -jar E:\\proj2\\data\\server\\server.jar nogui'
 $plain = 'C:\\Java\\bin\\java.exe -jar C:\\tools\\desktop-app.jar'
 $nullCmd = $null
-$fwd = 'C:\\Java\\bin\\java.exe -jar E:/proj/server/server.jar nogui'
-$upper = 'C:\\Java\\bin\\java.exe -jar E:\\PROJ\\SERVER\\SERVER.JAR nogui'
+$fwd = 'C:\\Java\\bin\\java.exe -jar E:/proj/data/server/server.jar nogui'
+$upper = 'C:\\Java\\bin\\java.exe -jar E:\\PROJ\\DATA\\SERVER\\SERVER.JAR nogui'
 $tbl = @(
   [pscustomobject]@{ ProcessId = 100; CommandLine = $own },
   [pscustomobject]@{ ProcessId = 200; CommandLine = $other },

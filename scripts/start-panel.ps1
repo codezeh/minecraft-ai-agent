@@ -17,6 +17,7 @@
 
 param(
     [switch]$DryRun
+    ,[switch]$Fast   # 产物已最新时不重建，只校验（快）；校验不过自动回退完整构建
     # ★ r12（2026-11-16，用户决策）：**启动路径上没有任何安全门禁**。
     #   因此两个"逃生门"开关（RCON 的、ACL 的）连同它们对应的严格模式一起删掉了 ——
     #   没有门就不需要逃生门。ACL/RCON 的体检与收紧都是**可选的**人工动作，
@@ -72,7 +73,7 @@ $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 #   换机必挂，而且从不校验版本。现在 Node 由 scripts/lib/node_toolchain.ps1 解析
 #   （MC_NODE_EXE → PATH → .tools\node*\node.exe），并在环境检查段真的执行 node --version
 #   要求 major >= 22。下方 $node 是**解析结果**，不再是常量。
-$panel = 'http://localhost:8080/console'
+$panel = 'http://localhost:8091/console'
 $logDir = Join-Path $root 'data/logs'
 if (-not (Test-Path $logDir)) {
     # ★ t20：EAP=Stop 之后这里会真的抛 —— 日志目录建不出来就别假装能启动（"日志全部重定向到
@@ -365,9 +366,18 @@ if (-not (Test-Path -LiteralPath $releasePs1)) {
 }
 
 if ($dryRun) {
-    Write-DryRun ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $releasePs1 + '" -SkipDocker    # 构建→同步→打指纹→校验（唯一产物写者）')
+    if ($Fast) { Write-DryRun ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $releasePs1 + '" -VerifyOnly    # -Fast：只校验不重建') }
+    else { Write-DryRun ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $releasePs1 + '" -SkipDocker    # 构建→同步→打指纹→校验（唯一产物写者）') }
     Write-DryRun ('比对 "' + (Join-Path $root 'web\dist') + '" 与 "' + $shippedDist + '"（被服务的必须就是被校验的）')
 } else {
+    $skipBuild = $false
+    if ($Fast) {
+        Write-Ok '-Fast：先只校验产物（不重建）...'
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $releasePs1 -VerifyOnly
+        if ($LASTEXITCODE -eq 0) { $skipBuild = $true; Write-Ok '产物已是最新（校验通过），跳过重建' }
+        else { Write-Warn2 '-Fast：校验未通过（源码可能变了），自动回退到完整构建' }
+    }
+    if (-not $skipBuild) {
     & powershell -NoProfile -ExecutionPolicy Bypass -File $releasePs1 -SkipDocker
     $buildCode = $LASTEXITCODE
     $buildOutcome = Resolve-BuildOutcome -ExitCode $buildCode -HasDist (Test-Path -LiteralPath $distIndex) -DistPath (Join-Path $root 'web\dist')
@@ -387,6 +397,7 @@ if ($dryRun) {
         exit 1
     }
     Write-Ok 'web\dist 与 mindcraft\web-dist 逐文件一致（被服务的就是被校验的那份）'
+    }   # end if (-not $skipBuild)
 }
 
 # ---------- 1) Minecraft 服务器 ----------
@@ -449,18 +460,18 @@ Write-Step '2/4' 'mindserver + bot'
 #   8080 被别的服务占时，浏览器打开的是别人的页面，而脚本说"已启动完成"。
 #   现在：探一次 GET /console，只认本项目 mindserver 的应答
 #   （无 token 时它回 401 + "unauthorized: 需要握手 token…"；闸门放开时回 Vue 外壳）。
-$panelListening = Test-Port 8080
+$panelListening = Test-Port 8091
 $panelState = 'free'
 if ($panelListening) {
-    $probe = Get-PanelProbe -Port 8080
-    $panelState = Resolve-PanelPortState -Listening $true -Probe $probe -Port 8080
+    $probe = Get-PanelProbe -Port 8091
+    $panelState = Resolve-PanelPortState -Listening $true -Probe $probe -Port 8091
 }
 if ($panelState -eq 'ours') {
-    Write-Ok '本项目 mindserver 已在运行（8080 应答本项目握手门），跳过'
+    Write-Ok '本项目 mindserver 已在运行（8091 应答本项目握手门），跳过'
 } elseif ($panelState -eq 'foreign') {
-    Write-Bad '[错误] 8080 已被**别的东西**占用：端口在监听，但应答的不是本项目面板。'
+    Write-Bad '[错误] 8091 已被**别的东西**占用：端口在监听，但应答的不是本项目面板。'
     Write-Bad ("        探测结果：HTTP {0} {1}" -f $probe.Status, $(if ($probe.Ok) { '' } else { '（' + $probe.Error + '）' }))
-    Write-Bad '        继续下去会在一个陌生页面上说"已启动完成"。请先让出 8080 再重跑。'
+    Write-Bad '        继续下去会在一个陌生页面上说"已启动完成"。请先让出 8091 再重跑。'
     exit 1
 } else {
     # ★ F-REG-004（2026-11-06）：**启动前预检 mindcraft\node_modules**。
@@ -513,7 +524,7 @@ if ($panelState -eq 'ours') {
     if ($dryRun) {
         Write-Ok '[DRYRUN] 本应启动（已短路，不会 spawn）'
         Write-DryRun ('Start-Process -FilePath "' + $node + '" -ArgumentList "main.js" -WorkingDirectory "' + $mcDir + '" -RedirectStandardOutput "' + $mcOut + '" -WindowStyle Hidden')
-        Write-DryRun ('端口：8080（面板 /console）')
+        Write-DryRun ('端口：8091（面板 /console）')
     } else {
     Write-Ok '正在启动'
     Start-Process -FilePath $node -ArgumentList 'main.js' `
@@ -521,7 +532,7 @@ if ($panelState -eq 'ours') {
         -RedirectStandardOutput $mcOut `
         -RedirectStandardError (Join-Path $logDir 'mindcraft-console.err.log') `
         -WindowStyle Hidden | Out-Null
-    if (-not (Wait-Port 8080 90 'mindserver')) { exit 1 }
+    if (-not (Wait-Port 8091 90 'mindserver')) { exit 1 }
     }
 }
 

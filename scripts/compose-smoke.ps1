@@ -130,7 +130,7 @@ if ($SmokeId -notmatch '^[a-z0-9][a-z0-9-]{0,31}$') {
 $SmokeRoot  = Join-Path (Join-Path $MindDir 'tmp') ('smoke-' + $SmokeId)
 $WorldDir   = Join-Path $SmokeRoot 'world'                  # 覆盖文件： ./tmp/smoke-<id>/world:/app/world
 $BotsDir    = Join-Path $SmokeRoot 'bots'                   # 覆盖文件： ./tmp/smoke-<id>/bots:/app/bots
-$ConsolePort = 8080                                        # compose 里写死 127.0.0.1:8080:8080
+$ConsolePort = 8091                                        # compose 里写死 127.0.0.1:8090:8090（8080 常被别的 dev server 占）
 
 # ──────────────────────────────────────────────────────────────
 # 输出 / 退出
@@ -601,7 +601,7 @@ if (Test-PortBusy -Port $ConsolePort) {
     #     并发写同一份 server/world 与 board.sqlite。）
     #   · 现在这条风险已由隔离消除：容器只写 tmp/smoke-<id> 副本，**不挂**生产目录，
     #     所以"服务端在跑"不再需要在这道 SKIP 里兜。端口冲突仍是硬约束，故保留 SKIP。
-    Write-Skip ('宿主 127.0.0.1:' + $ConsolePort + ' 已被占用（**网页面板在跑**才最可能占住它；这条 SKIP 只能证明面板在跑，证明不了 Minecraft 服务端没在跑）') '先关掉面板（powershell -NoProfile -ExecutionPolicy Bypass -File scripts/stop-panel.ps1）再跑烟测；compose 的宿主端口是写死的，本脚本不会替你杀进程。若面板没开却仍被占，用 `netstat -ano | findstr :8080` 看是谁。'
+    Write-Skip ('宿主 127.0.0.1:' + $ConsolePort + ' 已被占用（**网页面板在跑**才最可能占住它；这条 SKIP 只能证明面板在跑，证明不了 Minecraft 服务端没在跑）') '先关掉面板（powershell -NoProfile -ExecutionPolicy Bypass -File scripts/stop-panel.ps1）再跑烟测；compose 的宿主端口是写死的，本脚本不会替你杀进程。若面板没开却仍被占，用 `netstat -ano | findstr :8091` 看是谁。'
 }
 Write-Info2 ('宿主 127.0.0.1:' + $ConsolePort + ' 空闲')
 
