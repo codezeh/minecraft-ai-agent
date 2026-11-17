@@ -508,7 +508,11 @@ export function commandFailureLine(commandName, err) {
  * @param {{author?:string|null, isOtherBot?:boolean, internal?:boolean}} [perm]
  */
 export async function executeCommand(agent, message, perm = {}) {
-    const { author = null, isOtherBot = false, internal = false } = perm;
+    // ★ 2026-11-17：`fromPanel` = 面板发来的消息。面板访问本身已经要 token（能启停/销毁 agent），
+    //   所以它持有的凭据强度不低于 owner；把它当客人只会逼用户去游戏里 !claim。
+    //   这里只把它归一到 internal（resolver 的第 1 条），不改对话回合语义。
+    const { author = null, isOtherBot = false, internal = false, fromPanel = false } = perm;
+    const level_internal = internal === true || fromPanel === true;
     // `{ command, args }` 走参数通道（不拼串）；字符串走原来的解析器（玩家/模型那条路）
     const parsed = (message && typeof message === 'object' && typeof message.command === 'string')
         ? normalizeArgsCommand(message)
@@ -528,7 +532,7 @@ export async function executeCommand(agent, message, perm = {}) {
             author,
             permissions: agent?.prompter?.profile?.permissions,
             isOtherBot,
-            internal,
+            internal: level_internal,
             // ★ 身份优先 —— uuid 传给绑定表，名字只用于回退/显示
             uuid: playerUuidOf(agent, author),
             identity,

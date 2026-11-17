@@ -5,7 +5,7 @@ const settings = {
     "auth": "offline", // local server runs in offline mode
 
     // the mindserver manages all agents and hosts the UI
-    "mindserver_port": 8080,
+    "mindserver_port": 8091,
     "auto_open_ui": true, // opens UI in browser on startup
 
     "base_profile": "assistant", // survival, assistant, creative, or god_mode

@@ -464,7 +464,9 @@ class MindServerProxy {
      */
     _onSendMessage(data) {
         try {
-            const running = this.agent.respondFunc(data?.from, data?.message);
+            // ★ 2026-11-17：这条来自**面板**（socket 已过 token 鉴权）。
+            //   传 fromPanel 让命令按 owner 级执行；否则用户必须进游戏 !claim 才能用高级命令。
+            const running = this.agent.respondFunc(data?.from, data?.message, { fromPanel: true });
             // 同步实现（测试桩 / 异常路径）返回 undefined 时没有 rejection 可接
             if (running && typeof running.catch === 'function') {
                 running.catch((error) => {

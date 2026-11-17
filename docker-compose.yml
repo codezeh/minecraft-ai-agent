@@ -73,7 +73,7 @@ services:
       #   原来写 `- 8080`（不指定宿主端口）⇒ 宿主随机映射，脚本里硬编码的 8080 对不上，
       #   而且会绑到 0.0.0.0 让局域网都能访问控制台。
       #   现在：宿主 127.0.0.1:8080 → 容器 8080，访问地址始终是 http://127.0.0.1:8080/?token=…
-      - "127.0.0.1:8080:8080" # Mindserver port (loopback only)
+      - "127.0.0.1:8091:8091" # Mindserver port (loopback only: 8080 常被别的 dev server 占)
     extra_hosts:
     - "host.docker.internal:host-gateway"
 

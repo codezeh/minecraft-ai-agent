@@ -617,7 +617,9 @@ export class Agent {
             "Gamerule "
         ];
         
-        const respondFunc = async (username, message) => {
+        // ★ 2026-11-17：多一个 opts，供面板路径标记「这条来自面板」（见 _handleMessageTurn 的 fromPanel）。
+        //   游戏内聊天 / whisper 路径不传，行为不变。
+        const respondFunc = async (username, message, opts = {}) => {
             if (message === "") return;
             if (username === this.name) return;
             if (settings.only_chat_with.length > 0 && !settings.only_chat_with.includes(username)) return;
@@ -636,7 +638,7 @@ export class Agent {
                     // ★ R11 CORE-02 ①：原来是裸 `this.handleMessage(username, translation)`。
                     //   它写在上面那个 `try` 里，看着受保护 —— 其实**一点也没保护**：
                     //   async 函数的拒绝发生在微任务，进不了这个 catch。必须显式接住。
-                    this.guardTurn('聊天回合（玩家发言）', () => this.handleMessage(username, translation));
+                    this.guardTurn('聊天回合（玩家发言）', () => this.handleMessage(username, translation, null, opts));
                 }
             } catch (error) {
                 console.error('Error handling message:', error);
@@ -1008,7 +1010,9 @@ export class Agent {
         const perm_author = is_self_prompt_loop
             ? (this.self_prompter?.author ?? null)
             : (is_internal ? null : source);
-        const perm = { author: perm_author, isOtherBot: from_other_bot };
+        // ★ 2026-11-17：面板消息在这里标记。它**只影响命令权限**（见 executeCommand 里的 internal），
+        //   不改 self_prompt / from_other_bot / 回复路径 —— 那些是 internal 的其它语义，不能借用。
+        const perm = { author: perm_author, isOtherBot: from_other_bot, fromPanel: opts?.fromPanel === true };
 
         // ★ A5-1（S1）：**进入本回合前**收掉上一轮遗留的停止标志。
         //

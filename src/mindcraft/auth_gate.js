@@ -276,7 +276,13 @@ export function makeHandshakeGate(expectedToken) {
 
 /** HTTP 层给浏览器发的 Set-Cookie 值（HttpOnly：JS 读不到；SameSite=Strict：别站发起的握手不带它）。 */
 export function authCookieHeader(token) {
-    return `${TOKEN_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict`;
+    // ★ 2026-11-17：加 Max-Age。原来是**会话 cookie**（没有 Max-Age/Expires）⇒
+    //   浏览器一关就丢，下次还得手动拿 token 拼 URL。用户反馈的
+    //   「每次要手动拿 token 拼 URL」就是这个原因。
+    //   token 本身就是长期凭据（写在 .mindserver-token，重启才换），
+    //   cookie 没理由比它短命。30 天足够，卡那么久反而不安全。
+    const maxAge = 30 * 24 * 60 * 60;
+    return `${TOKEN_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}`;
 }
 
 /** 请求里已经带了正确的 cookie 吗（避免重复 Set-Cookie）。 */
