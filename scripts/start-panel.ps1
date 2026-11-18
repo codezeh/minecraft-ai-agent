@@ -546,8 +546,11 @@ if ($dryRun) {
     Show-Tail $mcOut 20
     Write-Host ''
     Write-Bad '[错误] 启动未确认：节点已起，但 bot 没进游戏（脚本不把这种情况算成功）。'
-    Write-Bad '        排查顺序：① logs\mindcraft-console.log 里的报错 ② keys.json 是否有可用 API key'
-    Write-Bad '                  ③ 服务器是否真的加载完（logs\server-console.log 有 Done 吗）'
+    Write-Bad '        排查顺序：① data\logs\agent-<bot名>.log —— 每只 bot 自己的完整日志（新加，最直接）'
+    Write-Bad '                  ② data\logs\mindcraft-console.log、data\logs\server-console.log（控制面/服务端）'
+    Write-Bad '                  ③ keys.json 是否有可用 API key；服务器是否真的加载完（有 Done 吗）'
+    Write-Host '         提示：agent 子进程的堆栈只写在 agent-<bot名>.log 里。' -ForegroundColor DarkGray
+    Write-Host '               原因是子进程输出被重定向时，缓冲区最后几行会丢（实测踩过）。' -ForegroundColor DarkGray
     Write-Host '  [重要] Minecraft 服务端与 Mindserver 已在后台运行（本脚本已启动它们）。' -ForegroundColor Yellow
     Write-Host '         不要重复双击本脚本（会撞端口）。要停止请双击 停止面板.bat。' -ForegroundColor Yellow
     Wait-EnterIfInteractive
