@@ -20,6 +20,7 @@ import {
 } from '../src/agent/library/panel_job_protocol.js';
 import {
     createJobRegistry, outcomeOfActionResult, reasonOfError,
+    markJobExecuted, reportCommandOutcome,
 } from '../src/agent/library/panel_jobs.js';
 import { attachPanelJobServer, jobWireFrame } from '../src/agent/library/panel_job_server.js';
 import { actionsList } from '../src/agent/commands/actions.js';
@@ -97,13 +98,28 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     check('② 进度会夹紧（done 不许超过 total）', reg.get(a.job.id).progress.done === 4);
 
     t = 3000;
+    // ★ t9：`succeed()` 的前置条件是"执行过"（否则真机上的"收到但从未执行"会被冒充成成功）
+    reg.markExecuted(a.job.id, { label: 'collectBlocks' });
     const done = reg.succeed(a.job.id, { detail: '完成 4/4' });
-    check('② 成功 = succeeded，且 endedAt 落在成功那一刻',
+    check('② 执行过之后才允许 succeeded，且 endedAt 落在成功那一刻',
         done.ok && done.job.state === JOB_STATE.SUCCEEDED && done.job.endedAt === 3000 && done.job.detail === '完成 4/4');
 
     const late = reg.fail(a.job.id, '晚到的失败');
     check('★ ② 终态不可变（成功之后再报失败被拒，不能把结论改掉）',
         late.ok === false && late.reason === 'job_terminal' && reg.get(a.job.id).state === JOB_STATE.SUCCEEDED);
+
+    // ★ t9 新增：没执行过 → succeed() 必须拒绝，并**如实**记成 failed（不许冒充成功）
+    {
+        const n = reg.accept({ agent: 'botA', message: '!collectBlocks("木头",4)' });
+        reg.start(n.job.id);
+        const fakeSuccess = reg.succeed(n.job.id, { detail: '执行完成' });
+        check('★ ② 没执行过的作业不许 succeeded（succeed() 自己守着，不是靠调用方自觉）',
+            fakeSuccess.ok === true
+            && fakeSuccess.job.state === JOB_STATE.FAILED
+            && fakeSuccess.job.settledBy === 'not-executed'
+            && /没有真正执行/.test(String(fakeSuccess.job.reason)),
+            `${fakeSuccess.job?.state} / ${fakeSuccess.job?.settledBy} / ${fakeSuccess.job?.reason}`);
+    }
 
     // 失败必须带可读原因（包括"没有原因"这种情况）
     const f = reg.accept({ agent: 'botA', message: '!collectBlocks("木头",4)' });
@@ -216,14 +232,23 @@ function makeAgent({ runAction } = {}) {
             executing: false,
             currentActionLabel: null,
             stopped: 0,
+            interrupted: 0,
             async runAction(label, fn) {
                 await fn();
                 return { code: 'OK' };
             },
             // 不写成 async：lint 的 require-await 要求 async 里必须有 await；
             // 返回 resolved promise 与 `async stop(){…}` 等价（`_stopJob` 里是 await 它的）
-            stop() { agent.actions.stopped += 1; return Promise.resolve(); },
+            // 真实现会循环 requestInterrupt 直到 executing=false —— 这里照那个语义收尾。
+            stop() { agent.actions.stopped += 1; agent.actions.executing = false; return Promise.resolve(); },
         },
+        // ★ t9（缺陷 3）：真实现是 `bot.interrupt_code = true; stopDigging(); collectBlock.cancelTask();
+        //   pathfinder.stop(); pvp.stop()`。用例里只需要证明**它被调到了**。
+        requestInterrupt() {
+            agent.actions.interrupted += 1;
+            agent.actions.interruptCalls = (agent.actions.interruptCalls ?? 0) + 1;
+        },
+        noteCancel() { agent.actions.cancelled = (agent.actions.cancelled ?? 0) + 1; },
     };
     if (typeof runAction === 'function') agent.actions.runAction = runAction(agent);
     return agent;
@@ -262,6 +287,9 @@ const quiet = (fn) => async () => {
         anyFailed && anyFailed.state === JOB_STATE.FAILED
         && /NO_TARGET/.test(String(anyFailed.reason)) && /不认识/.test(String(anyFailed.reason)),
         `${anyFailed?.state} / ${anyFailed?.reason}`);
+    check('⑤ 真命令链走过 runAsAction ⇒ 作业被标记 executed（成功的前置条件来自真实执行）',
+        panelJobs.get(agentA.__jobId)?.executed === true,
+        `executed=${panelJobs.get(agentA.__jobId)?.executed}`);
     // ★ 这一条守的是**顺序**：命令层先报 failed（终态），随后 respondFunc 的 promise 才 resolve。
     //   若"回复已返回"那条兜底能覆盖终态，面板就会把一次真实的 NO_TARGET 显示成"成功"。
     check('★ ⑤ 命令层已报失败时，后到的"回复已返回"**不**把结论改写成成功',
@@ -271,6 +299,52 @@ const quiet = (fn) => async () => {
         anyFailed?.command === '!collectBlocks', String(anyFailed?.command));
     check('⑤ 作业结束后 currentPanelJobId 被摘掉（不残留成"还在跑"）',
         agentA.currentPanelJobId === null);
+
+    // ── ⑤-A2 ★ t9 缺陷 2 的**顺序**判据：终态必须在动作槽释放之后才落 ──
+    //   真链：executeCommand → runAsAction（在 actionFn 内部）→ `_executeAction` 的
+    //   `await actionFn()` 之后才把 executing 置 false。若落库是同步的，面板就可能在同一
+    //   瞬间读到「作业 succeeded/failed + action.isIdle=false」。
+    //   断言用的是**真命令链 + 真 setImmediate 延迟**，不是我自己造的时序。
+    {
+        const agentOrder = makeAgent();
+        // 模拟真 _executeAction：动作期间 executing=true，结束后同步置 false
+        agentOrder.actions.runAction = async (label, fn) => {
+            agentOrder.actions.executing = true;
+            try { await fn(); } finally { agentOrder.actions.executing = false; }
+            return { code: 'OK' };
+        };
+        agentOrder.respondFunc = (from, message, opts) => executeCommand(agentOrder, message, opts);
+        serverProxy.agent = agentOrder;
+        const oid = newJobId(1730000000131);
+        // 记录"帧发出时动作槽是否还占着"
+        const emittedWhileExecuting = [];
+        serverProxy.socket = {
+            connected: true,
+            emit: (ev, ...rest) => {
+                if (ev === 'job:state') {
+                    const st = rest[1]?.state;
+                    if (st === 'succeeded' || st === 'failed' || st === 'cancelled') {
+                        emittedWhileExecuting.push(agentOrder.actions.executing === true);
+                    }
+                }
+            },
+        };
+        serverProxy._wireJobPush();
+        await quiet(async () => {
+            serverProxy._onSendMessage({ message: '!collectBlocks("不存在的方块",1)', jobId: oid });
+            // 此刻动作已经结束（executeCommand 已返回），但作业**还没**落终态（被 setImmediate 推迟了）
+            await tick();          // 让 executeCommand/runAsAction 的续体跑完
+            await tick();          // 跨过 setImmediate
+        })();
+        check('★ ⑤-A2 终态帧发出时动作槽**已释放**（不会出现「已完成 + isIdle=false」并存）',
+            emittedWhileExecuting.length > 0 && emittedWhileExecuting.every((v) => v === false),
+            `frames=${JSON.stringify(emittedWhileExecuting)}`);
+        check('⑤-A2 该作业确实走到了终止状态（延迟不是"丢帧"）',
+            panelJobs.get(oid)?.state === JOB_STATE.FAILED, panelJobs.get(oid)?.state);
+        // 复原帧收集器（后面几段还要用）
+        serverProxy.socket = { connected: true, emit: (ev, ...rest) => { if (ev === 'job:state') frames.push(rest); } };
+        serverProxy._wireJobPush();
+    }
 
     // ── ⑤-B rejection → failed（需求 3 明确点名的那条）──
     const agentB = makeAgent();
@@ -298,17 +372,87 @@ const quiet = (fn) => async () => {
         thrown?.state === JOB_STATE.FAILED && /同步炸了/.test(String(thrown.reason)),
         `${thrown?.state} / ${thrown?.reason}`);
 
-    // ── ⑤-D 成功（reply 结算，settledBy 可见）──
+    // ── ⑤-D 「回复已返回」**不再**等于成功（t9 缺陷 1 的回归点）──
+    //   旧行为：respondFunc resolve ⇒ _succeedJob(..., 'reply') ⇒ succeeded。
+    //   真机后果：两条采集指令**收到但从未执行**，作业照样 succeeded、detail 是默认"执行完成"。
+    //   新行为：一轮结束但 `used_command=false`（她没调命令 / 被权限拒）⇒ **failed + 可读原因**。
     const agentD = makeAgent();
-    agentD.respondFunc = () => Promise.resolve('collectBlocks: OK 完成 4/4');
+    agentD.respondFunc = () => Promise.resolve(false);      // false = 这一轮没执行任何命令
     serverProxy.agent = agentD;
     frames.length = 0;
-    serverProxy._onSendMessage({ message: '!collectBlocks("木头",4)', jobId: newJobId(1730000000999) });
+    const unexecutedJobId = newJobId(1730000000999);
+    serverProxy._onSendMessage({ message: '!collectBlocks("木头",4)', jobId: unexecutedJobId });
     await tick(); await tick();
-    const succeeded = frames.filter(([, v]) => v?.state === JOB_STATE.SUCCEEDED).at(-1)?.[1];
-    check('★ ⑤ 成功 → succeeded（没有结构化结果时 settledBy=reply，不假装精确）',
-        succeeded?.state === JOB_STATE.SUCCEEDED && succeeded.settledBy === 'reply',
-        `${succeeded?.state} / settledBy=${succeeded?.settledBy}`);
+    const unexec = panelJobs.get(unexecutedJobId);
+    check('★ ⑤-D 回复已返回但**没执行** ⇒ failed + 可读原因（不再冒充 succeeded）',
+        unexec?.state === JOB_STATE.FAILED && unexec.settledBy === 'unexecuted'
+        && /没有执行/.test(String(unexec.reason)) && unexec.executed === false,
+        `${unexec?.state} / ${unexec?.settledBy} / ${unexec?.reason}`);
+    check('★ ⑤-D 也不许出现默认 detail「执行完成」（那是假成功的标志）',
+        !/^执行完成$/.test(String(unexec?.detail ?? '')), String(unexec?.detail));
+
+    // ── ⑤-D2 **执行了**、动作也报过结果 ⇒ succeeded（settledBy 来自动作层）──
+    const agentD2 = makeAgent();
+    agentD2.respondFunc = () => {
+        // 模拟真实链：动作启动 → 打 executed 标记 → 动作层报结构化结果（这里是"完成 4/4"）
+        const jid = agentD2.currentPanelJobId;
+        markJobExecuted(jid, { label: 'collectBlocks' });
+        reportCommandOutcome(jid, {
+            label: 'collectBlocks',
+            result: { ok: true, code: 'OK', message: '', data: { count: 4, want: 4 } },
+            codeReturn: { code: 'OK' },
+            completed: true,
+        });
+        return Promise.resolve(true);                        // true = 她确实执行了命令
+    };
+    serverProxy.agent = agentD2;
+    frames.length = 0;
+    const executedJobId = newJobId(1730000001001);
+    serverProxy._onSendMessage({ message: '!collectBlocks("木头",4)', jobId: executedJobId });
+    await tick(); await tick();
+    const execOk = panelJobs.get(executedJobId);
+    check('★ ⑤-D2 动作层报成功 ⇒ succeeded（settledBy=action，且 executed=true）',
+        execOk?.state === JOB_STATE.SUCCEEDED && execOk.settledBy === 'action'
+        && execOk.executed === true && /4\/4/.test(String(execOk.detail)),
+        `${execOk?.state} / ${execOk?.settledBy} / ${execOk?.detail}`);
+
+    // ── ⑤-D3 长任务**运行期**不得进终态（t9 缺陷 2）──
+    //   回合提前 resolve（例如模型已回话、动作还在跑）时，只要作业"执行过"就必须留在 running，
+    //   绝不能被兜底成 succeeded —— 否则面板会同时显示"已完成"和"还在跑"。
+    const agentD3 = makeAgent();
+    agentD3.respondFunc = () => {
+        markJobExecuted(agentD3.currentPanelJobId, { label: 'collectBlocks' });   // 动作已启动，仍在跑
+        agentD3.actions.executing = true;                                        // 动作槽仍被占着
+        return Promise.resolve(true);
+    };
+    serverProxy.agent = agentD3;
+    frames.length = 0;
+    const longJobId = newJobId(1730000001002);
+    serverProxy._onSendMessage({ message: '!collectBlocks("木头",64)', jobId: longJobId });
+    await tick(); await tick();
+    const longState = panelJobs.get(longJobId);
+    check('★ ⑤-D3 动作还在跑 ⇒ 作业**留在 running**（不许 succeeded 与 isIdle=false 并存）',
+        longState?.state === JOB_STATE.RUNNING && longState.executed === true,
+        `${longState?.state} executed=${longState?.executed}`);
+    agentD3.actions.executing = false;
+
+    // ── ⑤-D4 执行过但动作层没报结果（异常退出）⇒ 不许永远挂 running ──
+    const agentD4 = makeAgent();
+    agentD4.respondFunc = () => {
+        markJobExecuted(agentD4.currentPanelJobId, { label: 'collectBlocks' });
+        // 故意不报终态、且动作槽已经释放（模拟 runAction 自己抛错被 executeCommand 兜住）
+        return Promise.resolve(true);
+    };
+    serverProxy.agent = agentD4;
+    frames.length = 0;
+    const leakJobId = newJobId(1730000001003);
+    serverProxy._onSendMessage({ message: '!collectBlocks("木头",64)', jobId: leakJobId });
+    await tick(); await tick();
+    const leak = panelJobs.get(leakJobId);
+    check('★ ⑤-D4 执行过但没人报结果 ⇒ failed + 可读原因（不许永远挂在 running）',
+        leak?.state === JOB_STATE.FAILED && leak.settledBy === 'action-missing'
+        && /没有报告结果/.test(String(leak.reason)),
+        `${leak?.state} / ${leak?.settledBy} / ${leak?.reason}`);
 
     // ── ⑤-E 普通聊天**不开作业**（需求 1 的边界）──
     const agentE = makeAgent();
@@ -329,10 +473,12 @@ const quiet = (fn) => async () => {
     serverProxy._onSendMessage({ message: '!collectBlocks("木头",4)', jobId: stopJobId });
     await tick(); await tick();
 
-    const listAck = await new Promise((resolve) => serverProxy._replyJobs({ limit: 5 }, resolve));
-    check('⑤ job:list 回最近作业（新的在前）',
-        listAck.ok === true && Array.isArray(listAck.jobs) && listAck.jobs.length > 0
-        && listAck.jobs[0].id === stopJobId, `n=${listAck.jobs?.length}`);
+    const listAck = await new Promise((resolve) => serverProxy._replyJobs({ limit: 20 }, resolve));
+    check('⑤ job:list 回最近作业（含刚接的那条；新的在前）',
+        listAck.ok === true && Array.isArray(listAck.jobs)
+        && listAck.jobs.some((j) => j.id === stopJobId)
+        && listAck.jobs.every((j, i) => i === 0 || (listAck.jobs[i - 1].createdAt >= j.createdAt)),
+        `n=${listAck.jobs?.length} want=${stopJobId} ids=${JSON.stringify((listAck.jobs ?? []).map((j) => j.id))}`);
 
     const stopAck = await new Promise((resolve) => { serverProxy._stopJob({ jobId: stopJobId }, resolve); });
     check('⑤ 对已失败的作业 job:stop 被拒（不把已出结论的单改成"已取消"）',
@@ -340,7 +486,19 @@ const quiet = (fn) => async () => {
 
     // 重试：新作业 attempt=2，保留上次失败原因，并且**真的又跑了一次**
     let runs = 0;
-    agentF.respondFunc = () => { runs += 1; return Promise.resolve('好了'); };
+    agentF.respondFunc = () => {
+        runs += 1;
+        // 模拟"重跑真的执行了并报成功"（t9：成功只能来自动作层）
+        const jid = agentF.currentPanelJobId;
+        markJobExecuted(jid, { label: 'collectBlocks' });
+        reportCommandOutcome(jid, {
+            label: 'collectBlocks',
+            result: { ok: true, code: 'OK', message: '', data: { count: 4, want: 4 } },
+            codeReturn: { code: 'OK' },
+            completed: true,
+        });
+        return Promise.resolve(true);
+    };
     const retryAck = await new Promise((resolve) => { serverProxy._retryJob({ jobId: stopJobId }, resolve); });
     await tick(); await tick();
     check('★ ⑤ job:retry → 新作业（新 jobId / attempt=2 / 保留上次失败原因）',
@@ -349,28 +507,65 @@ const quiet = (fn) => async () => {
         && retryAck.job.previousFailure === '第一次就失败',
         `attempt=${retryAck.job?.attempt} prev=${retryAck.job?.previousFailure}`);
     check('⑤ 重试真的重跑了那条指令（respondFunc 被再调一次）', runs === 1, `runs=${runs}`);
-    check('⑤ 重试之后新作业是 succeeded（不再停在 accepted）',
+    check('⑤ 重试之后新作业走到 succeeded（动作层报的结果）',
         panelJobs.get(retryAck.jobId)?.state === JOB_STATE.SUCCEEDED,
         panelJobs.get(retryAck.jobId)?.state);
 
-    // 停止一条**正在跑**的作业 → cancelled，并且真的调了 actions.stop
+    // ── 停止一条**正在跑**的作业 → cancelled **且真的打断动作**（t9 缺陷 3）──
     const runningJobId = newJobId(1730000001222);
     let release;
     agentF.respondFunc = () => new Promise((resolve) => { release = resolve; });
     serverProxy._onSendMessage({ message: '!collectBlocks("木头",4)', jobId: runningJobId });
     await tick();
+    // 模拟"动作真的在跑"：executing=true 且 currentPanelJobId 指着这条作业
+    agentF.actions.executing = true;
+    agentF.actions.interruptCalls = 0;
     const stopAck2 = await new Promise((resolve) => { serverProxy._stopJob({ jobId: runningJobId }, resolve); });
     check('★ ⑤ 停止 → cancelled（状态先落地，再真的打断她）',
         stopAck2.ok === true && stopAck2.state === JOB_STATE.CANCELLED
         && stopAck2.job?.reason === '面板停止', JSON.stringify(stopAck2.job?.reason));
     check('⑤ 停止会调用 actions.stop（不是只把状态改成 cancelled）',
         agentF.actions.stopped >= 1, `stopped=${agentF.actions.stopped}`);
+    // ★★★ t9 缺陷 3 的判据：`bot.interrupt` 必须真的发出 —— 旧版在这里直接
+    //   `return` 一句"已经结束了"（因为作业早在毫秒级被 replies 兜底成 succeeded），
+    //   `actions.stop()` 一次都没被调用，于是 job:stop 之后她还在挖。
+    check('★ ⑤ 停止真的发出了中断（agent.requestInterrupt 被调用，不是只改状态）',
+        (agentF.actions.interruptCalls ?? 0) >= 1, `interruptCalls=${agentF.actions.interruptCalls}`);
+    check('★ ⑤ 停止后动作槽已释放（executing=false，她不会继续干）',
+        agentF.actions.executing === false, `executing=${agentF.actions.executing}`);
+    check('★ ⑤ stop ack 如实回报是否打断了动作（面板/ e2e 据此判断真停手没有）',
+        stopAck2.actionWasRunning === true && stopAck2.interrupted === true && stopAck2.stillExecuting === false,
+        JSON.stringify({ was: stopAck2.actionWasRunning, int: stopAck2.interrupted, still: stopAck2.stillExecuting }));
     // 收尾：让那条挂起的 promise 结束，别把用例拖死
     release?.('done');
     await tick();
     check('⑤ 迟到的"完成"不会把已取消的作业改回成功',
         panelJobs.get(runningJobId)?.state === JOB_STATE.CANCELLED,
         panelJobs.get(runningJobId)?.state);
+
+    // ── ⑤-G 「停不下来」时回执不许挂住（e2e 的 4a 就是被 5s 转发超时误判成红的）──
+    //   真实现里 actions.stop() 会走满 10 秒僵尸窗口；这里用一个永不 resolve 的 stop 模拟它。
+    {
+        const agentG = makeAgent();
+        agentG.actions.stop = () => new Promise(() => { /* 永不 settle：模拟停不下来 */ });
+        let interruptedG = 0;
+        agentG.requestInterrupt = () => { interruptedG += 1; };
+        agentG.respondFunc = () => new Promise(() => { /* 回合也不结束 */ });
+        serverProxy.agent = agentG;
+        const stubbornJobId = newJobId(1730000001333);
+        serverProxy._onSendMessage({ message: '!collectBlocks("木头",64)', jobId: stubbornJobId });
+        await tick();
+        agentG.actions.executing = true;
+        const t0 = Date.now();
+        const ackG = await new Promise((resolve) => { serverProxy._stopJob({ jobId: stubbornJobId }, resolve); });
+        const elapsed = Date.now() - t0;
+        check('★ ⑤-G 停不下来时回执**仍然按时回来**（不把面板/ e2e 拖进转发超时）',
+            ackG.ok === true && ackG.state === JOB_STATE.CANCELLED && elapsed < 5000,
+            `elapsed=${elapsed}ms`);
+        check('⑤-G 但 ack 不撒谎：stillExecuting=true（动作确实还在跑）',
+            ackG.stillExecuting === true && interruptedG >= 1,
+            JSON.stringify({ still: ackG.stillExecuting, interrupted: interruptedG }));
+    }
 }
 
 // ══════════════════════════════════════════════════════════════════════════

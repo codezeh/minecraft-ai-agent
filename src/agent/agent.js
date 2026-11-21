@@ -644,10 +644,28 @@ export class Agent {
                     // ★ R11 CORE-02 ①：原来是裸 `this.handleMessage(username, translation)`。
                     //   它写在上面那个 `try` 里，看着受保护 —— 其实**一点也没保护**：
                     //   async 函数的拒绝发生在微任务，进不了这个 catch。必须显式接住。
-                    this.guardTurn('聊天回合（玩家发言）', () => this.handleMessage(username, translation, null, opts));
+                    //
+                    // ★★★ t9（2026-11-21）：**返回**这个 promise（仍然不 await）。
+                    //   缺陷原貌：这里把 `guardTurn(...)` 当语句丢掉 ⇒ respondFunc 立刻返回
+                    //   ⇒ `mindserver_proxy` 里"回复已返回"就当成了"指令执行完了"
+                    //   ⇒ 真机 e2e 里两条采集指令**收到但从未执行**，作业照样 succeeded。
+                    //   返回之后，调用方拿到的是**这一轮真的结束**的时刻，而且它 resolve 的值
+                    //   就是 `handleMessage` 的返回值 `used_command`（F-AI-205 的口径：
+                    //   被权限拒绝也算"没命令"）—— 于是"她到底有没有执行这条指令"有了判据。
+                    //
+                    //   ⚠️ 这不是"回合内 await handleMessage"：本函数**没有** await 它，
+                    //   只是把 promise 交给调用方（socket 侧用 .then 接）。
+                    //   回合内 await 会自等死锁，见文件上方 r12 的说明与 _inTurn 检测。
+                    return this.guardTurn('聊天回合（玩家发言）', () => this.handleMessage(username, translation, null, opts));
                 }
             } catch (error) {
                 console.error('Error handling message:', error);
+                // ★ t9：**面板路径**把异常交给调用方（`mindserver_proxy` 用 .catch 接住，
+                //   并把 failed + 可读原因写进作业）；其它路径（whisper / 公频 / 死亡提示）
+                //   保持原有"记一行、不抛"的行为 —— 那些监听器的返回值没人接，
+                //   抛出去就是 unhandledRejection（Node 24 默认当异常 ⇒ 带走整个 agent 进程）。
+                //   判据用调用方显式传入的 `fromPanel`，不用"猜是谁在调"。
+                if (opts?.fromPanel === true) throw error;
             }
         };
 

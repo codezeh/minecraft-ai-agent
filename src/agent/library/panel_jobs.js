@@ -215,6 +215,11 @@ export function createJobRegistry(opts = {}) {
             reason: null,
             detail: null,
             settledBy: null,
+            // ★ t9：「这条指令到底有没有真的开始执行」——由**动作层**（actions.js 的
+            //   runAsAction / !newAction / !do …）打上。`succeeded` 的前置条件就是它，
+            //   所以「面板收到了、但模型没调命令 / 命令被权限拒」永远不会被冒充成成功。
+            executed: false,
+            executedAt: null,
             createdAt: t,
             updatedAt: t,
             startedAt: null,
@@ -249,10 +254,54 @@ export function createJobRegistry(opts = {}) {
         return { ok: true, job: snapshot(job) };
     };
 
-    const succeed = (id, { detail = null, settledBy = 'command' } = {}) => transition(id, JOB_STATE.SUCCEEDED, {
-        detail: text(detail, DETAIL_MAX) || '完成',
-        settledBy,
-    });
+    /**
+     * ★ t9：**这条指令真的开始执行了**（动作层在动作真正启动的那一刻调用）。
+     *
+     * 为什么必须有这一步：`succeeded` 的语义是"她真的做完了"，而面板消息的"发出去了"
+     * 与"执行了"是两件事。上一版用"回复已返回"兜底结算成功，于是真机 e2e 里
+     * **两条采集指令收到但从未执行**，作业照样 accepted→running→succeeded。
+     * 现在：`succeed()` 只认这个标记（见下面的前置条件），而标记只有动作层能打。
+     *
+     * 不改状态、不改时间线语义（仍是 running），只把"执行过"这个事实钉住。
+     * 对终态作业调用是**空操作**（迟到的标记不能复活一条已结束的作业）。
+     *
+     * @param {string} id
+     * @param {{label?:string}} [extra]
+     * @returns {{ok:boolean, reason?:string, job:object|null}}
+     */
+    const markExecuted = (id, extra = {}) => {
+        const job = typeof id === 'string' ? jobs.get(id) : null;
+        if (!job) return reject('unknown_job');
+        if (TERMINAL.has(job.state)) return { ok: false, reason: 'job_terminal', job: snapshot(job) };
+        if (job.executed) return { ok: true, job: snapshot(job), already: true };
+        job.executed = true;
+        job.executedAt = now();
+        if (extra?.label) job.executedLabel = text(extra.label, 64);
+        job.updatedAt = job.executedAt;
+        emit(job, 'executed');
+        return { ok: true, job: snapshot(job) };
+    };
+
+    /**
+     * 成功：**只有执行过**才允许（t9 的硬约束）。
+     *
+     * 这条前置条件放在状态机里、而不是放在调用方：`succeed()` 是"成功"的唯一入口，
+     * 只要它自己守着，`settledBy:'reply'` 那类"回复一返回就算成功"的写法就再也写不回来
+     * （真机 e2e 第 10 跑就是这么假的）。
+     */
+    const succeed = (id, { detail = null, settledBy = 'command' } = {}) => {
+        const job = typeof id === 'string' ? jobs.get(id) : null;
+        if (!job) return reject('unknown_job');
+        if (TERMINAL.has(job.state)) return { ok: false, reason: 'job_terminal', job: snapshot(job) };
+        if (job.executed !== true) {
+            // 没执行过却要报成功 ⇒ 拒绝，并**如实**把它记成失败（否则作业会永远挂在 running）
+            return fail(id, '这条指令没有真正执行（未进入任何动作），不能记为成功', { settledBy: 'not-executed' });
+        }
+        return transition(id, JOB_STATE.SUCCEEDED, {
+            detail: text(detail, DETAIL_MAX) || '完成',
+            settledBy,
+        });
+    };
 
     /** 失败：**必须**留下可读原因（空串会被归一成一句明确的话，不留空白）。 */
     const fail = (id, reason, { settledBy = 'command' } = {}) => transition(id, JOB_STATE.FAILED, {
@@ -325,7 +374,7 @@ export function createJobRegistry(opts = {}) {
     const size = () => jobs.size;
 
     return {
-        accept, start, progress, succeed, fail, cancel, retry, get, latestRunning, list, size,
+        accept, start, markExecuted, progress, succeed, fail, cancel, retry, get, latestRunning, list, size,
         setOnChange: (fn) => { onChange = typeof fn === 'function' ? fn : null; },
         states: JOB_STATE,
         cap,
@@ -348,6 +397,10 @@ export function snapshot(job, why = null) {
         reason: job.reason,
         detail: job.detail,
         settledBy: job.settledBy,
+        // ★ t9：面板据此区分「真的做过」与「只回了一句话」
+        executed: job.executed === true,
+        executedAt: job.executedAt ?? null,
+        executedLabel: job.executedLabel ?? null,
         createdAt: job.createdAt,
         updatedAt: job.updatedAt,
         startedAt: job.startedAt,
@@ -366,29 +419,85 @@ export function snapshot(job, why = null) {
 export const panelJobs = createJobRegistry();
 
 /**
+ * ★ t9：动作**真正启动**的那一刻打上"执行过"（由 `runAsAction` 在 runAction 之前调用）。
+ *
+ * 为什么不在结束时才打：长任务跑着的这几分钟里，作业必须已经是"执行过"的
+ * （面板据此把 running 说成"她真的在干"，而不是"消息发出去了还在等"）；
+ * 更重要的是结束时的 `succeed()` 拿它当**前置条件**（没执行过 ⇒ 不许成功）。
+ *
+ * @param {string|null} jobId
+ * @param {{label?:string}} [extra]
+ * @returns {object|null} 迁移结果（没有作业时 null）
+ */
+export function markJobExecuted(jobId, extra = {}) {
+    if (typeof jobId !== 'string' || !jobId) return null;
+    return panelJobs.markExecuted(jobId, extra);
+}
+
+/**
  * 命令层回报一次动作结果（`runAsAction` 在算完结果行之后调用）。
  *
  * **必须显式传 jobId**：作业身份是"这条命令**启动时**钉住的"，而不是"报告时最新的一条" ——
  * 否则"新指令打断旧指令"时，旧动作的 INTERRUPTED 会被记到新作业头上
  * （面板会显示"新单被取消"，而它其实正在跑）。
  *
+ * ★ t9：本函数是"作业终态"的**唯一**生产者（代理层不再用"回复已返回"结算）。三件事：
+ *   ① 先 `markExecuted` —— 走到这里说明动作确实跑过（这就是 `succeed()` 的前置条件）；
+ *   ② 结构化结果 → succeeded / failed / cancelled 按 `outcomeOfActionResult` 的判据；
+ *   ③ **没有结构化结果但动作正常返回**（`completed:true`）→ succeeded，detail 用结果行。
+ *      为什么要这条：不少动作（`!stay` / `!goToCoordinates` 之类）返回 undefined，
+ *      旧版这里返回 null ⇒ 作业永远挂在 running。动作**正常返回**本身就是"做完了"的事实。
+ *
  * @param {string|null} jobId
- * @param {{label?:string, result?:any, codeReturn?:any}} [input]
+ * @param {{label?:string, result?:any, codeReturn?:any, completed?:boolean, detail?:string}} [input]
  * @returns {object|null} 迁移结果（没有作业 / 没有结论时 null）
  */
 export function reportCommandOutcome(jobId, input = {}) {
     if (typeof jobId !== 'string' || !jobId) return null;
-    const outcome = outcomeOfActionResult(input);
-    if (!outcome) return null;
     const label = text(input.label, 64) || 'action';
+    // 动作跑过 = 执行过（先把事实钉住，后面 succeed() 才允许通过）
+    panelJobs.markExecuted(jobId, { label });
+    const outcome = outcomeOfActionResult(input);
+    if (!outcome) {
+        // 没有结构化结果：只有"动作正常返回"才算完成；其余（例如被取代但没拿到 codeReturn）不动状态
+        if (input.completed !== true) return null;
+        const detail = text(input.detail, DETAIL_MAX);
+        return panelJobs.succeed(jobId, {
+            detail: detail || `${label} 执行完成（没有结构化结果）`,
+            settledBy: 'action',
+        });
+    }
     if (outcome.progress) panelJobs.progress(jobId, outcome.progress);
     if (outcome.state === JOB_STATE.SUCCEEDED) {
-        return panelJobs.succeed(jobId, { detail: outcome.detail, settledBy: 'command' });
+        return panelJobs.succeed(jobId, { detail: outcome.detail, settledBy: 'action' });
     }
     if (outcome.state === JOB_STATE.CANCELLED) {
         return panelJobs.cancel(jobId, outcome.reason || `${label} 被打断`);
     }
-    return panelJobs.fail(jobId, outcome.reason, { settledBy: 'command' });
+    return panelJobs.fail(jobId, outcome.reason, { settledBy: 'action' });
+}
+
+/**
+ * ★ t9：「收到了，但**从未执行**」——这是面板消息最常见的一种假成功来源。
+ *
+ * 判据来自 `handleMessage` 的返回值 `used_command`（F-AI-205 的口径：被权限拒绝也算没命令）。
+ * 代理层在一轮**真的结束之后**才调它，所以这里既不是猜测，也不是超时兜底。
+ *
+ * @param {string|null} jobId
+ * @param {{reply?:any}} [extra]
+ * @returns {object|null}
+ */
+export function reportNotExecuted(jobId, extra = {}) {
+    if (typeof jobId !== 'string' || !jobId) return null;
+    const job = panelJobs.get(jobId);
+    if (!job || TERMINAL.has(job.state)) return null;
+    if (job.executed === true) return null;      // 执行过：由动作层结算，这里不插手
+    const hint = typeof extra.reply === 'string' && extra.reply.trim()
+        ? `（她只回了：${text(extra.reply, 60)}）`
+        : '';
+    return panelJobs.fail(jobId, `这条指令没有执行：面板发出去了，但她没有调用对应命令${hint}`, {
+        settledBy: 'not-executed',
+    });
 }
 
 /**

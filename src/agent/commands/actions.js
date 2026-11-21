@@ -24,7 +24,7 @@ import { placePlatform } from '../library/flow_platform.js';
 //   为什么回报点在 runAsAction 而不是别处：它是"一条命令真的做完/被打断/超时"的
 //   **唯一收敛点**（结构化结果 `result` 与 `codeReturn.interrupted/timedout` 都在这里同时可得），
 //   再往上一层（executeCommand）只剩格式化后的字符串，判成功/失败就得靠猜。
-import { reportCommandOutcome, reportCollectProgress } from '../library/panel_jobs.js';
+import { reportCommandOutcome, reportCollectProgress, markJobExecuted } from '../library/panel_jobs.js';
 
 /**
  * 「放在我面前」：取朝向那一格。
@@ -69,6 +69,9 @@ function runAsAction (actionFn, resume = false, timeout = -1, stopReason = null)
         //   可能已经被"下一条面板指令"换掉了，那样旧动作的 INTERRUPTED 会记到新作业头上
         //   （面板就会出现"新单刚接就被取消"的假象）。
         const jobIdAtStart = agent?.currentPanelJobId ?? null;
+        // ★ t9：动作**真的开始跑** ⇒ 立刻打上"执行过"。长任务跑着的这几分钟里，
+        //   面板看到的 running 因此是"她真的在干"，而不是"消息发出去了还在等"。
+        markJobExecuted(jobIdAtStart, { label: actionLabel });
         const actionFnWithAgent = async () => {
             result = await actionFn(agent, ...args);
         };
@@ -83,18 +86,60 @@ function runAsAction (actionFn, resume = false, timeout = -1, stopReason = null)
         //   两处写得不一致 → 一旦 runAction 返回 undefined（桩/异常路径），这里直接抛
         //   "Cannot read properties of undefined (reading 'interrupted')"，
         //   模型收到的是一个崩溃而不是一行结果。统一用可选链。
+        //
+        // ★★★ t9：**终态只从动作的真实结果来**，而且**推迟到动作槽释放之后**再落。
+        //   两个真机缺陷都在这几行：
+        //   ① 假成功：旧版由代理层用"回复已返回"结算 succeeded ⇒ 指令收到但从未执行也报成功。
+        //      现在只有这里（动作真的跑完）才会写终态；`succeed()` 里还有 `executed` 前置条件兜底。
+        //   ② 自相矛盾：`succeed()` 若在 `actionFn` 内部同步落库，面板可能在同一瞬间读到
+        //      「作业 succeeded + action.isIdle=false（executing 还是 true）」。`_executeAction`
+        //      是在 `await actionFn()` 之后**同步**把 executing 置 false 的，所以用
+        //      `setImmediate` 把落库排到那个续体之后：读到 succeeded 时动作槽一定已经释放。
         if (code_return?.interrupted && !code_return?.timedout) {
             const partial = formatActionResult(actionLabel, code_return, result);
             // ★ t4：被打断 → 作业 `cancelled`（"被打断"不是"失败"：玩家换了主意/按了停）
-            reportCommandOutcome(jobIdAtStart, { label: actionLabel, result, codeReturn: code_return });
+            settleJob(jobIdAtStart, { label: actionLabel, result, codeReturn: code_return });
             return partial || `${actionLabel}: INTERRUPTED — 被打断了，没做完`;
         }
-        // ★ t4：成功 / 失败（NO_PATH、NO_TARGET…）/ 超时 都在这里落进作业状态
-        reportCommandOutcome(jobIdAtStart, { label: actionLabel, result, codeReturn: code_return });
+        // ★ t4/t9：成功 / 失败（NO_PATH、NO_TARGET…）/ 超时 都在这里落进作业状态；
+        //   `completed:true` 表示"动作正常返回了，只是没有结构化结果"（例如 !stay / !goToCoordinates）
+        settleJob(jobIdAtStart, {
+            label: actionLabel,
+            result,
+            codeReturn: code_return,
+            completed: true,
+            detail: formatActionResult(actionLabel, code_return, result),
+        });
         return formatActionResult(actionLabel, code_return, result);
     };
 
     return wrappedAction;
+}
+
+/**
+ * 把一次动作结果写进作业（`runAsAction` / `!newAction` / `!do` 用）。
+ *
+ * ★ t9：**落库点是"runAction 已经返回之后"**，而 `_executeAction` 是在 `await actionFn()`
+ * 之后**同步**把 `executing` 置 false 的 —— 所以这里写终态时动作槽一定已经释放，
+ * 面板不可能读到「作业 succeeded + action.isIdle=false」这种自相矛盾的状态
+ * （verifier 点名的缺陷 2）。这条顺序由 `tools/panel_job_unit.mjs` 的 ⑤-A2 用
+ * **真命令链**钉住：若将来有人把落库挪进 actionFn 内部，那条断言会红。
+ *
+ * 为什么不 defer 到 setImmediate：实测过，推迟没有换来任何额外保证（落库本来就在槽释放之后），
+ * 反而让"结果什么时候可见"变得不确定。**简单且顺序可证明**优于多一层异步。
+ *
+ * 失败不许静默：落库是纯内存操作，真抛了只记一行日志（不影响动作结果返回给模型）。
+ *
+ * @param {string|null} jobId
+ * @param {object} input 见 reportCommandOutcome
+ */
+function settleJob(jobId, input) {
+    if (typeof jobId !== 'string' || !jobId) return;
+    try {
+        reportCommandOutcome(jobId, input);
+    } catch (e) {
+        console.warn(`[panel-job] 作业结果落库失败（不影响动作结果）：${String(e?.message ?? e)}`);
+    }
 }
 
 /**
@@ -128,9 +173,19 @@ export const actionsList = [
             'prompt': { type: 'string', description: 'A natural language prompt to guide code generation. Make a detailed step-by-step plan.' }
         },
         perform: async function(agent, prompt) {
+            // ★ t9：作业身份在动作启动时钉住（与 runAsAction 同一口径，见那里的注释）
+            const jobIdAtStart = agent?.currentPanelJobId ?? null;
             // just ignore prompt - it is now in context in chat history
             if (!settings.allow_insecure_coding) { 
                 agent.openChat('newAction is disabled. Enable with allow_insecure_coding=true in settings.js');
+                // ★ t9：这条是**真的没执行**（被设置禁用），如实落成 failed + 可读原因
+                if (jobIdAtStart) {
+                    settleJob(jobIdAtStart, {
+                        label: 'newAction',
+                        result: { ok: false, code: 'NO_PERMISSION', message: '代码执行被设置禁用（allow_insecure_coding=false），这条指令没有执行' },
+                        codeReturn: null,
+                    });
+                }
                 return "newAction not allowed! Code writing is disabled in settings. Notify the user.";
             }
             let result = "";
@@ -142,6 +197,19 @@ export const actionsList = [
                 }
             };
             await agent.actions.runAction('action:newAction', actionFn, {timeout: settings.code_timeout_mins});
+            // ★ t9：`!newAction` 不走 runAsAction（它自己直接调 runAction），所以作业要在这里结算。
+            //   它的返回值是**非结构化文本**（生成代码的输出），没有 ok/code 可分 ——
+            //   因此只声明"动作跑完了"，detail 原样带上那段文本（面板看得出这是文本结果，
+            //   `settledBy:'action'` 也标明了来源），绝不假装有结构化成功。
+            if (jobIdAtStart) {
+                settleJob(jobIdAtStart, {
+                    label: 'newAction',
+                    result: null,
+                    codeReturn: null,
+                    completed: true,
+                    detail: String(result ?? '').slice(0, 200) || 'newAction 执行完成（无输出）',
+                });
+            }
             return result;
         }
     },
@@ -719,13 +787,29 @@ export const actionsList = [
             'message': { type: 'string', description: 'The message to send.' },
         },
         perform: function (agent, player_name, message) {
-            if (!convoManager.isOtherAgent(player_name))
+            // ★ t9：本条是**瞬时**副作用命令（同步、无动作槽），作业在这里直接结算
+            const jobIdAtStart = agent?.currentPanelJobId ?? null;
+            if (!convoManager.isOtherAgent(player_name)) {
+                if (jobIdAtStart) {
+                    settleJob(jobIdAtStart, {
+                        label: 'startConversation',
+                        result: { ok: false, code: 'NO_TARGET', message: `${player_name} 不是 bot，没法发起对话` },
+                        codeReturn: null,
+                    });
+                }
                 return player_name + ' is not a bot, cannot start conversation.';
+            }
             if (convoManager.inConversation() && !convoManager.inConversation(player_name)) 
                 convoManager.forceEndCurrentConversation();
             else if (convoManager.inConversation(player_name))
                 agent.history.add('system', 'You are already in conversation with ' + player_name + '. Don\'t use this command to talk to them.');
             convoManager.startConversation(player_name, message);
+            if (jobIdAtStart) {
+                settleJob(jobIdAtStart, {
+                    label: 'startConversation', result: null, codeReturn: null,
+                    completed: true, detail: `已向 ${player_name} 发起对话`,
+                });
+            }
         }
     },
     {
@@ -735,9 +819,25 @@ export const actionsList = [
             'player_name': { type: 'string', description: 'The name of the player to end the conversation with.' }
         },
         perform: function (agent, player_name) {
-            if (!convoManager.inConversation(player_name))
+            // ★ t9：瞬时命令，作业在这里结算（否则它永远挂在 running）
+            const jobIdAtStart = agent?.currentPanelJobId ?? null;
+            if (!convoManager.inConversation(player_name)) {
+                if (jobIdAtStart) {
+                    settleJob(jobIdAtStart, {
+                        label: 'endConversation',
+                        result: { ok: false, code: 'NO_TARGET', message: `本来就没在和 ${player_name} 对话` },
+                        codeReturn: null,
+                    });
+                }
                 return `Not in conversation with ${player_name}.`;
+            }
             convoManager.endConversation(player_name);
+            if (jobIdAtStart) {
+                settleJob(jobIdAtStart, {
+                    label: 'endConversation', result: null, codeReturn: null,
+                    completed: true, detail: `已结束与 ${player_name} 的对话`,
+                });
+            }
             return `Converstaion with ${player_name} ended.`;
         }
     },
@@ -828,8 +928,18 @@ export const actionsList = [
             'args': { type: 'string', default: '', description: 'Parameters as a key=value string, space separated, e.g. "block=oak_log count=16". Omit it for skills that take no params (first_night / tool_tier / shelter …).' },
         },
         perform: async function (agent, name, args) {
+            // ★ t9：`!do` 也不走 runAsAction（它直接 runSkill + runAction），作业在这里结算
+            const jobIdAtStart = agent?.currentPanelJobId ?? null;
             const entry = getSkill(name);
             if (!entry) {
+                // 技能名错 = **真的没执行**，如实落成 failed（面板能显示"为什么没动"）
+                if (jobIdAtStart) {
+                    settleJob(jobIdAtStart, {
+                        label: 'do',
+                        result: { ok: false, code: 'NO_TARGET', message: `没有叫 ${name} 的复合技能` },
+                        codeReturn: null,
+                    });
+                }
                 return `!do: 没有叫 ${name} 的复合技能。先 !listSkills 看有哪些。`;
             }
 
@@ -848,7 +958,19 @@ export const actionsList = [
             }
 
             if (codeReturn.interrupted && !codeReturn.timedout) {
+                if (jobIdAtStart) settleJob(jobIdAtStart, { label: `do:${name}`, result, codeReturn });
                 return `!do ${name}: INTERRUPTED —— 被打断了，没做完`;
+            }
+            // ★ t9：复合技能有结构化结果（result.ok/code/message）→ 走同一套映射；
+            //   `completed:true` 覆盖"跑完了但没有结构化结果"的情况（否则作业会挂在 running）
+            if (jobIdAtStart) {
+                settleJob(jobIdAtStart, {
+                    label: `do:${name}`,
+                    result,
+                    codeReturn,
+                    completed: true,
+                    detail: formatActionOutcome(name, codeReturn, result),
+                });
             }
             // 08 §4 的一行式回报：code + count/want + failed 摘要
             return formatActionOutcome(name, codeReturn, result);

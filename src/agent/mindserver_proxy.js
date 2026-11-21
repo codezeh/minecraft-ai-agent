@@ -37,6 +37,16 @@ const FAIL_PRUNE_TTL_MS = 10 * 60 * 1000;   // 与寻路侧 readFails 的 TTL �
 const FAIL_PANEL_TTL_MS = 30 * 60 * 1000;
 
 /**
+ * ★ t9：`job:stop` 等动作停稳的**回执预算**（毫秒）。
+ *
+ * 为什么必须有上限：`actions.stop()` 在"停不下来"时会走满 10 秒的僵尸窗口
+ * （`action_manager.stopWaitMs`），而面板侧的转发超时是 5 秒、前端 ack 超时 8 秒 ——
+ * 直接 await 它等于让面板先判超时（作业明明已取消，回执却是 TIMEOUT）。
+ * 3 秒足够覆盖正常收尾（实测采集被打断后 < 1 秒退出），超出的部分留在后台继续走完僵尸判据。
+ */
+const STOP_ACK_BUDGET_MS = 3000;
+
+/**
  * 把"可能被调多次"的 socket callback 包成**只回一次**的回执。
  *
  * 为什么需要：`job:stop` / `job:retry` 有多条出口（未知作业 / 已终结 / 成功 / 转发异常），
@@ -569,12 +579,15 @@ class MindServerProxy {
     /**
      * 真正把指令交给对话回合，并把结局写进作业（如果有）。
      *
-     * 三条出口都必须有归宿（需求 3）：
-     *   · 正常返回 → 回复拿到了。**若命令层已经报过终态**（自己报的 failed/succeeded），
-     *     这里什么都不做（终态不可变）；否则按"回复已返回"结算为 succeeded
-     *     （`settledBy:'reply'`，让面板看得出这次没有结构化结果）。
-     *   · promise rejection → failed + 可读原因（原来只记栈）。
-     *   · 同步抛错 → 同上（原来只 `console.error`）。
+     * ★★★ t9（2026-11-21）：这里曾经是"假成功"的根因。
+     *   `respondFunc` 内部不 await 回合 ⇒ 它立刻返回 ⇒ 旧版在这里用"回复已返回"结算
+     *   `succeeded`（`settledBy:'reply'`）。真机 e2e 因此看到：**两条采集指令收到但从未执行**，
+     *   作业照样 accepted→running→succeeded，`detail` 还是默认的"执行完成"。
+     *
+     *   现在两条出口都**只做"没有执行"的判定**，成功由动作层（`actions.js`）给：
+     *   · 回合真的结束（`respondFunc` 返回的 promise resolve，值为 `used_command`）⇒
+     *     `_onTurnSettled()`：作业还没执行过 ⇒ failed + 可读原因；执行过 ⇒ 交给动作层，不插手。
+     *   · promise rejection / 同步抛错 ⇒ failed + 可读原因（原来只记栈）。
      *
      * @param {any} data
      * @param {string|null} jobId
@@ -588,9 +601,9 @@ class MindServerProxy {
             const running = this.agent.respondFunc(PANEL_SOURCE, data?.message, { fromPanel: true });
             // 同步实现（测试桩 / 异常路径）返回 undefined 时没有 rejection 可接
             if (running && typeof running.then === 'function') {
-                // 两条分支都要有归宿：成功结算 / 失败落状态（**不再**只记栈）
                 const chain = running.then(
-                    (reply) => { this._succeedJob(jobId, reply); },
+                    // ★ t9：resolve 的值是 handleMessage 的返回值 used_command（她到底有没有执行命令）
+                    (usedCommand) => { this._onTurnSettled(jobId, usedCommand === true); },
                     (error) => {
                         console.error('[send-message] respondFunc 失败（已隔离，记栈不静默）:',
                             error?.stack ?? String(error));
@@ -601,6 +614,9 @@ class MindServerProxy {
                 chain.catch((error) => {
                     console.error('[send-message] 作业结算失败（已隔离）:', error?.stack ?? String(error));
                 });
+            } else if (jobId) {
+                // 没有 promise（同步桩 / respondFunc 被前置条件直接 return）⇒ 这一轮根本没跑
+                this._onTurnSettled(jobId, false);
             }
         } catch (error) {
             console.error('Error: ', JSON.stringify(error, Object.getOwnPropertyNames(error)));
@@ -609,25 +625,41 @@ class MindServerProxy {
     }
 
     /**
-     * 回复已返回 → 作业结算为成功（**仅当它还没到终态**）。
+     * ★ t9：一轮对话**真的结束之后**的兜底判定（**不再用它结算成功**）。
      *
-     * 为什么不无脑成功：命令层（`actions.js` 的 runAsAction）拿到结构化结果时会先报
-     * `failed`/`succeeded`；那时这条就是空操作（终态不可变）。真正走到这里的只有
-     * "没有结构化结果"的指令（如 `!newAction` 的文本结果）—— 所以打上 `settledBy:'reply'`，
-     * 让"这次的成功是推断出来的"这件事在面板上**可见**，而不是假装精确。
+     * 三种情况：
+     *   ① 作业已终态（动作层已经给出真实结果）⇒ 什么都不做（终态不可变）；
+     *   ② 作业**执行过**但还没终态 ⇒ 动作还在跑/结果随后就到，**不插手**
+     *      （长任务在这里被误判成成功就是缺陷 2 —— `succeeded` 与 `isIdle=false` 并存）；
+     *   ③ 作业**没执行过** ⇒ 如实记 failed + 可读原因：
+     *      面板发出去了，但她没调用对应命令（被权限拒 / 模型只回了一句话）。
      *
      * @param {string|null} jobId
-     * @param {any} reply
+     * @param {boolean} usedCommand handleMessage 的 `used_command`（被权限拒绝也算 false）
      */
-    _succeedJob(jobId, reply) {
+    _onTurnSettled(jobId, usedCommand) {
         if (!jobId) return;
-        // ★ 先摘 currentPanelJobId：命令层可能已经把它报了终态（下面会提前 return），
-        //   不在这里摘的话这个指针会一直挂着，下一条非面板动作可能误记到这条旧作业上。
         this._releaseCurrentJob(jobId);
         const job = panelJobs.get(jobId);
-        if (!job || job.state === 'succeeded' || job.state === 'failed' || job.state === 'cancelled') return;
-        const detail = typeof reply === 'string' && reply.trim() ? reply.trim() : '执行完成';
-        panelJobs.succeed(jobId, { detail, settledBy: 'reply' });
+        if (!job) return;
+        if (job.state === 'succeeded' || job.state === 'failed' || job.state === 'cancelled') return;   // ①
+        if (job.executed === true) {
+            // ② 执行过：动作还在跑 ⇒ 不插手（长任务在这里被误判成成功就是缺陷 2）
+            if (this.agent?.actions?.executing === true) return;
+            // ★ t9：执行过、动作也已经不在了，却没人报终态 —— 这是**漏报**（动作层异常退出，
+            //   例如 runAction 自己抛错被 executeCommand 兜成一行结果）。不许让它永远挂在
+            //   running（面板会一直显示"执行中"，玩家永远等不到结果，也无法重试）。
+            //   如实记 failed + 可读原因，重试就能用。
+            panelJobs.fail(jobId, `动作已结束但没有报告结果（${job.executedLabel ?? job.command ?? '未知动作'}），可能异常退出`, {
+                settledBy: 'action-missing',
+            });
+            return;
+        }
+        // ③：没执行过 ⇒ 显式失败（不是"成功"，也不是静默留在 accepted）
+        panelJobs.fail(jobId, usedCommand
+            ? '这条指令没有真正执行：她调用了命令，但命令没有进入任何动作'
+            : '这条指令没有执行：面板发出去了，但她没有调用对应命令（可能被权限拒绝，或她只回了一句话）',
+        { settledBy: 'unexecuted' });
     }
 
     /**
@@ -678,19 +710,77 @@ class MindServerProxy {
         const jobId = typeof payload?.jobId === 'string' ? payload.jobId : '';
         const job = panelJobs.get(jobId);
         if (!job) return reply({ ok: false, reason: 'unknown_job', message: `没有这条作业：${jobId}` });
+
+        // ★★★ t9（缺陷 3 的根因之一）：**能不能停，不看作业状态，看动作在不在跑。**
+        //
+        // 旧版这里先 `cancel()`，作业已是终态就 `return` 一句"已经结束了" —— 于是
+        // `actions.stop()` 根本没被调用，`bot.interrupt` 从来没发出：真机 e2e 里
+        // `job:stop` 之后 12 秒背包 oak_log 还涨了 +5（她接着挖）。
+        // 现在：只要**这个作业的动作还在跑**，即使状态已经终态也照样打断她。
+        const sameJobRunning = this.agent?.currentPanelJobId === jobId;
+        const actionExecuting = this.agent?.actions?.executing === true;
+        const actionStillRunning = sameJobRunning && actionExecuting;
+
         const cancelled = panelJobs.cancel(jobId, '面板停止');
-        if (!cancelled.ok) {
-            return reply({ ok: false, reason: 'job_terminal', message: `这条作业已经结束了（${cancelled.reason}）`, job: cancelled.job ?? job });
+        const terminal = cancelled.ok !== true;
+        if (terminal && !actionStillRunning) {
+            // 终态 + 没有在跑的动作 = 真的没什么可停的（如实回，不假装成功）
+            return reply({
+                ok: false, reason: 'job_terminal',
+                message: `这条作业已经结束了（${cancelled.job?.state ?? job.state}），没有在跑的动作`,
+                job: cancelled.job ?? job,
+            });
         }
-        // 状态先落地，再打断她（中断可能要走完动作层的收尾）
+
+        // 状态先落地，再打断她（顺序不能反：反了的话动作层的中断回报会先到，
+        // 作业就会被记成"被打断"而不是玩家点的"停止"）。
+        let interrupted = false;
         try { this.agent?.noteCancel?.('panel-job-stop'); } catch { /* 记取消失败不该挡住"停" */ }
+        // ★ 先直接发一次中断（同步、最可靠）：`actions.stop()` 在 executing=false 的
+        //   空档里不一定发信号（它只在有在飞任务单时补发），而 collect 这类流程可能
+        //   正处在两个动作之间、马上要接着干 —— 这一发保证 `bot.interrupt_code` 是置上的。
         try {
-            if (this.agent?.actions?.stop) await this.agent.actions.stop('panel');
+            if (this.agent?.requestInterrupt) { this.agent.requestInterrupt(); interrupted = true; }
+        } catch (error) {
+            console.warn(`[job:stop] 发中断时出错（作业已标为已取消）：${reasonOfError(error)}`);
+        }
+        // 再走动作层的完整停止：它会循环 requestInterrupt 直到 executing 真的变 false
+        // （含 10 秒僵尸判据 —— 那套是给"停不下来"准备的，不该被绕过）。
+        //
+        // ★ t9：**有界等待**。`actions.stop()` 在"停不下来"时会走满 10 秒的僵尸窗口，
+        //   而面板侧的转发超时是 5 秒、前端 ack 超时 8 秒 —— 直接 await 它会让面板先判
+        //   TIMEOUT（e2e 的 4a 就是这么红的：作业其实已取消，回执却"超时"）。
+        //   所以最多等 3 秒：等到就如实说"已停"，没等到就如实说"还在停"，
+        //   并把剩下的等待**留在后台**继续（它自己会把僵尸判据走完）。
+        const stopWait = new Promise((resolve) => {
+            const t = setTimeout(() => resolve(false), STOP_ACK_BUDGET_MS);
+            // ★ 刻意 **不 unref**：这个定时器的唯一职责就是"到点必须回一条 ack"。
+            //   unref 掉之后，若此刻进程没有别的句柄（离线用例、或 agent 正卡在动作里），
+            //   事件循环可能直接退出 —— 面板就收不到任何回执（实测：用例里 ack 永远不来）。
+            try { t?.ref?.(); } catch { /* 无 ref 方法就算了 */ }
+        });
+        try {
+            const stopping = this.agent?.actions?.stop
+                ? this.agent.actions.stop('player').then(() => true, () => false)
+                : Promise.resolve(true);
+            const finishedInBudget = await Promise.race([stopping, stopWait]);
+            if (!finishedInBudget) {
+                console.warn(`[job:stop] ${STOP_ACK_BUDGET_MS}ms 内没停稳（动作层仍在收尾），先如实回执"还在停"`);
+            }
         } catch (error) {
             console.warn(`[job:stop] 打断动作时出错（作业已标为已取消）：${reasonOfError(error)}`);
         }
+        const stillExecuting = this.agent?.actions?.executing === true;
         this._releaseCurrentJob(jobId);
-        return reply({ ok: true, state: 'cancelled', job: panelJobs.get(jobId) });
+        return reply({
+            ok: true,
+            state: 'cancelled',
+            // ★ 如实回报：面板（与 e2e）据此判断"她真的停手了没有"。
+            interrupted,
+            actionWasRunning: actionStillRunning,
+            stillExecuting,
+            job: panelJobs.get(jobId),
+        });
     }
 
     /**
