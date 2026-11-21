@@ -20,7 +20,7 @@ import {
 } from '../src/agent/library/panel_job_protocol.js';
 import {
     createJobRegistry, outcomeOfActionResult, reasonOfError,
-    markJobExecuted, reportCommandOutcome,
+    markJobExecuted, reportCommandOutcome, panelJobs,
 } from '../src/agent/library/panel_jobs.js';
 import { attachPanelJobServer, jobWireFrame } from '../src/agent/library/panel_job_server.js';
 import { actionsList } from '../src/agent/commands/actions.js';
@@ -722,6 +722,43 @@ const quiet = (fn) => async () => {
             JSON.stringify(last));
         check('⑥ jobWireFrame 丢掉非白名单字段，但没有 id 的帧不收',
             jobWireFrame({ state: 'x' }) === null && !('evil' in jobWireFrame(frame)));
+    }
+
+    // ── ⑥-B t15：t9 的 executed/executedAt/executedLabel 必须能随**推送帧**到达面板 ──
+    //   缺陷原貌：`job:list` 的 ack 走全量快照（带这三字段），而 `job:changed` 的推送帧
+    //   过白名单时被剥掉 ⇒ 面板"刷新才准、实时不准"（executedLabel 无法随推送更新）。
+    //   这里走**真实广播链路**（agent 推 job:state → 服务端 jobWireFrame → io.emit job:changed），
+    //   不是只断言"字段写进了数组"。
+    {
+        const t9Frame = {
+            id: 'job-x-2',
+            state: 'succeeded',
+            settledBy: 'action',
+            executed: true,
+            executedAt: 1730000000123,
+            executedLabel: 'collectBlocks',
+            detail: '完成 4/4',
+        };
+        agentSock.handlers.get('job:state')('botA', t9Frame);
+        const last = broadcast.at(-1);
+        const got = last?.[2] ?? {};
+        check('★ ⑥-B job:changed 推送帧带 executed/executedAt/executedLabel（t9 字段不再被剥）',
+            last?.[0] === 'job:changed'
+            && got.executed === true && got.executedAt === 1730000000123
+            && got.executedLabel === 'collectBlocks',
+            JSON.stringify({ executed: got.executed, executedAt: got.executedAt, executedLabel: got.executedLabel }));
+        // 与 job:list 的一致性：推送帧的字段集合必须覆盖快照的全部字段
+        // （否则就会出现"刷新才准、实时不准"——这正是 t15 的缺陷形态）。
+        // 用一个**真实作业的快照**来比对，而不是手写字段清单（手写清单会跟着漂）。
+        const realSnap = panelJobs.latestRunning('botA') ?? panelJobs.list({ limit: 1, agent: 'botA' })[0] ?? null;
+        const snapshotFields = Object.keys(realSnap ?? {});
+        const framedSnap = jobWireFrame(realSnap);
+        const frameFields = Object.keys(framedSnap ?? {});
+        check('★ ⑥-B 白名单 ⊇ 快照全字段（推送帧不会比 job:list 少字段）',
+            snapshotFields.length > 0
+            && snapshotFields.every((k) => frameFields.includes(k) || k === 'why'),
+            `snapshot=${snapshotFields.length} frame=${frameFields.length}`
+            + ` 缺=${JSON.stringify(snapshotFields.filter((k) => !frameFields.includes(k) && k !== 'why'))}`);
     }
 }
 

@@ -44,10 +44,24 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
 /** 每个面板连接对这几个事件的令牌桶（`job:list` 会被面板轮询，给得比控制事件宽）。 */
 const RATE = Object.freeze({ list: [60, 60_000], control: [30, 60_000] });
 
-/** 广播帧里允许出现的字段（白名单拷贝：agent 侧将来多塞字段也不会漏到面板）。 */
+/**
+ * 广播帧里允许出现的字段（白名单拷贝：agent 侧将来多塞字段也不会漏到面板）。
+ *
+ * ★ t15（2026-11-21）：补上 t9 新增的 `executed` / `executedAt` / `executedLabel`。
+ *   它们原来只在本数组外 —— 后果很具体：`job:list` 的 ack 走**全量快照**（带这三个字段），
+ *   而 `job:changed` 的**推送帧**会被本白名单剥掉 ⇒ 面板"刷新才准、实时不准"。
+ *   界面主判据是 `state + settledBy`（两个本来就在白名单里），所以既有分支没受影响，
+ *   但 `executedLabel`/`executedAt` 无法随推送更新 —— 面板想显示「她真的在挖（collectBlocks）」
+ *   就只能等下一次全量拉取。
+ *
+ *   顺序与 `panel_jobs.snapshot()` 保持一致（本文件的字段序是快照的子序列），
+ *   这样两份清单可以逐项对照，将来漏字段一眼能看出来。
+ */
 const WIRE_FIELDS = Object.freeze([
     'id', 'agent', 'command', 'message', 'state', 'attempt', 'retryOf', 'previousFailure',
-    'progress', 'reason', 'detail', 'settledBy', 'createdAt', 'updatedAt', 'startedAt', 'endedAt', 'why',
+    'progress', 'reason', 'detail', 'settledBy',
+    'executed', 'executedAt', 'executedLabel',
+    'createdAt', 'updatedAt', 'startedAt', 'endedAt', 'why',
 ]);
 
 const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
