@@ -20,6 +20,11 @@ import { store as storeFlow, fetch as fetchFlow } from '../library/flow_store.js
 import { eatToFull } from '../library/flow_eat.js';
 import { fight as fightFlow } from '../library/flow_fight.js';
 import { placePlatform } from '../library/flow_platform.js';
+// ★ t4（2026-11-20）：面板作业（有副作用的快捷指令）的**结果回报**。
+//   为什么回报点在 runAsAction 而不是别处：它是"一条命令真的做完/被打断/超时"的
+//   **唯一收敛点**（结构化结果 `result` 与 `codeReturn.interrupted/timedout` 都在这里同时可得），
+//   再往上一层（executeCommand）只剩格式化后的字符串，判成功/失败就得靠猜。
+import { reportCommandOutcome, reportCollectProgress } from '../library/panel_jobs.js';
 
 /**
  * 「放在我面前」：取朝向那一格。
@@ -60,6 +65,10 @@ function runAsAction (actionFn, resume = false, timeout = -1, stopReason = null)
         }
 
         let result = null;
+        // ★ t4：作业身份在**动作启动时**钉住，不在结束时读 —— 结束时 `agent.currentPanelJobId`
+        //   可能已经被"下一条面板指令"换掉了，那样旧动作的 INTERRUPTED 会记到新作业头上
+        //   （面板就会出现"新单刚接就被取消"的假象）。
+        const jobIdAtStart = agent?.currentPanelJobId ?? null;
         const actionFnWithAgent = async () => {
             result = await actionFn(agent, ...args);
         };
@@ -76,8 +85,12 @@ function runAsAction (actionFn, resume = false, timeout = -1, stopReason = null)
         //   模型收到的是一个崩溃而不是一行结果。统一用可选链。
         if (code_return?.interrupted && !code_return?.timedout) {
             const partial = formatActionResult(actionLabel, code_return, result);
+            // ★ t4：被打断 → 作业 `cancelled`（"被打断"不是"失败"：玩家换了主意/按了停）
+            reportCommandOutcome(jobIdAtStart, { label: actionLabel, result, codeReturn: code_return });
             return partial || `${actionLabel}: INTERRUPTED — 被打断了，没做完`;
         }
+        // ★ t4：成功 / 失败（NO_PATH、NO_TARGET…）/ 超时 都在这里落进作业状态
+        reportCommandOutcome(jobIdAtStart, { label: actionLabel, result, codeReturn: code_return });
         return formatActionResult(actionLabel, code_return, result);
     };
 
@@ -496,7 +509,13 @@ export const actionsList = [
                 return await collectTask(agent.bot, t.names, num ?? 1,
                     {
                         label: t.echo, near: anchor, mapDir,
-                        onEvent: (e) => console.log('[collect-ev]', JSON.stringify(e).slice(0, 160)),
+                        // 诊断：采集链路很长，没有事件输出时完全看不出卡在哪一步
+                        // ★ t4：进度也在这里上报（「已采集 2/4（木头）」）——
+                        //   flow_collect 的 progress 事件是**唯一**知道"现在采到几个"的地方。
+                        onEvent: (e) => {
+                            console.log('[collect-ev]', JSON.stringify(e).slice(0, 160));
+                            reportCollectProgress(agent?.currentPanelJobId ?? null, e, t.echo);
+                        },
                     });
             }
             // 类别名（木头/wood/石头…）要展开成具体方块名，否则 collectBlock 找不到目标。

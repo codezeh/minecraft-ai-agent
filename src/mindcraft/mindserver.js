@@ -53,6 +53,11 @@ import { execFile } from 'child_process';
 // 板放 agent 里别的 bot 看不见；放这里就只有一个写者，省掉多进程锁）。
 import { openBoard } from '../agent/library/board_store.js';
 import { attachBoardServer } from '../agent/library/board_server.js';
+// ★ t4（2026-11-20）：「有副作用的快捷指令」的作业状态。服务端只在**接单**时判一次
+//   （要在 ack 里带回 jobId），作业的真相留在执行它的 agent 子进程里 ——
+//   所以这里只 import 协议叶子（纯函数/常量），**不**持有作业登记处。
+import { classifyPanelMessage, newJobId } from '../agent/library/panel_job_protocol.js';
+import { attachPanelJobServer } from '../agent/library/panel_job_server.js';
 // 注册表与参数解析器：服务端复用 **agent 侧同一份**（参数规则只能有一个真相）。
 import * as compositeRegistry from '../agent/library/composite_registry.js';
 // R4 t13：启动时自检"有没有人绑定过身份"（只读目录，用于给一条可照做的升级提示）
@@ -1240,12 +1245,18 @@ export function requirePanelRole(socket, event, ack) {
  *
  * 抽成模块级函数的唯一目的是能被离线单测直接驱动（判据本身仍只有 `requirePanelRole` 一处）。
  *
+ * ★ t4（2026-11-20）：**有副作用的快捷指令**（`!collectBlocks` 这类，判据见
+ *   `agent/library/panel_job_protocol.js`）在这里生成作业 id，ack 回
+ *   `{ok:true, jobId, state:'accepted', command}`；普通聊天/查询指令原样回 `{ok:true}`。
+ *   作业的后续状态由 agent 侧维护并通过 `job:state` 推给面板（见 `panel_job_server.js`）。
+ *
  * @param {object} socket
  * @param {string} agentName 目标 bot
  * @param {{from?:string, message?:string}} data
  * @param {Function} [ack]
- * @param {{gate?:Function, findAgent?:Function, connections?:object, takeToken?:Function}} [deps] 单测注入
- * @returns {{ok:boolean, code?:string}}
+ * @param {{gate?:Function, findAgent?:Function, connections?:object, takeToken?:Function,
+ *          newJobId?:()=>string}} [deps] 单测注入（`newJobId` 只为让 id 可断言）
+ * @returns {{ok:boolean, code?:string, jobId?:string}}
  */
 export function deliverSendMessage(socket, agentName, data, ack, deps = {}) {
     const gate = deps.gate ?? ((s, ev, cb) => requirePanelRole(s, ev, cb));
@@ -1284,8 +1295,29 @@ export function deliverSendMessage(socket, agentName, data, ack, deps = {}) {
     const target = connections[sendTo];
     // 目标 bot 的通道是 null（没进服/已停）时显式回 NOT_IN_GAME，不再让 TypeError 被外层吞掉。
     if (!target?.socket) return deny(CONTROL_CODE.NOT_IN_GAME, '这只 bot 不在游戏里');
+
+    // ★★★ t4（2026-11-20）：**有副作用的快捷指令**才开作业，普通聊天保持原样。
+    //
+    // 缺陷原貌：这条路径 emit 完就 `reply({ok:true})` —— 面板只知道"消息发出去了"，
+    // 而"砍到没有 / 为什么没砍到"全在 agent 进程的 console 里。
+    // 现在：接单时生成一个可追踪的作业 id，ack 里带回面板；作业的状态机、进度、
+    // 失败原因、停止与重试都在 agent 侧（`agent/library/panel_jobs.js`），
+    // 面板用 `job:list` 拉、用 `job:changed` 收推送。
+    //
+    // 为什么判据在服务端也要有一份：ack 是**同步**的，必须在投递前就把 id 定下来
+    // （agent 侧认领这个 id，见 `mindserver_proxy._onSendMessage`）。
+    // 判据本身只有一处定义（`panel_job_protocol.js`），两个进程 import 同一份。
+    const cls = classifyPanelMessage(data.message);
+    const jobId = cls.sideEffect ? (typeof deps.newJobId === 'function' ? deps.newJobId() : newJobId()) : null;
+    const payload = { from: data.from, message: data.message };
+    if (jobId) payload.jobId = jobId;      // 白名单拷贝只多了这一个字段
     try {
-        target.socket.emit('send-message', { from: data.from, message: data.message });
+        target.socket.emit('send-message', payload);
+        if (jobId) {
+            // 语义分层的第一层：「已接单」。执行中/成功/失败/取消由 agent 回报。
+            reply({ ok: true, jobId, state: 'accepted', command: cls.command });
+            return { ok: true, jobId };
+        }
         reply({ ok: true });
         return { ok: true };
     } catch (error) {
@@ -2274,6 +2306,27 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
         //   会静默变成"工单全丢"。判据收窄后走到这里 = **没有动过任何文件**。
         console.log(`[任务板] 板起不来（库文件原样保留，未改名/未删除）`
             + `，按"没有板"继续：${String(e?.message ?? e).slice(0, 160)}`);
+    }
+
+    // ── 面板作业（t4）：`job:list` / `job:stop` / `job:retry` + agent 推上来的 `job:state` ──
+    //
+    // 与任务板同理：**失败不许阻止 mindserver 启动**。作业状态只是"能不能看见她在干什么"，
+    // 没有它聊天/走路/挖矿照旧；所以整块 try 住，起不来就打一行 warn（面板会收到 ack 超时）。
+    try {
+        attachPanelJobServer({
+            io,
+            connections: agent_connections,
+            knownAgent: knownAgentName,
+            socketRole,
+            ROLE_PANEL,
+            takeToken,
+            isAgentIdentity,
+            // ★ 控制面错误码的**唯一真源**：本文件的 CONTROL_CODE。面板作业的 ack 用它，
+            //   不另造一份码值（`tools/preflight.mjs` 的错误码审计就是在拦"第二套码表"）。
+            CONTROL_CODE,
+        });
+    } catch (e) {
+        console.warn(`[面板作业] 起不来（作业状态不可用，其余功能不受影响）：${String(e?.message ?? e).slice(0, 160)}`);
     }
 
     // Serve static files

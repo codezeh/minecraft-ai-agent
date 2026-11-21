@@ -10,6 +10,12 @@ import { getFullState } from './library/full_state.js';
 // ★ 2026-11-17（用户决策 ②）：面板消息的发言人标识（非玩家名，玩家名只允许 [A-Za-z0-9_]）
 import { PANEL_SOURCE } from '../model/identity_constants.js';
 import { since as traceSince, stats as traceStats, clear as traceClear, onPush as traceOnPush } from './library/trace_bus.js';
+// ★ t4（2026-11-20）：面板作业（有副作用的快捷指令的真实状态）。
+//   本文件是**唯一**写作业状态的地方之一（另一处是命令层的 reportCommandOutcome）——
+//   因为"面板下了一条指令"与"那条指令失败了"这两件事都只在这里/命令层看得见。
+import {
+    panelJobs, classifyPanelMessage, newJobId, reasonOfError,
+} from './library/panel_jobs.js';
 import { startLoopLagWatch, describeLoopLag } from '../utils/loop_lag.js';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 
@@ -29,6 +35,25 @@ const FAIL_PRUNE_EVERY_MS = 5 * 60 * 1000;  // 每 5 分钟清一次
 const FAIL_PRUNE_TTL_MS = 10 * 60 * 1000;   // 与寻路侧 readFails 的 TTL 同口径
 // 面板失败点：诊断要看"历史"，但历史不该等于"永远"（原来是 ttlMs: Infinity + 全表读）
 const FAIL_PANEL_TTL_MS = 30 * 60 * 1000;
+
+/**
+ * 把"可能被调多次"的 socket callback 包成**只回一次**的回执。
+ *
+ * 为什么需要：`job:stop` / `job:retry` 有多条出口（未知作业 / 已终结 / 成功 / 转发异常），
+ * 而且失败分支由外层 `.catch` 兜底 —— 没有这一层，一次请求可能回两条 ack，
+ * 面板的 ack 匹配就会串台（本仓在 `idempotentHandler.ackOnce` 上已经有同一套做法）。
+ *
+ * @param {any} callback
+ * @returns {(payload:any)=>void}
+ */
+function ackOnce(callback) {
+    let replied = false;
+    return (payload) => {
+        if (replied) return;
+        replied = true;
+        try { if (typeof callback === 'function') callback(payload); } catch { /* 客户端已断开 */ }
+    };
+}
 
 class MindServerProxy {
     constructor() {
@@ -169,6 +194,28 @@ class MindServerProxy {
         //   注意：这是**这一处**的本地兜底，不依赖 agent 子进程入口的 process 级网
         //   （那是网，不是修复）。
         this.socket.on('send-message', (data) => { this._onSendMessage(data); });
+
+        // ── ★ t4：面板作业（`job:list` / `job:stop` / `job:retry`，服务端转发过来）──
+        //   方向与服务端那侧反过来：`panel_job_server.js` 转发 → 这里执行 → 回执同一条 callback。
+        //   故意**不**在主连接里做业务：每个事件都抽成方法，离线用例才能直接驱动它们。
+        this.socket.on('job:list', (payload, callback) => { this._replyJobs(payload, callback); });
+        this.socket.on('job:stop', (payload, callback) => {
+            // ★ 回执在**这一层**就包成"只回一次"，并把这个包裹传下去：
+            //   否则 `_stopJob` 内部回完一条、外层 catch 又回一条，面板会收到两条 ack。
+            const reply = ackOnce(callback);
+            this._stopJob(payload, reply).catch((error) => {
+                console.error('[job:stop] 处理失败（已隔离）:', error?.stack ?? String(error));
+                // ★ 用 `reason` 而不是 `code`：控制面的 `code` 词汇表（CONTROL_CODE）属于
+                //   **mindserver**，agent 子进程没有它、也不该造第二份（见 panel_job_server.js 的说明）。
+                //   本文件既有失败回执（`_memorySummary` / `_replyFullState`）用的就是 reason/error。
+                reply({ ok: false, reason: 'internal_error', message: reasonOfError(error) });
+            });
+        });
+        this.socket.on('job:retry', (payload, callback) => { this._retryJob(payload, callback); });
+
+        // 作业状态变化 → 推给服务端（服务端广播成 `job:changed` 给所有面板）。
+        // 抽成方法：离线用例要能直接驱动"状态变化真的推出去了"这条断言。
+        this._wireJobPush();
 
         // 地图按需拉取（surveyArea 要 200~350ms，不能塞进每秒一次的状态里）。
         // 返回 renderAscii 的字符网格 + 色阶信息，前端把它渲染成彩色格子。
@@ -461,10 +508,78 @@ class MindServerProxy {
      * 注意：这是**这一处**的本地兜底，不依赖 agent 子进程入口的 process 级网
      * （那是网，不是修复）。
      *
+     * ★ t4（2026-11-20）：**有副作用的快捷指令**在这里开作业（`accepted` → `running`），
+     *   并把失败**落进状态**（不再是只记栈）：`catch` 与 rejection 都走 `_failJob`。
+     *   普通聊天/查询指令**完全保持原路径**（不产生作业，不改变任何行为）。
+     *
      * 抽成方法而不是内联：离线用例要能直接驱动"rejection 被接住"这条断言。
-     * @param {{from?:string, message?:string}} data
+     * @param {{from?:string, message?:string, jobId?:string}} data
      */
     _onSendMessage(data) {
+        const cls = classifyPanelMessage(data?.message);
+        const job = cls.sideEffect ? this._acceptJob(data, cls) : null;
+        this._runInstruction(data, job?.id ?? null);
+    }
+
+    /**
+     * 把作业状态变化接到这条 socket 上（`job:state` → 服务端广播 `job:changed`）。
+     *
+     * `setOnChange` 是**替换**语义而不是追加 —— 重连时重复调用不会叠加监听
+     * （叠加会让一条状态变推送 N 次，面板上看起来像"作业抖了 N 下"）。
+     * 推送失败只吞掉：状态机本身已经落好了，丢一帧好过写坏状态。
+     */
+    _wireJobPush() {
+        panelJobs.setOnChange((view) => {
+            try {
+                if (this.socket && this.socket.connected) {
+                    this.socket.emit('job:state', this.agent?.name || 'agent', view);
+                }
+            } catch { /* 推送失败不影响状态机 */ }
+        });
+    }
+
+    /**
+     * 接单：把"面板点了这一条指令"变成一条可追踪的作业。
+     *
+     * id 优先用**服务端**给的那个（ack 里已经回给面板了，两边必须是同一个）；
+     * 老服务端/本地直调没给就自己生成一个（作业仍然完整，只是面板可能不知道 id）。
+     *
+     * 另外一个副作用是把 id 钉到 `agent.currentPanelJobId` 上：命令层在**动作启动时**
+     * 读它（`actions.js` 的 runAsAction），这样"新指令打断旧指令"时，旧动作的
+     * INTERRUPTED 仍然记回**旧**作业，而不会被记到刚接的这一单头上。
+     *
+     * @param {{jobId?:string, message?:string}} data
+     * @param {{command:(string|null)}} cls
+     * @returns {object|null} 作业快照
+     */
+    _acceptJob(data, cls) {
+        const opened = panelJobs.accept({
+            id: typeof data?.jobId === 'string' ? data.jobId : undefined,
+            agent: this.agent?.name ?? null,
+            message: data?.message,
+            command: cls?.command ?? null,
+        });
+        const job = opened?.job ?? null;
+        if (!job) return null;
+        if (this.agent) this.agent.currentPanelJobId = job.id;
+        if (job.state === 'accepted') panelJobs.start(job.id);
+        return panelJobs.get(job.id);
+    }
+
+    /**
+     * 真正把指令交给对话回合，并把结局写进作业（如果有）。
+     *
+     * 三条出口都必须有归宿（需求 3）：
+     *   · 正常返回 → 回复拿到了。**若命令层已经报过终态**（自己报的 failed/succeeded），
+     *     这里什么都不做（终态不可变）；否则按"回复已返回"结算为 succeeded
+     *     （`settledBy:'reply'`，让面板看得出这次没有结构化结果）。
+     *   · promise rejection → failed + 可读原因（原来只记栈）。
+     *   · 同步抛错 → 同上（原来只 `console.error`）。
+     *
+     * @param {any} data
+     * @param {string|null} jobId
+     */
+    _runInstruction(data, jobId) {
         try {
             // ★ 2026-11-17：这条来自**面板**（socket 已过 token 鉴权）。
             //   传 fromPanel 让命令按 owner 级执行；否则用户必须进游戏 !claim 才能用高级命令。
@@ -472,15 +587,137 @@ class MindServerProxy {
             //   `from`（前端写的 'ADMIN' 是个假玩家名，她会去 !goToPlayer("ADMIN")）。
             const running = this.agent.respondFunc(PANEL_SOURCE, data?.message, { fromPanel: true });
             // 同步实现（测试桩 / 异常路径）返回 undefined 时没有 rejection 可接
-            if (running && typeof running.catch === 'function') {
-                running.catch((error) => {
-                    console.error('[send-message] respondFunc 失败（已隔离，记栈不静默）:',
-                        error?.stack ?? String(error));
+            if (running && typeof running.then === 'function') {
+                // 两条分支都要有归宿：成功结算 / 失败落状态（**不再**只记栈）
+                const chain = running.then(
+                    (reply) => { this._succeedJob(jobId, reply); },
+                    (error) => {
+                        console.error('[send-message] respondFunc 失败（已隔离，记栈不静默）:',
+                            error?.stack ?? String(error));
+                        this._failJob(jobId, error, 'error');
+                    },
+                );
+                // 上面两个回调本身抛错（例如状态机内部异常）时不许变成 unhandledRejection
+                chain.catch((error) => {
+                    console.error('[send-message] 作业结算失败（已隔离）:', error?.stack ?? String(error));
                 });
             }
         } catch (error) {
             console.error('Error: ', JSON.stringify(error, Object.getOwnPropertyNames(error)));
+            this._failJob(jobId, error, 'error');
         }
+    }
+
+    /**
+     * 回复已返回 → 作业结算为成功（**仅当它还没到终态**）。
+     *
+     * 为什么不无脑成功：命令层（`actions.js` 的 runAsAction）拿到结构化结果时会先报
+     * `failed`/`succeeded`；那时这条就是空操作（终态不可变）。真正走到这里的只有
+     * "没有结构化结果"的指令（如 `!newAction` 的文本结果）—— 所以打上 `settledBy:'reply'`，
+     * 让"这次的成功是推断出来的"这件事在面板上**可见**，而不是假装精确。
+     *
+     * @param {string|null} jobId
+     * @param {any} reply
+     */
+    _succeedJob(jobId, reply) {
+        if (!jobId) return;
+        // ★ 先摘 currentPanelJobId：命令层可能已经把它报了终态（下面会提前 return），
+        //   不在这里摘的话这个指针会一直挂着，下一条非面板动作可能误记到这条旧作业上。
+        this._releaseCurrentJob(jobId);
+        const job = panelJobs.get(jobId);
+        if (!job || job.state === 'succeeded' || job.state === 'failed' || job.state === 'cancelled') return;
+        const detail = typeof reply === 'string' && reply.trim() ? reply.trim() : '执行完成';
+        panelJobs.succeed(jobId, { detail, settledBy: 'reply' });
+    }
+
+    /**
+     * 失败**必须落到状态里**（需求 3），而不是只进日志。
+     * @param {string|null} jobId
+     * @param {any} error
+     * @param {'error'|'reply'} settledBy
+     */
+    _failJob(jobId, error, settledBy = 'error') {
+        if (!jobId) return;
+        this._releaseCurrentJob(jobId);
+        panelJobs.fail(jobId, reasonOfError(error), { settledBy });
+    }
+
+    /** 作业结束后把 `currentPanelJobId` 摘掉（只在它仍指向这条作业时）。 */
+    _releaseCurrentJob(jobId) {
+        try {
+            if (this.agent && this.agent.currentPanelJobId === jobId) this.agent.currentPanelJobId = null;
+        } catch { /* agent 已经没了：无所谓 */ }
+    }
+
+    /**
+     * `job:list`：回最近 N 条作业（**新的在前**）。
+     * @param {{limit?:number}|undefined} payload
+     * @param {(res:any)=>void} callback
+     */
+    _replyJobs(payload, callback) {
+        const reply = ackOnce(callback);
+        try {
+            reply({ ok: true, jobs: panelJobs.list({ limit: payload?.limit, agent: this.agent?.name ?? null }) });
+        } catch (error) {
+            reply({ ok: false, reason: 'internal_error', message: reasonOfError(error) });
+        }
+    }
+
+    /**
+     * `job:stop`：**先落"已取消"，再真的停**（顺序不能反）。
+     *
+     * 反过来的话，`actions.stop()` 的中断回报会在"状态还是 running"时先到，
+     * 作业会被记成"被打断"，玩家看到的原因就不是自己按的那个"停止"。
+     *
+     * @param {{jobId?:string}} payload
+     * @param {(res:any)=>void} callback
+     * @returns {Promise<void>}
+     */
+    async _stopJob(payload, callback) {
+        const reply = ackOnce(callback);
+        const jobId = typeof payload?.jobId === 'string' ? payload.jobId : '';
+        const job = panelJobs.get(jobId);
+        if (!job) return reply({ ok: false, reason: 'unknown_job', message: `没有这条作业：${jobId}` });
+        const cancelled = panelJobs.cancel(jobId, '面板停止');
+        if (!cancelled.ok) {
+            return reply({ ok: false, reason: 'job_terminal', message: `这条作业已经结束了（${cancelled.reason}）`, job: cancelled.job ?? job });
+        }
+        // 状态先落地，再打断她（中断可能要走完动作层的收尾）
+        try { this.agent?.noteCancel?.('panel-job-stop'); } catch { /* 记取消失败不该挡住"停" */ }
+        try {
+            if (this.agent?.actions?.stop) await this.agent.actions.stop('panel');
+        } catch (error) {
+            console.warn(`[job:stop] 打断动作时出错（作业已标为已取消）：${reasonOfError(error)}`);
+        }
+        this._releaseCurrentJob(jobId);
+        return reply({ ok: true, state: 'cancelled', job: panelJobs.get(jobId) });
+    }
+
+    /**
+     * `job:retry`：**开一张新作业**重跑同一条指令（`attempt+1`，保留上次失败原因）。
+     *
+     * 不把旧作业改回 running：那会让"上次为什么失败"永久丢失（见 panel_jobs.js 的说明）。
+     * 新作业的 id 也是新的，并**立刻**回给面板 —— 面板要拿它去订阅后续状态。
+     *
+     * @param {{jobId?:string}} payload
+     * @param {(res:any)=>void} callback
+     */
+    _retryJob(payload, callback) {
+        const reply = ackOnce(callback);
+        const jobId = typeof payload?.jobId === 'string' ? payload.jobId : '';
+        const retried = panelJobs.retry(jobId, { id: newJobId() });
+        if (!retried.ok) {
+            const message = retried.reason === 'job_running'
+                ? '这条作业还在跑，先停止再重试'
+                : (retried.reason === 'unknown_job' ? `没有这条作业：${jobId}` : `不能重试：${retried.reason}`);
+            return reply({ ok: false, reason: retried.reason, message });
+        }
+        const job = retried.job;
+        if (this.agent) this.agent.currentPanelJobId = job.id;
+        panelJobs.start(job.id);
+        reply({ ok: true, jobId: job.id, state: 'accepted', job: panelJobs.get(job.id) });
+        // 重跑同一条指令（不阻塞 ack：它可能是十分钟的活）
+        this._runInstruction({ message: job.message, jobId: job.id }, job.id);
     }
 
     /**
