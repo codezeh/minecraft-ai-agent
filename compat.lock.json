@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-11-21T07:02:00Z",
+  "verifiedAt": "2026-11-21T09:10:19Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "f7986bf404f9a3d1b461c890b1daed87c9df7338",
-    "short": "f7986bf",
+    "commit": "2d49f033c963b22b71137b057cae0908a00f22bf",
+    "short": "2d49f03",
     "branch": "main",
-    "subject": "fix(web): 前端跟上 t9 作业契约——删死判据，如实区分三种「没做成」",
+    "subject": "chore(compat): 重新 stamp 发布组合锁（parent f7986bf + mindcraft 32d7dd4）",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -19,10 +19,10 @@
     "uiSourceFiles": 50
   },
   "mindcraft": {
-    "commit": "32d7dd462e26ad95984f89e623439561ff6adcaa",
-    "short": "32d7dd4",
+    "commit": "7aa767b12529f32cf0b07477802a6771e39123ef",
+    "short": "7aa767b",
     "branch": "main",
-    "subject": "fix(e2e fixture): stub 只对聊天回合匹配，避免记忆摘要提示词触发重复执行",
+    "subject": "feat(scheduler): 空闲不再自己找事做——自造板单默认关闭，认领一条不动",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
