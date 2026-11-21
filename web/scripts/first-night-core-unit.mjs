@@ -16,7 +16,9 @@
  *
  * 用法：node web/scripts/first-night-core-unit.mjs
  */
-import { loadVariant, createReporter } from './lib/source-variant.mjs'
+import fs from 'node:fs'
+import path from 'node:path'
+import { loadVariant, createReporter, WEB_ROOT } from './lib/source-variant.mjs'
 
 const ENTRY = 'src/api/first-night-core.ts'
 
@@ -55,6 +57,7 @@ function run(mod, tag, check) {
     boardStateLabel, boardStateTone, stepTitle,
     findNightParent, nightSteps, progressOf, stepProgressText,
     classifyFailure, describeBoardJob, describePanelJob, pickNightJob, summarizeNight,
+    describeSettlement, describeStop, SETTLED_BY,
     FIRST_NIGHT_COMMAND, FIRST_NIGHT_SKILL,
   } = mod
 
@@ -144,6 +147,25 @@ function run(mod, tag, check) {
   check(tag, 'I5 完成的子单不算求助', doneStep.assistance === false && doneStep.canRetry === false)
   check(tag, 'I6 完成的子单保留采集进度', doneStep.detail === '已采集 8/8')
 
+  // ── M. t9 的 settledBy 取值集合（**没有 reply**）与纯判据函数 ──
+  check(tag, 'M1 settledBy 取值集合就是 t9 那七个（无 reply）',
+    JSON.stringify(Object.values(SETTLED_BY).sort())
+      === JSON.stringify(['action', 'action-missing', 'cancel', 'command', 'error', 'not-executed', 'unexecuted']))
+  check(tag, 'M2 集合里不含 reply', !Object.values(SETTLED_BY).includes('reply'))
+  check(tag, 'M3 describeSettlement 认 executed=true ⇒ 真执行',
+    describeSettlement({ state: 'succeeded', settledBy: 'command', executed: true }).kind === 'executed')
+  check(tag, 'M4 describeSettlement 认 unexecuted（即使 state=failed 也要说出原因）',
+    describeSettlement({ state: 'failed', settledBy: 'unexecuted' }).kind === 'unexecuted')
+  check(tag, 'M5 describeSettlement 认 action-missing 且标 executed=true（她确实动过）',
+    describeSettlement({ state: 'failed', settledBy: 'action-missing' }).executed === true)
+  check(tag, 'M6 describeSettlement 对 running/accepted 是 pending（不编结算）',
+    describeSettlement({ state: 'running' }).kind === 'pending' && describeSettlement({ state: 'accepted' }).kind === 'pending'
+    && describeSettlement({ state: 'accepted' }).hint === '')
+  check(tag, 'M7 describeStop: stillExecuting=true ⇒ pending 且文案含"还在收尾"',
+    describeStop({ stillExecuting: true }).pending === true && /还在收尾/.test(describeStop({ stillExecuting: true }).text))
+  check(tag, 'M8 describeStop: 没有回执 ⇒ 空文案（不编）',
+    describeStop(null).pending === false && describeStop(null).text === '')
+
   // ── J. 面板作业视图 ──
   const pAccepted = describePanelJob({ id: 'x', state: 'accepted' })
   check(tag, 'J1 接单态 = 已接单 / info', pAccepted.label === '已接单' && pAccepted.tone === 'info')
@@ -152,9 +174,46 @@ function run(mod, tag, check) {
   check(tag, 'J3 失败原因属于三类 ⇒ 也要说"请求协助"', pFailed.assistance === true)
   const pStop = describePanelJob({ id: 'z', state: 'cancelled', reason: '面板停止' })
   check(tag, 'J4 停止态不冒充求助', pStop.label === '已停止' && pStop.assistance === false)
-  const pReply = describePanelJob({ id: 'w', state: 'succeeded', settledBy: 'reply', detail: '执行完成' })
-  check(tag, 'J5 "只回了一句话就结束"要标出来（不假装是结构化结果）',
-    pReply.settleHint.length > 0)
+  // ★ t11：t9 之后 `succeeded` **只表示真执行过**；"只回了一句话" 变成 failed+unexecuted。
+  const pDone = describePanelJob({ id: 'w', state: 'succeeded', settledBy: 'action', executed: true, executedLabel: 'action:do:first_night' })
+  check(tag, 'J5 真执行完 = 成功 + 说"她真的执行了"（不再有"只回了一句话"的降级文案）',
+    pDone.label === '成功' && pDone.settlement.kind === 'executed' && pDone.settlement.executed === true
+    && /真的执行/.test(pDone.settlement.hint) && !/回了一句话就结束/.test(pDone.settlement.hint))
+
+  // 三条 t9 新分支（需求 3 的"三种情况"）
+  const pUnexec = describePanelJob({
+    id: 'u1', state: 'failed', settledBy: 'unexecuted',
+    reason: '这条指令没有执行：面板发出去了，但她没有调用对应命令（可能被权限拒绝，或她只回了一句话）',
+  })
+  check(tag, 'J6 未执行（failed+unexecuted）= 说清"没有真做"并把服务端原因透出',
+    pUnexec.settlement.kind === 'unexecuted' && pUnexec.settlement.executed === false
+    && /没有真做/.test(pUnexec.settlement.hint) && /没有调用对应命令/.test(pUnexec.reason))
+  const pMissing = describePanelJob({
+    id: 'u2', state: 'failed', settledBy: 'action-missing',
+    reason: '动作已结束但没有报告结果（action:do:first_night），可能异常退出',
+  })
+  check(tag, 'J7 执行过但动作不在了（failed+action-missing）= 说清"结果不可信"',
+    pMissing.settlement.kind === 'action-missing' && pMissing.settlement.executed === true
+    && /不可信/.test(pMissing.settlement.hint) && /没有报告结果/.test(pMissing.reason))
+  const pNotExec = describePanelJob({ id: 'u3', state: 'failed', settledBy: 'not-executed', reason: '这条指令没有真正执行（未进入任何动作）' })
+  check(tag, 'J8 调了命令但没进动作（failed+not-executed）= 不能算成功',
+    pNotExec.settlement.kind === 'not-executed' && pNotExec.settlement.executed === false
+    && /没有进入任何动作/.test(pNotExec.settlement.hint))
+
+  // ★ t11：`job:stop` 的 stillExecuting —— 绝不能显示成"已停止"
+  const pStopping = describePanelJob({ id: 's1', state: 'cancelled', reason: '面板停止' }, { interrupted: true, actionWasRunning: true, stillExecuting: true })
+  check(tag, 'J9 stillExecuting ⇒ 徽章是"停止中（还在收尾）"，**不是**"已停止"',
+    pStopping.label !== '已停止' && /收尾/.test(pStopping.label) && pStopping.stop.pending === true
+    && /停止请求已发出/.test(pStopping.stop.text) && /还在收尾/.test(pStopping.stop.text))
+  const pStopped = describePanelJob({ id: 's2', state: 'cancelled', reason: '面板停止' }, { interrupted: true, actionWasRunning: true, stillExecuting: false })
+  check(tag, 'J10 真的停稳了 ⇒ 才说"已停止"',
+    pStopped.label === '已停止' && pStopped.stop.pending === false && /已停止/.test(pStopped.stop.text))
+  const pNoAction = describePanelJob({ id: 's3', state: 'cancelled' }, { interrupted: false, actionWasRunning: false, stillExecuting: false })
+  check(tag, 'J11 按下去时没有在跑的动作 ⇒ 如实说"没有可停的"',
+    pNoAction.stop.pending === false && /没有在跑的动作/.test(pNoAction.stop.text))
+  check(tag, 'J12 没有停止回执时不编停止文案',
+    describePanelJob({ id: 's4', state: 'running' }).stop.pending === false
+    && describePanelJob({ id: 's4', state: 'running' }).stop.text === '')
   const pProg = describePanelJob({ id: 'v', state: 'running', progress: { done: 2, total: 4, label: 'collectBlocks' } })
   check(tag, 'J6 面板作业自带的进度可显示（2/4）', pProg.progressText === '2/4（collectBlocks）')
 
@@ -175,6 +234,13 @@ function run(mod, tag, check) {
   check(tag, 'L6 子单全 done ⇒ allDone', allDone.allDone === true && allDone.running === false)
   const empty = summarizeNight({ panelJobs: [], boardJobs: [] })
   check(tag, 'L7 什么都没有时不编数据', empty.job === null && empty.parent === null && empty.progressText === '')
+  const withStop = summarizeNight({
+    panelJobs: [{ id: 'q2', message: FIRST_NIGHT_COMMAND, state: 'cancelled', createdAt: 7 }],
+    boardJobs: board,
+    stopAck: { interrupted: true, actionWasRunning: true, stillExecuting: true },
+  })
+  check(tag, 'L8 合成视图把 stillExecuting 透到徽章（仍不显示"已停止"）',
+    withStop.stop.pending === true && withStop.jobView.label !== '已停止')
 }
 
 const report = createReporter()
@@ -215,6 +281,53 @@ const noSkill = await loadVariant({
 run(noSkill, 'mutant-noskill', report.check)
 report.requireRed('mutant-noskill', [
   'E1 父单是最新那张 first_night',
+])
+
+// ── 源码守卫：那条**死判据**不许回来（`settledBy === 'reply'` 在新契约里永不存在）──
+{
+  const src = fs.readFileSync(path.join(WEB_ROOT, ENTRY), 'utf8')
+  const code = src
+    .replace(/\/\*[\s\S]*?\*\//g, '')   // 注释里说明"reply 已被删除"是允许的
+    .replace(/^\s*\/\/.*$/gm, '')
+  report.check('source', 'S1 代码里没有 settledBy === \'reply\' 这类死判据',
+    !/settledBy\s*===?\s*['"]reply['"]/.test(code) && !/settledBy:\s*['"]reply['"]/.test(code))
+  report.check('source', 'S2 判定改用 executed / 新取值集合',
+    /executed/.test(code) && /UNEXECUTED/.test(code) && /ACTION_MISSING/.test(code))
+  report.requireAll('source')
+}
+
+// 变异体 ③：删掉 `unexecuted` 分支（回到"failed 只是 failed、说不出为什么"的旧读法）
+const noUnexecuted = await loadVariant({
+  entry: ENTRY,
+  tag: 'mutant-no-unexecuted',
+  transform: (src) => src.replace(
+    /^\s*if \(by === SETTLED_BY\.UNEXECUTED\)[^\n]*\n/m,
+    '',
+  ),
+})
+run(noUnexecuted, 'mutant-no-unexecuted', report.check)
+report.requireRed('mutant-no-unexecuted', [
+  'J6 未执行（failed+unexecuted）= 说清"没有真做"并把服务端原因透出',
+  'M4 describeSettlement 认 unexecuted（即使 state=failed 也要说出原因）',
+])
+report.requireGreen('mutant-no-unexecuted', [
+  'J7 执行过但动作不在了（failed+action-missing）= 说清"结果不可信"',
+  'J9 stillExecuting ⇒ 徽章是"停止中（还在收尾）"，**不是**"已停止"',
+])
+
+// 变异体 ④：忽略 stillExecuting ⇒ 又会把"还在收尾"说成"已停止"（= 用户抱怨的那个假象）
+const ignoreStill = await loadVariant({
+  entry: ENTRY,
+  tag: 'mutant-ignore-still',
+  transform: (src) => src.replace('if (ack.stillExecuting === true) {', 'if (false) {'),
+})
+run(ignoreStill, 'mutant-ignore-still', report.check)
+report.requireRed('mutant-ignore-still', [
+  'J9 stillExecuting ⇒ 徽章是"停止中（还在收尾）"，**不是**"已停止"',
+  'M7 describeStop: stillExecuting=true ⇒ pending 且文案含"还在收尾"',
+])
+report.requireGreen('mutant-ignore-still', [
+  'J10 真的停稳了 ⇒ 才说"已停止"',
 ])
 
 report.done('t5 first-night-core')

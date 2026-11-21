@@ -56,11 +56,14 @@ python web/poc/first-night-shot.py               # 需要 playwright + chromium
 | `first-night-running.png` | **执行中** | `执行中` + `进度 2/6`；步骤逐条显示 完成/在做/排队中，`做木镐 已采集 1/3`；`停止`可点、`重试`不可点。 |
 | `first-night-failed.png` | **失败** | `失败` + 红色原因行 `NO_PATH: 到不了那棵树…`；每步保留原始码；下方「队友在请求协助」列出三条（路走不通/缺工具×2）；`重试`可点、`停止`不可点。 |
 | `first-night-stopped.png` | **已停止** | `已停止` + `第 2 次` + 「上次为什么没成：NO_TOOL…」；`重试`可点。 |
-| `first-night-done.png` | **成功** | `成功` + `进度 6/6`，六步全绿；并标注"她是回了一句话就结束的，不是结构化结果"。 |
+| `first-night-done.png` | **成功** | `成功` + `进度 6/6`，六步全绿；并明确"她真的执行了这个动作"（t9 之后 succeeded 只表示真执行过，旧的"只回了一句话"降级文案已删除）。 |
+| `first-night-unexecuted.png` | **未执行** | `failed + settledBy='unexecuted'`：说清"这次没有真做"，并原样透出服务端 reason；进度仍是 `0/6`（她确实一步没做）。 |
+| `first-night-action-missing.png` | **动作不在了** | `failed + settledBy='action-missing'`：说清"动作执行过但没有回报结果 → 这次的结果不可信"，并带出 `executedLabel`。 |
+| `first-night-stopping.png` | **停止中（还在收尾）** | `job:stop` 回执 `stillExecuting=true`：徽章是「停止中（还在收尾）」+ 明说"界面先不显示已停止"，并多一个「再确认」按钮 —— **不**显示成已停止。 |
 | `first-night-home-layout.png` | **首页布局** | 真 `ConsoleView`（喂假 store）+ 卡片：位置在「对话」与「快捷指令」之间，就是玩家点一键开局的地方。 |
 | `first-night-app-board.png` | 真实外壳 | `/board` 页（真实应用、无 mindserver）：卡片真的挂上去了，空态是"还没开始"，按钮因离线而禁用。 |
 
-夹具支持 `?state=accepted|running|failed|stopped|done`（单卡）与 `?view=home`（真首页布局）。
+夹具支持 `?state=accepted|running|failed|stopped|done|unexecuted|action-missing|stopping`（单卡）与 `?view=home`（真首页布局）。
 
 > 截图里的**数据**是假数据（无 mindserver/无真 bot），但**组件、样式、判据全是真的**
 > —— 夹具只把 `store` 与 `night` 的状态摆成后端会给出的形状（字段照抄

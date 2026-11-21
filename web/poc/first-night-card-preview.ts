@@ -48,10 +48,35 @@ const PANEL: Record<string, any[]> = {
     reason: '面板停止', endedAt: Date.now() - 60_000,
     previousFailure: { state: 'failed', reason: 'NO_TOOL: 需要木镐才能挖石头' },
   }],
+  // ★ t11：t9 之后 succeeded 只表示"真执行过"，settledBy 是 action/command（**没有 reply**）
   done: [{
     id: 'job-m3k9-2a4e55', agent: AGENT, command: '!do', message: '!do("first_night", "")',
     state: 'succeeded', attempt: 1, createdAt: Date.now() - 600_000,
-    detail: '执行完成', settledBy: 'reply', endedAt: Date.now() - 120_000,
+    detail: '执行完成', settledBy: 'action', executed: true,
+    executedAt: Date.now() - 600_000 + 800, executedLabel: 'action:do:first_night',
+    endedAt: Date.now() - 120_000,
+  }],
+  // ★ t11 三种新情况 ①：面板发出去了，但她没调用命令（failed + unexecuted）
+  unexecuted: [{
+    id: 'job-m3k9-4e77b1', agent: AGENT, command: '!do', message: '!do("first_night", "")',
+    state: 'failed', attempt: 1, createdAt: Date.now() - 30_000, endedAt: Date.now() - 25_000,
+    settledBy: 'unexecuted', executed: false,
+    reason: '这条指令没有执行：面板发出去了，但她没有调用对应命令（可能被权限拒绝，或她只回了一句话）',
+  }],
+  // ★ t11 三种新情况 ②：执行过，但动作不在了却没人报结果（failed + action-missing）
+  'action-missing': [{
+    id: 'job-m3k9-9a03fd', agent: AGENT, command: '!do', message: '!do("first_night", "")',
+    state: 'failed', attempt: 1, createdAt: Date.now() - 200_000, endedAt: Date.now() - 170_000,
+    settledBy: 'action-missing', executed: true,
+    executedAt: Date.now() - 190_000, executedLabel: 'action:do:first_night',
+    reason: '动作已结束但没有报告结果（action:do:first_night），可能异常退出',
+  }],
+  // ★ t11 第三种：按了停止，但服务端说 stillExecuting=true（她还在收尾）
+  stopping: [{
+    id: 'job-m3k9-1f4c6d', agent: AGENT, command: '!do', message: '!do("first_night", "")',
+    state: 'cancelled', attempt: 1, createdAt: Date.now() - 120_000,
+    settledBy: 'cancel', executed: true, executedLabel: 'action:do:first_night',
+    reason: '面板停止', endedAt: Date.now() - 2_000,
   }],
 }
 
@@ -77,6 +102,36 @@ function board(mode: string): any[] {
       step('j-stone', 'obtain', 'stone_pickaxe', 'ready', {}, 4),
       step('j-shelter', 'shelter', null, 'ready', {}, 5),
       step('j-eat', 'eat', null, 'ready', {}, 6),
+    ]
+  }
+  if (mode === 'unexecuted') {
+    // 她压根没开始：父单在、六步全排队（真实情况就是"什么都没发生"）
+    return [parent,
+      step('j-wood', 'obtain', 'oak_log', 'ready', {}, 1),
+      step('j-table', 'obtain', 'crafting_table', 'ready', {}, 2),
+      step('j-pick', 'obtain', 'wooden_pickaxe', 'ready', {}, 3),
+      step('j-stone', 'obtain', 'stone_pickaxe', 'ready', {}, 4),
+      step('j-shelter', 'shelter', null, 'ready', {}, 5),
+      step('j-eat', 'eat', null, 'ready', {}, 6),
+    ]
+  }
+  if (mode === 'action-missing') {
+    // 动作层丢了结果：有些步骤做完了、有一张还在跑，后面几部还排着 —— 与"结果不可信"自洽
+    return [parent,
+      step('j-wood', 'obtain', 'oak_log', 'done', { progress: { count: 8, want: 8 } }, 1),
+      step('j-table', 'obtain', 'crafting_table', 'done', {}, 2),
+      step('j-pick', 'obtain', 'wooden_pickaxe', 'running', { progress: { count: 2, want: 3 } }, 3),
+      step('j-stone', 'obtain', 'stone_pickaxe', 'ready', {}, 4),
+      step('j-shelter', 'shelter', null, 'ready', {}, 5),
+      step('j-eat', 'eat', null, 'ready', {}, 6),
+    ]
+  }
+  if (mode === 'stopping') {
+    return [parent,
+      step('j-wood', 'obtain', 'oak_log', 'done', { progress: { count: 8, want: 8 } }, 1),
+      step('j-table', 'obtain', 'crafting_table', 'done', {}, 2),
+      step('j-pick', 'obtain', 'wooden_pickaxe', 'running', { progress: { count: 2, want: 3 } }, 3),
+      step('j-stone', 'obtain', 'stone_pickaxe', 'ready', {}, 4),
     ]
   }
   if (mode === 'running') {
@@ -122,6 +177,10 @@ function board(mode: string): any[] {
 
 night.agent = AGENT
 night.panelJobs = PANEL[mode] ?? PANEL.running
+// ★ t11：`stopping` 这一格要模拟 `job:stop` 回执 stillExecuting=true（她还在收尾）
+night.stopAck = mode === 'stopping'
+  ? { jobId: PANEL.stopping[0].id, interrupted: true, actionWasRunning: true, stillExecuting: true }
+  : null
 night.boardJobs = board(mode)
 night.parentId = 'j-parent-01'
 // 夹具不发请求：`refreshNight` 看到 loading 直接返回（否则会去连 8080 并把错误画出来）

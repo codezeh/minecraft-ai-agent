@@ -142,6 +142,17 @@ export interface PanelJobLike {
   reason?: string | null;
   detail?: string | null;
   settledBy?: string | null;
+  /**
+   * ★ t9：这一单**有没有真的进入过动作**（不是"消息发出去没有"）。
+   *
+   * `executed` 由动作层在 `runAction` **之前**打上，因此长任务跑着的这几分钟里它就是 true；
+   * 而 `succeed()` 拿它当**前置条件**（没执行过 ⇒ 一律 failed + `settledBy:'not-executed'`）。
+   * 所以：`succeeded` ⇒ 真的执行过；"发出去但她只回了一句话" 现在是 `failed` + `unexecuted`。
+   */
+  executed?: boolean;
+  executedAt?: number | null;
+  /** 真正启动的那个动作名（如 `!collectBlocks` / `action:do:first_night`），给"没回报结果"那条原因用。 */
+  executedLabel?: string | null;
   createdAt?: number;
 }
 
@@ -345,7 +356,120 @@ export function describeBoardJob(job?: BoardJobLike | null): BoardStepView {
   };
 }
 
-/** 面板作业（t4 的 `job:*`）的展示视图。 */
+/**
+ * `settledBy` 的**完整取值集合**（t9 契约；`panel_jobs.js` 是唯一写入方）。
+ *
+ * 为什么前端要有这张表：它是"这条作业**到底做没做**"的唯一判据。
+ * `reply` 已被 t9 **彻底删除**（"回复返回就算成功"正是 e2e 抓到的假象），
+ * 所以这里**没有** reply —— 谁把它写回来，`first-night-core-unit.mjs` 会红。
+ */
+export const SETTLED_BY = {
+  /** 动作层给了结构化结果（`runAsAction` 上报）。 */
+  ACTION: 'action',
+  /** 命令层给的结论（`panelJobs.succeed` 的默认值）。 */
+  COMMAND: 'command',
+  /** 面板按了停止。 */
+  CANCEL: 'cancel',
+  /** 执行过程中抛错（`_failJob`）。 */
+  ERROR: 'error',
+  /** 面板发出了，但她**没有调用**对应命令（被权限拒绝 / 只回了一句话）——没真做。 */
+  UNEXECUTED: 'unexecuted',
+  /** 执行过，但动作不在了却没人报结果（可能异常退出）——结果不可信。 */
+  ACTION_MISSING: 'action-missing',
+  /** 她调了命令，但命令没有进入任何动作 —— 不许记成功（`succeed()` 会降级成这条）。 */
+  NOT_EXECUTED: 'not-executed',
+} as const;
+
+/** 面板作业"结算口径"的人话（需求 3 的三条新分支 + 原有几条）。 */
+const SETTLE_TEXT: Record<string, { kind: string; hint: string }> = {
+  executed: { kind: 'executed', hint: '她真的执行了这个动作（不是"只回了一句话"）' },
+  unexecuted: { kind: 'unexecuted', hint: '这次没有真做：面板发出去了，但她没有调用对应命令（可能被权限拒绝，或只回了一句话）' },
+  'action-missing': { kind: 'action-missing', hint: '动作执行过，但结束时没有回报结果（可能异常退出）—— 这次的结果不可信' },
+  'not-executed': { kind: 'not-executed', hint: '她调了命令，但命令没有进入任何动作 —— 所以不能算成功' },
+  cancelled: { kind: 'cancelled', hint: '被停止/被打断（不是失败）' },
+  error: { kind: 'error', hint: '执行过程中出错了（原因见上面的 reason）' },
+  pending: { kind: 'pending', hint: '' },
+};
+
+/** 一条作业的**结算**（做没做 + 为什么），供界面如实展示。 */
+export interface Settlement {
+  kind: string;
+  hint: string;
+  /** 是否**真的执行过**（`executed === true` 或 `settledBy` 属于"执行过"那两类）。 */
+  executed: boolean;
+  /** 服务端给的可读原因（`reason` / `detail`），原样透出，不改写。 */
+  reason: string;
+}
+
+/**
+ * 判定一条面板作业"到底做没做、为什么"。
+ *
+ * 判据顺序（**不能换**）：
+ *   ① `settledBy: 'unexecuted' | 'action-missing' | 'not-executed'` —— 这三条是 t9 新增的
+ *      **"没做成"的显式口径**，必须优先认（它们的 state 是 failed，但光看 failed 说不出原因）；
+ *   ② `settledBy: 'cancel'` / `'error'` —— 分别是"玩家按停"和"出错"；
+ *   ③ `executed === true` 或 `settledBy ∈ {action, command}` ⇒ 真执行过；
+ *   ④ 其它（还在跑 / 没有结算）⇒ pending。
+ *
+ * ★ 为什么 `succeeded` 也走 ③：t9 之后 `succeeded` **只表示真执行过**（`succeed()` 会拒绝
+ *   未执行的作业）。所以这里**不再**对成功显示"她只回了一句话"那种降级文案 —— 那条语义已消失。
+ */
+export function describeSettlement(job?: PanelJobLike | null, reason?: string | null): Settlement {
+  const by = String(job?.settledBy ?? '').trim();
+  const text = String(reason ?? job?.reason ?? job?.detail ?? '').trim();
+  const hit = (key: string) => ({ ...(SETTLE_TEXT[key] ?? SETTLE_TEXT.pending), reason: text });
+  if (by === SETTLED_BY.UNEXECUTED) return { ...hit('unexecuted'), executed: false };
+  if (by === SETTLED_BY.ACTION_MISSING) return { ...hit('action-missing'), executed: true };
+  if (by === SETTLED_BY.NOT_EXECUTED) return { ...hit('not-executed'), executed: false };
+  if (by === SETTLED_BY.CANCEL) return { ...hit('cancelled'), executed: job?.executed === true };
+  if (by === SETTLED_BY.ERROR) return { ...hit('error'), executed: job?.executed === true };
+  const executed = job?.executed === true || by === SETTLED_BY.ACTION || by === SETTLED_BY.COMMAND;
+  if (executed) return { ...hit('executed'), executed: true };
+  return { ...hit('pending'), executed: false };
+}
+
+/** `job:stop` 的 ack（t9 新增三个字段）。 */
+export interface StopAck {
+  /** 真的发出了中断信号。 */
+  interrupted?: boolean;
+  /** 按下去的那一刻，这个作业的动作正在跑。 */
+  actionWasRunning?: boolean;
+  /** 回执这一刻，她的动作层**仍然**在执行 —— 界面不许说"已停止"。 */
+  stillExecuting?: boolean;
+}
+
+/** 一次"停止"在界面上的真实状态。 */
+export interface StopView {
+  /** 还没停稳（`stillExecuting === true`）：不许显示成"已停止"。 */
+  pending: boolean;
+  text: string;
+}
+
+/**
+ * `job:stop` 回执 → 界面文案。
+ *
+ * ★ 这条是"用户抱怨的那类假象"的正面堵口：动作层可能还在收尾（`actions.stop()` 有 10 秒
+ *   僵尸窗口，而 ack 只等 3 秒），所以 `stillExecuting:true` 时**必须**说"停止请求已发出、
+ *   但她还在收尾"，绝不能把状态徽章说成"已停止"。
+ */
+export function describeStop(ack?: StopAck | null): StopView {
+  if (!ack) return { pending: false, text: '' };
+  if (ack.stillExecuting === true) {
+    return {
+      pending: true,
+      text: '停止请求已发出，但她还在收尾（动作还没停稳）—— 界面先不显示"已停止"',
+    };
+  }
+  if (ack.actionWasRunning === false) {
+    return { pending: false, text: '停止请求已发出（按下去时没有在跑的动作，已没有可停的）' };
+  }
+  if (ack.interrupted === false) {
+    return { pending: false, text: '停止请求已记录，但中断信号没发出去（动作可能已自行结束）' };
+  }
+  return { pending: false, text: '已停止（中断已发出，动作层已不在执行）' };
+}
+
+/** 面板作业（t4/t9 的 `job:*`）的展示视图。 */
 export interface PanelJobView {
   id: string;
   label: string;
@@ -354,18 +478,19 @@ export interface PanelJobView {
   progressText: string;
   assistance: boolean;
   assistText: string;
-  settleHint: string;
+  /** 结算口径（做没做 / 为什么）。`settleHint` 已删除（旧的 `reply` 判据不复存在）。 */
+  settlement: Settlement;
+  /** 停止的实时状态（`stillExecuting` 时为 pending，界面上**不**说"已停止"）。 */
+  stop: StopView;
 }
 
 /**
  * 一条**面板作业**的展示视图。
  *
- * ★ 一个诚实的细节：`!do("first_night","")` 走"命令直接执行"这条路，成功/失败都是**一行回复**
- *   （`formatActionOutcome`），于是面板作业会被 `mindserver_proxy._succeedJob` 记成
- *   `succeeded`（`settledBy:'reply'`）。所以这里**不把 `succeeded` 当成"策略成功了"**：
- *   真正的成败在子单上（见 `summarizeNight`）。作业视图只说"接单/在跑/已回话/被停止"。
+ * `succeeded` 现在**只表示真执行过**（t9）；"发出去但她没做" 是 `failed + unexecuted`，
+ * "执行过但动作不在了" 是 `failed + action-missing` —— 两者都把服务端 `reason` 原样透出。
  */
-export function describePanelJob(job?: PanelJobLike | null): PanelJobView {
+export function describePanelJob(job?: PanelJobLike | null, stopAck?: StopAck | null): PanelJobView {
   const state = String(job?.state ?? '');
   const cls = classifyFailure(null, job?.reason ?? job?.detail ?? '');
   const p = job?.progress;
@@ -374,15 +499,21 @@ export function describePanelJob(job?: PanelJobLike | null): PanelJobView {
     ? `${Number.isFinite(Number(p?.done)) ? Number(p?.done) : 0}/${Number.isFinite(Number(p?.total)) ? Number(p?.total) : '?'}${p?.label ? `（${p.label}）` : ''}`
     : '';
   const failed = state === PANEL_STATE.FAILED;
+  const settlement = describeSettlement(job);
+  const stop = describeStop(stopAck);
+  // ★ 停止还没停稳：徽章必须说"停止中"，绝不能说"已停止"（用户抱怨的假象就在这里）
+  const label = stop.pending ? '停止中（还在收尾）' : panelStateLabel(state);
+  const tone = stop.pending ? 'warn' : panelStateTone(state);
   return {
     id: String(job?.id ?? ''),
-    label: panelStateLabel(state),
-    tone: panelStateTone(state),
+    label,
+    tone,
     reason: String(job?.reason ?? '').trim(),
     progressText,
     assistance: cls.assistance && failed,
     assistText: cls.assistance && failed ? `${cls.label} —— ${cls.ask}` : '',
-    settleHint: job?.settledBy === 'reply' ? '（她是"回了一句话"就结束的，不是结构化结果）' : '',
+    settlement,
+    stop,
   };
 }
 
@@ -405,6 +536,8 @@ export interface NightView {
   assistance: string[];
   allDone: boolean;
   running: boolean;
+  /** 停止的实时状态（只有刚刚按过停止、且服务端说"还在收尾"时才有内容）。 */
+  stop: StopView;
 }
 
 /**
@@ -412,12 +545,19 @@ export interface NightView {
  *
  * 进度优先用面板作业自带的（`progress:{done,total}`，如 `!collectBlocks` 的 2/4）；
  * 没有就用子单的真实进度兜底（第一夜就是这么拿到 2/4 的）—— 两者都没有就留空，不写 0/0。
+ *
+ * `stopAck` 是 `job:stop` 的回执（t9 的 `interrupted / actionWasRunning / stillExecuting`）：
+ * 传进来后 `jobView` 会把"还在收尾"如实反映成「停止中（还在收尾）」，而不是「已停止」。
  */
-export function summarizeNight(input?: { panelJobs?: PanelJobLike[] | null; boardJobs?: BoardJobLike[] | null } | null): NightView {
+export function summarizeNight(input?: {
+  panelJobs?: PanelJobLike[] | null;
+  boardJobs?: BoardJobLike[] | null;
+  stopAck?: StopAck | null;
+} | null): NightView {
   const panelJobs = input?.panelJobs ?? [];
   const boardJobs = input?.boardJobs ?? [];
   const job = pickNightJob(panelJobs);
-  const jobView = job ? describePanelJob(job) : null;
+  const jobView = job ? describePanelJob(job, input?.stopAck ?? null) : null;
   const parent = findNightParent(boardJobs);
   const rawSteps = parent ? nightSteps(boardJobs, parent.id) : [];
   const progress = progressOf(rawSteps);
@@ -438,5 +578,6 @@ export function summarizeNight(input?: { panelJobs?: PanelJobLike[] | null; boar
     assistance,
     allDone,
     running,
+    stop: jobView?.stop ?? { pending: false, text: '' },
   };
 }

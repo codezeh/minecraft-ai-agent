@@ -25,7 +25,7 @@ import { computed, onMounted, onUnmounted, watch } from 'vue'
 import { store, currentAgent } from '../stores/agents'
 import {
   night, nightView, initNight, refreshNight,
-  startFirstNight, stopNightJob, retryNightJob, retryNightStep,
+  startFirstNight, stopNightJob, retryNightJob, retryNightStep, recheckStop,
   FIRST_NIGHT_COMMAND,
 } from '../stores/board'
 import { isPanelTerminal } from '../api/first-night-core'
@@ -57,8 +57,33 @@ const previousFailure = computed(() => {
   return reason || (state ? `上次结果是 ${state}` : '')
 })
 
+/**
+ * 结算口径的色调：只映射到已有的 `.settle.ok/.bad/.warn/.plain`（值域来自既有 token），
+ * 不新增颜色。`executed` 是好的；`unexecuted` / `action-missing` 必须显眼（红）；
+ * `not-executed` 用黄（命令进了但没动作，是"这次没成"而非"她的错"）。
+ */
+/**
+ * 什么时候需要单独一行"结算口径"：
+ *   · `pending` 不写（还没结算，别编）；
+ *   · `cancelled` 不写（徽章 + 停止行 + 结果行已经说清了，再写一行是噪音）。
+ */
+const showSettlement = computed(() => {
+  const kind = view.value.jobView?.settlement.kind ?? 'pending'
+  return kind !== 'pending' && kind !== 'cancelled'
+})
+
+const settleTone = computed(() => {
+  const kind = view.value.jobView?.settlement.kind ?? 'pending'
+  if (kind === 'executed') return 'ok'
+  if (kind === 'unexecuted' || kind === 'action-missing' || kind === 'error') return 'bad'
+  if (kind === 'not-executed') return 'warn'
+  return 'plain'
+})
+
 function start() { void startFirstNight(currentAgent.value?.name || night.agent) }
 function stop() { void stopNightJob() }
+/** ★ t11：`stillExecuting` 的"停止中"可能持续几秒（动作层最长 10 秒僵尸窗口），给一个手动复核。 */
+function recheck() { void recheckStop() }
 function retry() { void retryNightJob() }
 /** 单张子单"再来一次"：拿**真实的**板上单去 `board:set-state`（不是面板作业重试）。 */
 function retryStep(id: string) {
@@ -103,19 +128,32 @@ watch(() => currentAgent.value?.name, (name) => {
       </button>
     </div>
 
-    <!-- 作业外壳：已接单 → 执行中 → 结果（t4 的 job:*） -->
+    <!-- 作业外壳：已接单 → 执行中 → 结果（t4/t9 的 job:*） -->
     <div v-if="job" class="job">
       <span class="tag" :class="jobView?.tone">{{ jobView?.label }}</span>
       <span class="faint small">
         作业 {{ job.id }}<template v-if="attempt > 1"> · 第 {{ attempt }} 次</template>
-        <template v-if="jobView?.settleHint"> {{ jobView.settleHint }}</template>
       </span>
       <span v-if="progressText && !steps.length" class="num prog">进度 {{ progressText }}</span>
       <span class="spacer" />
-      <button class="mini" :disabled="!canStop" title="作业立即置为 cancelled，并打断她现在的动作"
+      <button class="mini" :disabled="!canStop" title="先落「已取消」再打断她；回执里会如实说有没有停稳"
               @click="stop()">停止</button>
+      <button v-if="jobView?.stop.pending" class="mini" :disabled="night.busy"
+              title="再问一次她停稳了没有（她还在收尾时用）"
+              @click="recheck()">再确认</button>
       <button class="mini" :disabled="!canRetry" title="开一张新作业重跑同一条指令（保留上次失败原因）"
               @click="retry()">重试</button>
+    </div>
+
+    <!-- ★ t11：结算口径。t9 之后 succeeded 只表示"真执行过"；
+         未执行(failed+unexecuted) / 动作不在了(failed+action-missing) 必须各说各的原因 -->
+    <div v-if="jobView && showSettlement" class="settle" :class="settleTone">
+      {{ jobView.settlement.hint }}
+    </div>
+
+    <!-- ★ t11：停止请求已发出、但她还在收尾 ⇒ 绝不显示成"已停止" -->
+    <div v-if="jobView?.stop.text" class="settle" :class="jobView.stop.pending ? 'warn' : 'plain'">
+      {{ jobView.stop.text }}
     </div>
 
     <div v-if="jobView?.reason" class="reason" :class="jobView.tone">
@@ -186,6 +224,14 @@ watch(() => currentAgent.value?.name, (name) => {
 .reason.bad { color: var(--bad); border-color: var(--bad); }
 .reason.warn { color: var(--warn); border-color: var(--warn); }
 .reason.ok { color: var(--ok); border-color: var(--ok); }
+
+/* ★ t11：结算/停止的如实说明（只用既有 token，无新增颜色） */
+.settle { font-size: 11px; line-height: 1.55; padding: 4px 8px; border-radius: 6px;
+          border: 1px solid var(--border); background: var(--bg); color: var(--fg-dim); }
+.settle.ok { color: var(--ok); border-color: var(--ok); }
+.settle.bad { color: var(--bad); border-color: var(--bad); }
+.settle.warn { color: var(--warn); border-color: var(--warn); }
+.settle.plain { color: var(--fg-dim); }
 
 .msg { font-size: 11px; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); }
 .msg.bad { color: var(--bad); border-color: var(--bad); background: var(--bg); }

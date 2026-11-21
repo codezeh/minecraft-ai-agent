@@ -6,7 +6,9 @@ import { humanizeControl } from '../api/humanize'
 import {
   summarizeNight,
   findNightParent,
+  pickNightJob,
   FIRST_NIGHT_COMMAND as firstNightCommand,
+  type StopAck,
 } from '../api/first-night-core'
 
 /**
@@ -218,7 +220,12 @@ export interface PanelJob {
   progress?: { done?: number | null; total?: number | null; label?: string | null } | null
   reason?: string | null
   detail?: string | null
+  /** t9：取值范围见 `api/first-night-core.ts` 的 `SETTLED_BY`（**没有 reply**）。 */
   settledBy?: string | null
+  /** ★ t9：真的进入过动作（不是"消息发出去了"）。succeeded ⇒ 它必为 true。 */
+  executed?: boolean
+  executedAt?: number | null
+  executedLabel?: string | null
   createdAt?: number
   updatedAt?: number
   startedAt?: number | null
@@ -247,16 +254,29 @@ export const night = reactive({
   notice: '',
   /** 只有卡片在页面上时才跟着 `job:changed` 自动刷新。 */
   watching: false,
+  /**
+   * ★ t11：最近一次 `job:stop` 的**回执事实**（t9 的 `interrupted / actionWasRunning /
+   * stillExecuting`）。绑定 jobId —— 换了作业就不再套用到新的那条上。
+   * `stillExecuting:true` 时界面说「停止中（还在收尾）」，**不许**说"已停止"。
+   */
+  stopAck: null as (StopAck & { jobId: string }) | null,
 })
 
 /** 一键开局的按钮串（`!do` 的参数只认双引号；见 `commands/actions.js` 的 t53 注释）。 */
 export const FIRST_NIGHT_COMMAND = firstNightCommand
 
 /** 合成视图：组件只渲染它（所有判据在 `api/first-night-core.ts`，有离线单测）。 */
-export const nightView = computed(() => summarizeNight({
-  panelJobs: night.panelJobs,
-  boardJobs: night.boardJobs,
-}))
+export const nightView = computed(() => {
+  // 停止回执只对**它自己那条作业**有效（重试会开新作业，旧回执不能套到新的上）
+  const ack = night.stopAck
+  const target = pickNightJob(night.panelJobs)
+  const applies = !!ack && !!target?.id && ack.jobId === target.id
+  return summarizeNight({
+    panelJobs: night.panelJobs,
+    boardJobs: night.boardJobs,
+    stopAck: applies ? ack : null,
+  })
+})
 
 let nightSeq = 0
 let nightTimer: ReturnType<typeof setTimeout> | null = null
@@ -417,6 +437,8 @@ export async function startFirstNight(agentName: string): Promise<boolean> {
   night.error = ''
   night.notice = ''
   night.agent = name
+  // 新的一单：旧的停止回执不能套到它头上（否则"停止中"会跟着新作业显示）
+  night.stopAck = null
   try {
     const r = await emitControl('send-message', name, { from: '面板', message: FIRST_NIGHT_COMMAND })
     if (!r.ok) {
@@ -449,30 +471,127 @@ export async function startFirstNight(agentName: string): Promise<boolean> {
   }
 }
 
-/** 停止：`job:stop` → 作业立即 `cancelled`（服务端先落状态再打断，见 `_stopJob`）。 */
+/**
+ * `job:stop` 的回执形状（t9）。除 `{ok,state,job}` 外多了三个**事实字段**：
+ *   · `interrupted`        —— 中断信号发出去了没有；
+ *   · `actionWasRunning`   —— 按下去那一刻，这条作业的动作是不是在跑；
+ *   · `stillExecuting`     —— 回执这一刻她的动作层**还在执行**（→ 界面不许说"已停止"）。
+ *
+ * 失败时的 `reason` 也是 t9 定的：`unknown_job`（没有这条） / `job_terminal`（已结束且没有在跑的动作）。
+ */
+interface StopAckPayload {
+  ok: boolean
+  state?: string
+  interrupted?: boolean
+  actionWasRunning?: boolean
+  stillExecuting?: boolean
+  job?: PanelJob
+  reason?: string
+  code?: string
+  message?: string
+}
+
+let stopRecheckTimer: ReturnType<typeof setTimeout> | null = null
+
+/**
+ * 停止：**先落"已取消"，再打断她**（服务端 `_stopJob` 的顺序），前端只如实转述回执。
+ *
+ * ★ t11：`stillExecuting:true` 的语义是"停止请求已发出，但她还在收尾"。
+ *   `actions.stop()` 有 10 秒僵尸窗口，而 ack 只等 3 秒 —— 所以**必须**先这么显示，
+ *   然后再自动复核一次（`recheckStop`），免得界面永远停在"收尾中"。
+ */
 export async function stopNightJob(): Promise<boolean> {
   const job = nightView.value.job
   const name = night.agent
   if (!job?.id || !name) return false
   if (night.busy) return false
+  const jobId = job.id
   night.busy = true
   night.error = ''
   night.notice = ''
   try {
-    const r = await request<{ ok: boolean; state?: string; job?: PanelJob; code?: string; message?: string }>(
-      'job:stop', name, job.id,
-    )
+    const r = await request<StopAckPayload>('job:stop', name, jobId)
     if (!r?.ok) {
+      // `job_terminal`：其实已经结束、也没有在跑的动作 —— 这不是"失败"，是"没什么可停的"
+      if (r?.reason === 'job_terminal') {
+        night.stopAck = null
+        if (r.job) upsertPanelJob(r.job)
+        night.notice = r.message || '这条作业已经结束了，没有在跑的动作'
+        scheduleNightRefresh(200)
+        return true
+      }
       night.error = `停止没成功：${r?.message || humanizeControl(r?.code)}`
       return false
     }
+    applyStopAck(jobId, r)
     if (r.job) upsertPanelJob(r.job)
-    else if (job.id) upsertPanelJob({ ...job, id: job.id, state: 'cancelled' })
-    night.notice = '已停止：这一单不会再继续（要接着做请点「重试」）'
+    else upsertPanelJob({ ...job, id: jobId, state: 'cancelled' })
+    night.notice = r.stillExecuting === true
+      ? '停止请求已发出，但她还在收尾 —— 稍后会自动再确认一次（也可以点「再确认」）'
+      : '已停止：这一单不会再继续（要接着做请点「重试」）'
     scheduleNightRefresh(200)
+    if (r.stillExecuting === true) scheduleStopRecheck(jobId, 4000)
     return true
   } catch (e: any) {
     night.error = '停止失败：' + (e?.message || String(e))
+    return false
+  } finally {
+    night.busy = false
+  }
+}
+
+/** 把回执里的事实记下来（只记这三个字段 + 归属作业 id）。 */
+function applyStopAck(jobId: string, r: StopAckPayload): void {
+  night.stopAck = {
+    jobId,
+    interrupted: r.interrupted === true,
+    actionWasRunning: r.actionWasRunning === true,
+    stillExecuting: r.stillExecuting === true,
+  }
+}
+
+/** 自动复核（有界、只一次）：还在收尾就再问一次`_stopJob`（它在"没有动作"时会回 job_terminal）。 */
+function scheduleStopRecheck(jobId: string, delayMs: number): void {
+  if (stopRecheckTimer) clearTimeout(stopRecheckTimer)
+  stopRecheckTimer = setTimeout(() => {
+    stopRecheckTimer = null
+    void recheckStop(jobId)
+  }, Math.max(0, delayMs))
+}
+
+/**
+ * 再确认一次"她到底停稳了没有"（用户在"停止中/还在收尾"时点的那一下，或自动复核）。
+ *
+ * 为什么复用 `job:stop` 而不是新事件：后端没有"只读地问我还在不在执行"的入口，而
+ * `_stopJob` 在**没有在跑的动作**时会回 `job_terminal` + 一句人话 —— 正好够用来确认。
+ */
+export async function recheckStop(jobIdArg?: string): Promise<boolean> {
+  const jobId = String(jobIdArg ?? night.stopAck?.jobId ?? nightView.value.job?.id ?? '')
+  const name = night.agent
+  if (!jobId || !name || night.busy) return false
+  night.busy = true
+  try {
+    const r = await request<StopAckPayload>('job:stop', name, jobId)
+    if (r?.ok) {
+      applyStopAck(jobId, r)
+      if (r.job) upsertPanelJob(r.job)
+      night.notice = r.stillExecuting === true
+        ? '她还在收尾，再等一下（这个窗口最长约 10 秒）'
+        : '已停止：她腾出手了'
+      if (r.stillExecuting === true) scheduleStopRecheck(jobId, 4000)
+    } else if (r?.reason === 'job_terminal') {
+      // 已经结束且没有在跑的动作 ⇒ 这次是真的停稳了
+      night.stopAck = { jobId, interrupted: night.stopAck?.interrupted === true, actionWasRunning: night.stopAck?.actionWasRunning === true, stillExecuting: false }
+      if (r.job) upsertPanelJob(r.job)
+      night.notice = '已停稳：她现在没有在跑的动作'
+    } else {
+      night.error = `再确认失败：${r?.message || humanizeControl(r?.code)}`
+      return false
+    }
+    scheduleNightRefresh(200)
+    return true
+  } catch (e: any) {
+    night.error = '再确认失败：' + (e?.message || String(e))
     return false
   } finally {
     night.busy = false
@@ -499,6 +618,8 @@ export async function retryNightJob(): Promise<boolean> {
       night.error = `重试没成功：${r?.message || humanizeControl(r?.code)}`
       return false
     }
+    // 重试 = **新作业**：旧作业的停止回执与它无关
+    night.stopAck = null
     if (r.job) upsertPanelJob(r.job)
     else if (r.jobId) {
       upsertPanelJob({

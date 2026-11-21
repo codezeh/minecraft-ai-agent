@@ -16,7 +16,7 @@ from playwright.sync_api import sync_playwright
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASE = os.environ.get("PREVIEW_BASE", "http://127.0.0.1:5173/poc/first-night-card-preview.html")
 APP = os.environ.get("APP_BASE", "http://127.0.0.1:5173")
-STATES = ["accepted", "running", "failed", "stopped", "done"]
+STATES = ["accepted", "running", "failed", "stopped", "done", "unexecuted", "action-missing", "stopping"]
 
 
 def main() -> int:
