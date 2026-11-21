@@ -18,6 +18,8 @@ import {
     BoardScheduler, preempts, pickBest, meetsRequires, argsToString,
     idlePlanEmission, readIdleState,
     CLAIM_BACKOFF_MS, HEARTBEAT_MS,
+    // ★ t19：空闲自造板单的开关（默认关闭）
+    envSelfCreateJobs, SELF_JOBS_ENV,
 } from '../src/agent/library/board_scheduler.js';
 import { JOB_STATE, STOP_REASONS, BRIEF_REQUEUE_MS } from '../src/agent/library/control.js';
 // ★ A5-8：客户端那半边（心跳守卫在 board_client 里）也一起锁上
@@ -683,7 +685,7 @@ function makeRunner({ clock, actions, durations = {}, onBody = null }) {
  *   planAt       (i, clock, agent, sched) 每拍**之前**摆状态，决定这一拍 decideIdle 返回什么
  *   forgetMemory true = 每拍把记忆清掉（模拟"改之前没有记忆"的样子，反向验证用）
  */
-async function runIdleTicks({ ticks, planAt = null, forgetMemory = false } = {}) {
+async function runIdleTicks({ ticks, planAt = null, forgetMemory = false, selfCreateJobs } = {}) {
     const clock = makeClock();
     const board = makeFakeBoard([]);
     const actions = makeFakeActions();
@@ -694,6 +696,7 @@ async function runIdleTicks({ ticks, planAt = null, forgetMemory = false } = {})
         agent, board, actions, runSkill,
         now: clock.now, sleep: clock.sleep,
         onEvent: (e) => events.push(e),
+        ...(selfCreateJobs === undefined ? {} : { selfCreateJobs }),
     });
     for (let i = 0; i < ticks; i++) {
         clock.advance(3000);                       // 调度器拍子：agent.js EVERY = 3000
@@ -906,9 +909,13 @@ const stateOf = (bot) => readIdleState({ bot });
 
 /**
  * 跑**一拍真 tick**（生产路径：claim 不到单 → idleTick → readIdleState → planNeeds）。
+ *
+ * ★ t19：新增 `selfCreateJobs`。**默认 true 是刻意的** —— 这些用例验的是
+ *   「第 1 层判据对不对」（背包满→store…），不是「默认开不开」。默认值（false）
+ *   由生产侧 board_scheduler 取，另有专门用例（t19①②）验它。
  * @returns {Promise<{plan, jobs, sched, events}>} plan = 那条 idle-plan 事件
  */
-async function tickIdle({ bot, availableSkills = null, reader = null } = {}) {
+async function tickIdle({ bot, availableSkills = null, reader = null, selfCreateJobs = true } = {}) {
     const clock = makeClock();
     const board = makeFakeBoard([]);
     const actions = makeFakeActions();
@@ -919,6 +926,7 @@ async function tickIdle({ bot, availableSkills = null, reader = null } = {}) {
         agent, board, actions, runSkill,
         now: clock.now, sleep: clock.sleep,
         onEvent: (e) => events.push(e),
+        selfCreateJobs,
     };
     if (availableSkills) deps.availableSkills = availableSkills;
     if (reader) deps.readIdleState = reader;         // 反向验证用：模拟"某个字段没传"
@@ -1535,6 +1543,93 @@ async function runSlowScene({ midway, stepMs = 10, steps = 60 } = {}) {
         okCase('★ ⑩-⑤b 恢复（resume）后心跳重新开始（没有把"续租"永久关死）', `sent=${hbEvents()}`);
     } else {
         badCase('⑩-⑤b resume 之后心跳发不出来（修过头，变成永不续租）', { again, sent: hbEvents() });
+    }
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// t19：空闲**不再自己找事做**（默认关闭「按需求自造板单」），但认领已有单必须保留
+//
+// 缺陷原貌（用户实测）：挂机时她每 3 秒按"缺什么"造一张 obtain 单、并真的去跑
+// （`executing code...`），还把 action 槽占住 ⇒ 玩家真下发的指令要排队。
+// 修复：`idle_planner` 第 1 层加 `selfCreateJobs` 开关，**默认 false**；
+//       生产侧 `board_scheduler` 用 `MC_IDLE_SELF_JOBS`（或构造参数）决定。
+// ══════════════════════════════════════════════════════════════════════════
+{
+    // ① 默认（不传）⇒ 关闭：这正是不传任何配置的部署形态（用户装完就是这个）。
+    //   20 拍 × 3 秒 = 60 秒空闲；每拍都摆成"背包满"（最强触发条件：旧行为下必然造 store 单）。
+    const r = await runIdleTicks({
+        ticks: 20,
+        planAt: (i, clock, agent) => { agent.bot = makeIdleBot({ emptySlots: 0, items: [{ name: 'cobblestone', count: 64 }] }); },
+    });
+    const added = r.board.calls.filter((c) => c.op === 'add');
+    if (added.length === 0 && r.plans.every((p) => p.action !== 'job')) {
+        okCase('★ t19① 默认关闭：空闲 60 秒（20 拍）零新增板单',
+            `adds=${added.length} plans=${JSON.stringify(r.plans.map((p) => p.action))}`);
+    } else {
+        badCase('t19① 默认关闭时仍然自造了板单（用户诉求未生效）', { adds: added.length, plans: r.plans.map((p) => p.action) });
+    }
+
+    // ② 显式打开 ⇒ 行为与今天一致（必须还能造单，否则"开关"是假的）
+    const r2 = await runIdleTicks({
+        ticks: 20,
+        selfCreateJobs: true,
+        planAt: (i, clock, agent) => { agent.bot = makeIdleBot({ emptySlots: 0, items: [{ name: 'cobblestone', count: 64 }] }); },
+    });
+    const added2 = r2.board.calls.filter((c) => c.op === 'add');
+    const storeJob = added2[0]?.job ?? null;
+    if (added2.length >= 1 && storeJob?.skill === 'store' && storeJob?.source === 'self'
+        && r2.plans.some((p) => p.action === 'job')) {
+        okCase('★ t19② 显式打开：仍会按需求自造（store/self/priority1）—— 与旧行为一致',
+            `adds=${added2.length} skill=${storeJob?.skill} source=${storeJob?.source}`);
+    } else {
+        badCase('t19② 打开后也不造单（开关成了"永远关"）', { adds: added2.length, job: storeJob });
+    }
+
+    // ③ 关闭状态下**认领已有板单照旧**（第一夜策略拆出的子单靠这条被捡起来）
+    //   这条是"别整个关掉调度器"的守门用例：把 _claimNext 也关掉的话它必红。
+    const clock3 = makeClock();
+    const board3 = makeFakeBoard([{ id: 'j-night-1', state: JOB_STATE.READY, skill: 'mine', args: { count: 8 }, priority: 5, source: 'strategy' }]);
+    const actions3 = makeFakeActions();
+    const agent3 = { name: 'tester', _lastTalkAt: 0, _lastIdleThinkAt: clock3.now(), _idlePaused: false };
+    const { runSkill: runSkill3 } = makeRunner({ clock: clock3, actions: actions3, durations: { steps: 3 } });
+    const sched3 = new BoardScheduler({
+        agent: agent3, board: board3, actions: actions3, runSkill: runSkill3,
+        now: clock3.now, sleep: clock3.sleep, onEvent: () => { },
+        selfCreateJobs: false,                      // ← 关闭自造，但认领必须照旧
+    });
+    clock3.advance(3000);
+    await sched3.tick();
+    const claimedOps = board3.calls.filter((c) => c.op === 'claim');
+    const ranOps = board3.calls.filter((c) => c.op === 'update' || c.op === 'finish');
+    if (claimedOps.length >= 1 && ranOps.length >= 1) {
+        okCase('★ t19③ 关闭自造后，**认领已有板单**照旧（第一夜子单仍会被捡起来执行）',
+            `claim=${claimedOps.length} run/finish=${ranOps.length}`);
+    } else {
+        badCase('t19③ 连认领都停了（把调度器整个关掉了 —— 第一夜玩法会崩）',
+            { claim: claimedOps.length, run: ranOps.length });
+    }
+
+    // ④ 开关解析本身（环境变量三态：只认 1/true/yes/on，其它一律关闭）
+    const on = ['1', 'true', 'TRUE', ' yes ', 'on'].every((v) => envSelfCreateJobs({ [SELF_JOBS_ENV]: v }) === true);
+    const off = ['', '0', 'false', 'no', 'off', undefined, '随意'].every((v) => envSelfCreateJobs({ [SELF_JOBS_ENV]: v }) === false);
+    if (on && off && envSelfCreateJobs({}) === false) {
+        okCase('★ t19④ 环境变量解析：只认 1/true/yes/on，其它（含缺省/乱写）一律关闭',
+            `env=${SELF_JOBS_ENV}`);
+    } else {
+        badCase('t19④ 环境变量解析不严（乱写值可能把自造打开）', { on, off });
+    }
+
+    // ⑤ verdict 不许说假话：关闭时连 `action:'job'` 都不该出现（否则面板/日志说"我在干活"）
+    const r5 = await runIdleTicks({
+        ticks: 3,
+        selfCreateJobs: false,
+        planAt: (i, clock, agent) => { agent.bot = makeIdleBot({ emptySlots: 0, items: [{ name: 'cobblestone', count: 64 }] }); },
+    });
+    if (r5.plans.every((p) => p.action === 'idle-mode' || p.action === 'think')) {
+        okCase('★ t19⑤ 关闭时 idle-plan 不会报 action=job（状态与实际一致，不说假话）',
+            JSON.stringify(r5.plans.map((p) => p.action)));
+    } else {
+        badCase('t19⑤ 关闭时仍报 action=job（面板会显示"她在干活"，其实没下单）', r5.plans.map((p) => p.action));
     }
 }
 

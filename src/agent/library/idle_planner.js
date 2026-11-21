@@ -46,6 +46,19 @@ export const IDLE = Object.freeze({
      *   又不至于让"补短板"停摆太久。
      */
     NEED_RETRY_MS: 300000,
+
+    /**
+     * ★ t19：**空闲时是否按需求自造板单的默认值**（`idleTick` / `decideIdle` 的第 1 层）。
+     *
+     * 默认 **false** —— 用户实测反馈："挂机时队友自己跑去挖矿、还占着 action 槽，
+     * 玩家真下发的指令要排队"。自造板单是"没人派活时自己找事"，与"认领板上已有的单"
+     * （第一夜策略拆出的木头/工作台/木镐/庇护所子单）是**两条路径**，后者不受本开关影响。
+     *
+     * 恢复旧行为：`MC_IDLE_SELF_JOBS=1`（或构造调度器时传 `selfCreateJobs: true`）。
+     * 回收条件：若将来面板能"一键让她自由活动"，本开关应升级成那个显式用户意图的一部分
+     * （由面板下发），而不是继续靠环境变量。
+     */
+    SELF_CREATE_JOBS_DEFAULT: false,
 });
 
 /**
@@ -107,7 +120,22 @@ export function decideIdle(s = {}) {
     if (!idleVerdict.idle) return { action: 'nothing', reason: idleVerdict.reason };
 
     // ── 第 1 层：需要（不叫模型）──────────────────────────────────
-    const need = planNeeds(s);
+    //
+    // ★★★ 2026-11-21（用户实测反馈）：**默认不再按需求自造板单。**
+    //   缺陷原貌：空闲且领不到单时，这一层每 3 秒按"缺什么"下一张 `obtain`/`store`/
+    //   `shelter` 单，并且下一拍就被调度器自己认领、真的去跑（`executing code...`）。
+    //   玩家只是挂机，队友却自己跑去挖矿，还把 action 槽占住 —— 玩家真下发的指令要排队。
+    //   真机证据：起 agent 后每 3 秒一次执行、板上 6 张 craft/obtain 单。
+    //
+    //   现在由**调用方**用 `s.selfCreateJobs` 明确表态：
+    //     · `true`  ⇒ 与今天完全一致（第一夜策略等场景仍可主动开启）；
+    //     · `false` ⇒ 跳过第 1 层，直接落到第 2/3 层（问模型 / 发呆），**不产生任何板单**；
+    //     · 缺省（undefined）⇒ 按 `true` 处理，**只为不改变纯函数的既有语义** ——
+    //       生产路径（board_scheduler）**总是显式传值**，默认值由那里取（默认 false）。
+    //   为什么默认值放在调用方而不是这里：`decideIdle` 是纯规划器（"什么算合理"），
+    //   "要不要真的改板"是策略，属于真正产生副作用的那一层（同 `_autoClaim` 的既有分工）。
+    const selfCreateJobs = s.selfCreateJobs !== false;
+    const need = selfCreateJobs ? planNeeds(s) : null;
     if (need) {
         // 08 §6.1："哪个写好了用哪个，没写好的先跳过"
         const have = new Set(s.availableSkills ?? []);
@@ -145,11 +173,20 @@ export function decideIdle(s = {}) {
  * 挂在调度器上的入口：由 BoardScheduler 的空闲 tick 调用。
  *
  * @param {object} agent
- * @param {object} deps { jobsBusy, reflectionBusy, now, enqueue(job), askModel() }
+ * @param {object} deps { jobsBusy, reflectionBusy, now, enqueue(job), askModel(),
+ *                        selfCreateJobs?:boolean, state?:object }
+ *   `selfCreateJobs` = **是否允许空闲时按需求自造板单**（缺省 false，见 IDLE.SELF_CREATE_JOBS_DEFAULT）。
  * @returns {Promise<object>} decideIdle 的结论
  */
 export async function idleTick(agent, deps = {}) {
     const now = deps.now ?? Date.now();
+    // ★ 开关只有一个判据来源：deps.selfCreateJobs（缺省 = 常量里的默认值）。
+    //   两处用它 —— decideIdle（决定"给不给这张单"）与下面的 enqueue 闸（决定"下不下"）。
+    //   两处都要，是刻意的：只闸 decideIdle，调用方忘了传 state 就一定漏；只闸 enqueue，
+    //   verdict 会报 `action:'job'` 而实际没下单（面板/日志会说假话）。
+    const selfCreateJobs = deps.selfCreateJobs === undefined
+        ? IDLE.SELF_CREATE_JOBS_DEFAULT
+        : deps.selfCreateJobs === true;
     const verdict = decideIdle({
         now,
         paused: agent?._idlePaused === true,
@@ -162,9 +199,11 @@ export async function idleTick(agent, deps = {}) {
         //   因为 decideIdle 是纯函数，不许自己存状态）。
         recentNeeds: agent?._idleNeedAt ?? {},
         ...(deps.state ?? {}),
+        // 放最后：开关以 deps 为准，调用方塞进 state 的同名值不能反过来盖掉它。
+        selfCreateJobs,
     });
 
-    if (verdict.action === 'job' && deps.enqueue) {
+    if (verdict.action === 'job' && deps.enqueue && selfCreateJobs) {
         try {
             await deps.enqueue(verdict.job);
             // ★ t57：**下单成功才记时间**（失败不记，否则"下不进去"会变成永久冷却）。

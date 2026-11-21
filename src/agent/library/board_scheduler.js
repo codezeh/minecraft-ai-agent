@@ -61,6 +61,11 @@ import { isNightFalling } from './query_perceive.js';
 // ★ t73：统一走 `query_perceive.blockAt`（内部包 Vec3）——
 //   直接 `bot.blockAt(裸对象)` 会抛 `point.floored is not a function`（今晚第 4 例）
 import { blockAt as readBlock } from './query_perceive.js';
+// ★ t19：自造板单的**默认值只有一处**（idle_planner 的 `IDLE.SELF_CREATE_JOBS_DEFAULT`）。
+//   这里静态 import 常量（不是整个模块的动态 import）：idle_planner **零依赖**，
+//   所以不会引环 —— 而 `module_cycle_unit` 会验证这一点。
+import { IDLE } from './idle_planner.js';
+const IDLE_SELF_CREATE_JOBS_DEFAULT = IDLE.SELF_CREATE_JOBS_DEFAULT;
 
 // ───────────────────────────────────────────────────────────────────────────
 // 纯函数（不碰 I/O，好离线测）
@@ -306,6 +311,29 @@ export function readIdleState(agent) {
 // 调度器
 // ───────────────────────────────────────────────────────────────────────────
 
+/**
+ * ★ t19：空闲自造板单的**环境变量开关名**（默认关闭）。
+ *
+ * 为什么用环境变量而不是 `settings.js`：这条开关的宿主是调度器（agent 子进程里跑），
+ * 而本单的写域是 `agent/library/**` + `tools/**`；`settings.js` / `settings_spec.json`
+ * 不在其中。环境变量在本仓也是既有做法（`MC_BOTS_ROOT` / `WEB_DIST` / `AGENT_CRASH_GUARDS`），
+ * 且 `agent_process` 起子进程时天然继承 —— 不需要新的配置管道。
+ *
+ * 接受 `1/true/yes/on`（大小写不敏感，去空格）；其它一律按**关闭**处理（fail-closed：
+ * 写错值时不自己找事，比"手滑打开把玩家晾一边"安全）。
+ */
+export const SELF_JOBS_ENV = 'MC_IDLE_SELF_JOBS';
+
+/**
+ * 读环境变量决定"空闲时要不要按需求自造板单"。
+ * @param {Record<string,string|undefined>} [env]
+ * @returns {boolean} true = 恢复旧行为（自造）；false = 默认（不自造）
+ */
+export function envSelfCreateJobs(env = process.env) {
+    const raw = String(env?.[SELF_JOBS_ENV] ?? '').trim().toLowerCase();
+    return ['1', 'true', 'yes', 'on'].includes(raw);
+}
+
 /** 领取冲突后的退避（06 §8："退避 5 秒重领"）。 */
 export const CLAIM_BACKOFF_MS = 5000;
 
@@ -375,6 +403,24 @@ export class BoardScheduler {
 
         /** ③ 自动领单开关：**显式状态**，不靠"当前没单"推断（设计 §4 高危点③）。 */
         this._autoClaim = true;
+        /**
+         * ★ t19：**空闲时是否按需求自造板单**（`idle_planner` 第 1 层）。
+         *
+         * 与 `_autoClaim` 是**两条不同的路径**，别合并：
+         *   · `_autoClaim` 管的是「**认领板上已有的单**」（step 2 `_claimNext`）——
+         *     第一夜策略拆出的木头/工作台/木镐/庇护所子单靠它被执行，**必须保留**；
+         *   · 本开关管的是「**没人派活时，自己按"缺什么"造一张新单**」（idle 第 1 层）——
+         *     用户实测不要这个：挂机时她每 3 秒造一张 obtain 单并真的去跑，
+         *     还把 action 槽占住，玩家真下发的指令要排队。
+         *
+         * 默认 **false**（符合用户诉求：挂机不自己找事）。要恢复旧行为：
+         *   `MC_IDLE_SELF_JOBS=1`，或构造时传 `selfCreateJobs: true`（单测用后者）。
+         */
+        this._selfCreateJobs = typeof deps.selfCreateJobs === 'boolean'
+            ? deps.selfCreateJobs
+            // 没有显式传值 ⇒ 环境变量 → 常量默认值（**同一个真相**：idle_planner 的
+            // `IDLE.SELF_CREATE_JOBS_DEFAULT`。这里不再写一份 `false`，否则两处默认值迟早漂）。
+            : (envSelfCreateJobs() || IDLE_SELF_CREATE_JOBS_DEFAULT);
         /** 上次领取冲突的时间（退避用）。 */
         this._backoffUntil = 0;
         /** 当前正在跑的单 id（诊断/抢占用）。 */
@@ -591,6 +637,10 @@ export class BoardScheduler {
                 const idleState = this.readIdleState(this.agent);
                 const verdict = await idleTick(this.agent, {
                     now,
+                    // ★ t19：**空闲时自造板单**的总开关（默认 false）。关闭时 idle_planner
+                    //   第 1 层整段跳过 ⇒ 只落下第 2/3 层（问模型 / 发呆），不产生任何新板单。
+                    //   ★ 与"认领已有单"无关：那是上面的 step 2（`_claimNext`），照常执行。
+                    selfCreateJobs: this._selfCreateJobs,
                     // ★ t39：第 1 层「补短板」的 5 个状态字段原来**一个都没传**
                     //   （只有 availableSkills）→ `planNeeds()` 恒返回 null → 第 1 层是**死分支**
                     //   （4 条 store / obtain / shelter / food 一条都不会走）。
