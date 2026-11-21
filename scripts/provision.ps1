@@ -7,12 +7,20 @@
     问题（R6 #7，CONFIRMED）：
       干净 clone 里没有跑起来所需的三件硬前置，而且**没有任何代码去读**现成的线索：
         · `.tools/`（JDK）             —— `.gitignore` 排除了（约 300 MB 二进制）
-        · `server/server.jar`          —— `*.jar` 被排除
-        · `server/server.properties`   —— 只跟踪 `server.properties.example`
-        · `server/world*` / `plugins/` —— 被排除（首次启动自动生成，不需要供给）
+        · `data/server/server.jar`     —— `*.jar` 被排除
+        · `data/server/server.properties` —— 只跟踪 `server.properties.example`
+        · `data/server/world*` / `plugins/` —— 被排除（首次启动自动生成，不需要供给）
       于是照 README 走完 clone 之后，双击「启动面板.bat」必然停在
       `[错误] 找不到 JDK（.tools\jdk-*\bin\java.exe）` 或 `[错误] 找不到 server\server.jar`。
-      唯一的供给线索是 `server/.paper-url` 里那条 Paper 下载 URL —— 以前**没有任何代码读它**。
+
+    ★ t3-clean-checkout（P1，2026-11-20）：供给线索本身也不在干净检出里。
+      以前本脚本读 `data/server/.paper-url` 拿下载地址，而 `.gitignore` 只放行 data/server 下
+      几个文本白名单（bukkit.yml / server.properties.example / …），**没有** `.paper-url`
+      ⇒ 干净检出必然缺 ⇒ 在「读配置」这一步就 `exit 2`，连 `-JarFile <本地 jar>` 这条
+      完全离线的路径都走不到（"本机恰好有这个文件"把缺陷整个掩盖了）。
+      现在，版本 / 下载地址 / sha256 是**入库**的 `config/paper.json`
+      （解析实现只有一份：`scripts/lib/paper_config.ps1`；`data/server/paper.json` 可本地覆盖，
+      旧 `.paper-url` 仍兼容读取但会打「已废弃」警告）。
 
     本脚本就是那条「照做即可」的路径。四步都**幂等**，可以反复跑：
 
@@ -23,17 +31,18 @@
                                        （junction，不复制 300 MB）
                    都没有就打印**具体候选路径**与**照抄即可的命令**（不猜、不瞎下）。
 
-      2) Paper jar 读 `server/.paper-url` ⇒ 落到 `server/server.jar`，并用 URL 段里的
-                   **sha256** 校验（PaperMC `fill-data` 的 URL 最后一段就是文件指纹，
-                   实测 `server/server.jar` 的 sha256 == `8de7c52c…7f1e`）。
-                   `-JarFile <jar>` 可完全离线（从旧机器拷一份）。
+      2) Paper jar 读 `config/paper.json`（入库）⇒ 落到 `data/server/server.jar`，
+                   并用配置里的 **sha256** 校验。
+                   `-JarFile <jar>` 可完全离线：不下载、只校验 + 落地 ——
+                   **配置读取阶段不会再因为缺旧文件而退出**（配置在也照样能走离线路径）。
                    已存在且指纹一致 ⇒ 直接跳过（**不会**拿新版覆盖你正在跑的那份）；
                    指纹不一致 ⇒ 拒绝，要覆盖必须显式 `-Force`。
 
-      3) 服务端配置 缺失时从 `server/server.properties.example` 生成 `server/server.properties`，
+      3) 服务端配置 缺失时从 `data/server/server.properties.example` 生成
+                   `data/server/server.properties`，
                    并把模板里的 `rcon.password=CHANGE_ME` 换成随机 32 位十六进制口令
                    （`enable-rcon=true` 保留 —— `stop-panel` 的优雅关服链依赖 RCON）。
-                   `server/eula.txt` 缺失时补 `eula=true`。
+                   `data/server/eula.txt` 缺失时补 `eula=true`。
                    已存在则**只体检不修改**（可能正是在跑的那台服）。
 
       4) 网络绑定  ★ SEC-02（2026-11-15）：调用 `node mindcraft/tools/server-net.mjs apply`，
@@ -46,18 +55,21 @@
                    缺 Node（≥22）时本步**明确失败**（不静默跳过）：没有它就无法收敛。
 
     安全与仓库卫生：
-      · 口令只写进被 `.gitignore` 排除的 `server/server.properties`，**不打印全文、不入库**；
-      · 下载的 `server/server.jar` 与解出的 `.tools/**` 同样被 `.gitignore` 排除 ⇒ 不会污染仓库；
+      · 口令只写进被 `.gitignore` 排除的 `data/server/server.properties`，**不打印全文、不入库**；
+      · 下载的 `data/server/server.jar` 与解出的 `.tools/**` 同样被 `.gitignore` 排除 ⇒ 不会污染仓库；
       · 本脚本**不下载大文件进仓库**，只落到被忽略的本地路径。
+      · 入库的只有「文本配置 + 版本线索」：`config/paper.json`（版本/地址/sha256）、
+        `data/server/*.yml`、`server.properties.example`。
 
 .PARAMETER DryRun
     只体检 + 打印计划：不下载、不解压、不建 junction、不写任何文件（零副作用）。
 
 .PARAMETER Force
-    允许覆盖已存在但指纹不符的 `server/server.jar`（默认拒绝）。
+    允许覆盖已存在但指纹不符的 `data/server/server.jar`（默认拒绝）。
 
 .PARAMETER JarFile
-    离线模式：用本地已有的 paper jar，而不是走网络。
+    离线模式：用本地已有的 paper jar，而不是走网络（不下载，只校验 + 同卷落地）。
+    即使仓库里没有任何 Paper 配置也能走完 —— 只是不做指纹校验（会打 WARN）。
 
 .PARAMETER JdkZip
     离线模式：本地 JDK 21 zip（Temurin / OpenJDK 均可），解压到 `.tools/`。
@@ -94,7 +106,9 @@
     退出码：
       0 = 四项前置全部就绪（`-DryRun` 下表示「照此执行即可就绪」）；
       1 = 还有未满足项（已打印可照做的下一步）；
-      2 = 参数/环境错误（缺 `server/`、缺 `.paper-url`、给定的 zip/jar 路径不存在等）。
+      2 = 参数/环境错误（缺 `data/server/`、既没有 Paper 配置也没有 `-JarFile` 也没有现成 jar、
+          给定的 zip/jar 路径不存在等）。
+          ★ 缺旧 `data/server/.paper-url` **不再**是这一类错误：版本线索已经入库（`config/paper.json`）。
 #>
 [CmdletBinding()]
 param(
@@ -356,48 +370,73 @@ else {
 }
 
 # ════════════════════════════════════════════════════════════════════
-# 2) Paper jar（读 server/.paper-url）
+# 2) Paper jar（读入库的 config/paper.json）
+#
+# ★ t3-clean-checkout（P1，2026-11-20）：这里以前读 data/server/.paper-url。
+#   那个文件**不在** .gitignore 的 data/server 白名单里 ⇒ 干净检出必然没有 ⇒ 在
+#   「读配置」阶段就 exit 2 —— `-JarFile` 这条完全离线的路径根本走不到。
+#   现在：版本/地址/sha256 由 scripts/lib/paper_config.ps1 统一解析
+#   （data/server/paper.json 本地覆盖 > config/paper.json 入库真源 > 旧 .paper-url 兼容）。
 # ════════════════════════════════════════════════════════════════════
-Write-Step 'Paper 服务端 jar（server\server.jar）'
+Write-Step 'Paper 服务端 jar（data\server\server.jar）'
 
-$urlFile = Join-Path $server '.paper-url'
-if (-not (Test-Path -LiteralPath $urlFile)) {
-    Write-Bad "缺少 $urlFile —— 不知道要供给哪个版本的 Paper（这个文件是入库的，别删）"
+$paperLib = Join-Path $PSScriptRoot 'lib/paper_config.ps1'
+if (-not (Test-Path -LiteralPath $paperLib)) {
+    Write-Bad "缺少 $paperLib —— 供给脚本不完整（这个文件是入库的）"
     exit 2
 }
-$paperUrl = (Get-Content -LiteralPath $urlFile -Raw).Trim()
-if ($paperUrl -notmatch '^https?://') {
-    Write-Bad "$urlFile 的内容不是 URL：$paperUrl"
-    exit 2
+. $paperLib
+$paperCfg = Get-PaperConfig -Root $root -ServerDir $server
+
+$paperUrl  = [string]$paperCfg.Url
+$expectSha = [string]$paperCfg.Sha256
+$jarLeaf   = [string]$paperCfg.FileName
+if (-not $jarLeaf) { $jarLeaf = 'paper.jar' }
+
+foreach ($w in @($paperCfg.Warnings)) { Write-Warn2 $w }
+
+if ($paperCfg.Ok) {
+    Write-Ok ("Paper 配置：{0}（版本 {1}）" -f $paperCfg.Source, $paperCfg.Version)
+    Write-Info ("  文件 {0}" -f $paperCfg.FileName)
+    if ($expectSha) { Write-Info ("  期望 sha256 {0}…" -f $expectSha.Substring(0, 16)) }
+    else { Write-Warn2 '  配置里没有 sha256 ⇒ 供给（下载/拷入）时不做指纹校验' }
 }
-# PaperMC fill-data 的 URL 最后一段就是文件 sha256；有它就顺便校验，没有也不硬要求
-$expectSha = ''
-if ($paperUrl -match '([0-9a-fA-F]{64})') { $expectSha = $Matches[1].ToLower() }
-$jarLeaf = 'paper.jar'
-try { $jarLeaf = [System.IO.Path]::GetFileName(([uri]$paperUrl).AbsolutePath) } catch { }
+else {
+    Write-Warn2 $paperCfg.Reason
+    Write-Info '  （入库的 config/paper.json 应该在这里；仓库不完整时才缺它）'
+}
 
 $jarTarget = Join-Path $server 'server.jar'
 $jarOk = $false
 $needDownload = $true
 
+# 只有「什么线索都没有」才算环境错误：没有配置、没有 -JarFile、也没有现成的 jar。
+# 有 -JarFile 就必须能走完（离线路径）；有现成 jar 就按最大努力校验后放行。
+if (-not $paperCfg.Ok -and -not $JarFile -and -not (Test-Path -LiteralPath $jarTarget)) {
+    Write-Bad '既没有 Paper 配置，也没有 -JarFile，也没有现成的 data\server\server.jar ⇒ 不知道要供给哪个版本'
+    Write-Info '  修法 A：恢复入库的 config/paper.json（它本该跟着仓库来）'
+    Write-Info '  修法 B：离线机器用 -JarFile <本地 paper.jar>（不下载，只校验 + 落地）'
+    exit 2
+}
+
 if (Test-Path -LiteralPath $jarTarget) {
     $have = Get-Sha256 $jarTarget
     if (-not $expectSha) {
-        Write-Warn2 "server\server.jar 已存在；.paper-url 里没有 sha256 段 ⇒ 无法校验指纹，按已就绪处理"
+        Write-Warn2 "data\server\server.jar 已存在；没有可用的 sha256 ⇒ 无法校验指纹，按已就绪处理"
         Write-Info "  sha256=$have"
         $jarOk = $true
         $needDownload = $false
     }
     elseif ($have -eq $expectSha) {
-        Write-Ok "已就绪：server\server.jar（sha256 与 .paper-url 一致：$($expectSha.Substring(0, 16))…）"
+        Write-Ok "已就绪：data\server\server.jar（sha256 与 Paper 配置一致：$($expectSha.Substring(0, 16))…）"
         $jarOk = $true
         $needDownload = $false
     }
     elseif ($Force) {
-        Write-Warn2 "server\server.jar 指纹不符（期望 $expectSha，实际 $have）—— 按 -Force 重新供给"
+        Write-Warn2 "data\server\server.jar 指纹不符（期望 $expectSha，实际 $have）—— 按 -Force 重新供给"
     }
     else {
-        Write-Bad "server\server.jar 已存在但指纹不符（期望 $expectSha，实际 $have）"
+        Write-Bad "data\server\server.jar 已存在但指纹不符（期望 $expectSha，实际 $have）"
         Write-Info '这可能正是你**在跑**的另一个版本；确认要覆盖再加 -Force。'
         $script:needAction = $true
         $needDownload = $false
@@ -421,9 +460,34 @@ if ($needDownload) {
         }
         $have = Get-Sha256 $JarFile
         if ($expectSha -and $have -ne $expectSha) {
-            Write-Bad "-JarFile 的 sha256 与 .paper-url 不一致（期望 $expectSha，实际 $have）"
-            Write-Info '要么换一份正确的 jar，要么确认 .paper-url 与实际要跑的版本一致。'
+            Write-Bad "-JarFile 的 sha256 与 Paper 配置（config/paper.json）不一致（期望 $expectSha，实际 $have）"
+            Write-Info '要么换一份正确的 jar，要么确认 config/paper.json 与实际要跑的版本一致。'
             $script:needAction = $true
+        }
+        elseif (-not $expectSha) {
+            # 没有比对基准时必须**说出来**：不校验 ≠ 校验通过（否则离线路径会静默降级成"看起来验过了"）
+            Write-Warn2 "没有可用的 sha256 可比对 ⇒ 本次拷入**不做**指纹校验（实际 sha256=$have）"
+            if ($DryRun) {
+                Write-Plan "复制 $JarFile → $jarStaging（同卷暂存；不校验指纹）"
+                Write-Plan "同卷 rename 到 $jarTarget"
+                $jarOk = $true
+            }
+            else {
+                try {
+                    if (Test-Path -LiteralPath $jarStaging) { Remove-Item -LiteralPath $jarStaging -Force -ErrorAction Stop }
+                    Copy-Item -LiteralPath $JarFile -Destination $jarStaging -Force -ErrorAction Stop
+                    Move-Item -LiteralPath $jarStaging -Destination $jarTarget -Force -ErrorAction Stop
+                    Write-Ok "已从本地拷入：$jarTarget（暂存 → 同卷 rename；**未校验指纹**）"
+                    $jarOk = $true
+                }
+                catch {
+                    Write-Bad "本地拷贝失败：$($_.Exception.Message)"
+                    $script:needAction = $true
+                }
+                finally {
+                    if (Test-Path -LiteralPath $jarStaging) { Remove-Item -LiteralPath $jarStaging -Force -ErrorAction SilentlyContinue }
+                }
+            }
         }
         elseif ($DryRun) {
             Write-Plan "复制 $JarFile → $jarStaging（同卷暂存）"
@@ -476,7 +540,7 @@ if ($needDownload) {
             }
             catch {
                 Write-Bad "下载失败：$($_.Exception.Message)"
-                Write-Info '离线/被墙时用 -JarFile <本地 jar>（sha256 必须与 .paper-url 一致）。'
+                Write-Info '离线/被墙时用 -JarFile <本地 jar>（sha256 必须与 config/paper.json 一致）。'
                 $script:needAction = $true
             }
             finally {
@@ -489,7 +553,7 @@ if ($needDownload) {
 # ════════════════════════════════════════════════════════════════════
 # 3) server.properties / eula.txt
 # ════════════════════════════════════════════════════════════════════
-Write-Step '服务端配置（server\server.properties + eula.txt）'
+Write-Step '服务端配置（data\server\server.properties + eula.txt）'
 
 $propsPath   = Join-Path $server 'server.properties'
 $examplePath = Join-Path $server 'server.properties.example'
@@ -521,13 +585,13 @@ if (Test-Path -LiteralPath $propsPath) {
         $script:needAction = $true
     }
     else {
-        Write-Ok '已就绪：server\server.properties（enable-rcon=true 且口令已设置）'
+        Write-Ok '已就绪：data\server\server.properties（enable-rcon=true 且口令已设置）'
         Write-Info '  （口令内容不打印）'
         $cfgOk = $true
     }
 }
 elseif (-not (Test-Path -LiteralPath $examplePath)) {
-    Write-Bad "既没有 server\server.properties，也没有 server\server.properties.example —— 无法生成配置"
+    Write-Bad "既没有 data\server\server.properties，也没有 data\server\server.properties.example —— 无法生成配置"
     exit 2
 }
 else {
@@ -561,7 +625,7 @@ else {
     else {
         [System.IO.File]::WriteAllLines($propsPath, $outLines, (New-Object System.Text.UTF8Encoding($false)))
         Write-Ok "已生成：$propsPath（来自 server.properties.example，rcon.password 已换成随机 32 位十六进制）"
-        Write-Info '口令只写在被 .gitignore 排除的文件里；要查看：Select-String "rcon.password" server\server.properties'
+        Write-Info '口令只写在被 .gitignore 排除的文件里；要查看：Select-String "rcon.password" data\server\server.properties'
         $cfgOk = $true
     }
 }
@@ -570,7 +634,7 @@ else {
 if (Test-Path -LiteralPath $eulaPath) {
     $eulaLine = @(Get-Content -LiteralPath $eulaPath -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\s*eula\s*=' })
     if ($eulaLine -and (($eulaLine -join '') -match '=\s*true')) {
-        Write-Ok '已就绪：server\eula.txt（eula=true）'
+        Write-Ok '已就绪：data\server\eula.txt（eula=true）'
     }
     else {
         Write-Warn2 'data\server\eula.txt 存在但不是 eula=true —— 服务端会拒绝启动'
@@ -625,10 +689,17 @@ function Invoke-Sec02BindConvergence {
         ShowOutput  = ''
     }
 
-    $propsPath = Join-Path $Root 'server/server.properties'
+    # ★ t3-clean-checkout（P1）：这里原本写死 'server/server.properties'（旧布局）⇒ 干净检出
+    #   跑完 jar/配置两步后，SEC-02 一定报「找不到 …\server\server.properties」，于是 provision
+    #   永远 exit 1。路径改走 data/ 新布局（真源：scripts/lib/repo_paths.ps1 的 server）。
+    $propsPath = Join-Path $Root 'data/server/server.properties'
     $serverNet = Join-Path $Root 'mindcraft/tools/server-net.mjs'
 
-    if (-not (Test-Path -LiteralPath $propsPath)) {
+    # ★ t3-clean-checkout（2026-11-20）：-DryRun 下 server.properties **还没生成**（本脚本刚要生成它），
+    #   此时报「找不到 server.properties」是**假失败** —— 干净检出上 DryRun 永远红，真跑却一路 OK。
+    #   DryRun 的语义是"照此执行会怎样"，所以这里先跳过存在性判据；等 node / server-net.mjs
+    #   两项判据过了，再由下面的 $DryRun 分支按"计划中"返回。
+    if (-not (Test-Path -LiteralPath $propsPath) -and -not $DryRun) {
         $res.Reason = "找不到 $propsPath（server.properties 没生成成功）—— 无法收敛网络绑定"
         return $res
     }
@@ -813,7 +884,7 @@ if ($allOk) {
         Write-Host '      三项前置全部就绪 —— 现在可以启动：' -ForegroundColor Green
         Write-Host '        双击 启动面板.bat' -ForegroundColor Gray
         Write-Host '        （或 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\start-panel.ps1）' -ForegroundColor Gray
-        Write-Host '      首次启动较慢（Paper 要在 server\ 里生成 libraries/cache/world），属正常。' -ForegroundColor DarkGray
+        Write-Host '      首次启动较慢（Paper 要在 data\server\ 里生成 libraries/cache/world），属正常。' -ForegroundColor DarkGray
         Write-Host '      这些文件都被 .gitignore 排除：不会进仓库，换机器请重跑本脚本。' -ForegroundColor DarkGray
     }
     exit 0

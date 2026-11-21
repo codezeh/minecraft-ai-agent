@@ -503,8 +503,8 @@ else {
 Write-Step '下一步（照抄即可）'
 
 $ps = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'powershell' }
-$hasServerJar = Test-Path -LiteralPath (Join-Path $DestFull 'server/server.jar')
-$hasProps     = Test-Path -LiteralPath (Join-Path $DestFull 'server/server.properties')
+$hasServerJar = Test-Path -LiteralPath (Join-Path $DestFull 'data/server/server.jar')
+$hasProps     = Test-Path -LiteralPath (Join-Path $DestFull 'data/server/server.properties')
 Write-Host ''
 Write-Host '  # 1) 进目录' -ForegroundColor Gray
 Write-Host ('  cd "' + $DestFull + '"')
@@ -513,7 +513,7 @@ Write-Host '  # 2) 供给服务端（JDK 21 + Paper jar + server.properties）�
 Write-Host ('  ' + $ps + ' -NoProfile -ExecutionPolicy Bypass -File scripts/provision.ps1 -DryRun   # 先体检，零副作用')
 Write-Host ('  ' + $ps + ' -NoProfile -ExecutionPolicy Bypass -File scripts/provision.ps1')
 Write-Host '     # 离线机器：-JdkZip <JDK21.zip> -JarFile <paper.jar>；已有 JDK 21：-JavaHome <dir>' -ForegroundColor DarkGray
-Write-Host '     # 它读 server/.paper-url 下 jar（sha256 校验），并从 server.properties.example 生成配置' -ForegroundColor DarkGray
+Write-Host '     # 它按入库的 config/paper.json 供给 jar（版本/地址/sha256 都在里面），并从 data/server/server.properties.example 生成配置' -ForegroundColor DarkGray
 Write-Host ''
 Write-Host '  # 3) 装运行时依赖（mindcraft 548 个包，首次约 10 分钟；web 是面板与关服脚本要用的）' -ForegroundColor Gray
 Write-Host ('  cd mindcraft; npm ci')
@@ -534,11 +534,11 @@ Write-Host ''
 #   "找不到 JDK" 或 "找不到 server\server.jar"。这里按实际检出状态给出针对性提示。
 if (-not $hasServerJar -or -not $hasProps) {
     $missing = @()
-    if (-not $hasServerJar) { $missing += 'server\server.jar（Paper 服务端核心）' }
-    if (-not $hasProps) { $missing += 'server\server.properties（含 RCON 口令，仓库只跟踪 .example）' }
+    if (-not $hasServerJar) { $missing += 'data/server/server.jar（Paper 服务端核心；版本/地址/sha256 在入库的 config/paper.json）' }
+    if (-not $hasProps) { $missing += 'data/server/server.properties（含 RCON 口令，仓库只跟踪 .example）' }
     if (-not (Test-Path -LiteralPath (Join-Path $DestFull '.tools'))) { $missing += '.tools\（JDK 21）' }
     Write-Warn2 ('注意：这份检出里没有 ' + ($missing -join '、') + ' —— 这就是第 2 步要补齐的')
-    Write-Warn2 '不跑第 2 步，「启动面板.bat」会停在 [错误] 找不到 JDK / 找不到 server\server.jar。'
+    Write-Warn2 '不跑第 2 步，「启动面板.bat」会停在 [错误] 找不到 JDK / 找不到 data\server\server.jar。'
 }
 
 if (-not $hasWebDist) {

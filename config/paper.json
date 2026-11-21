@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "project": "paper",
+  "minecraftVersion": "1.21.8",
+  "build": 60,
+  "version": "1.21.8-60",
+  "fileName": "paper-1.21.8-60.jar",
+  "url": "https://fill-data.papermc.io/v1/objects/8de7c52c3b02403503d16fac58003f1efef7dd7a0256786843927fa92ee57f1e/paper-1.21.8-60.jar",
+  "sha256": "8de7c52c3b02403503d16fac58003f1efef7dd7a0256786843927fa92ee57f1e",
+  "apiUrl": "https://api.papermc.io/v2/projects/paper/versions/1.21.8/builds/60/downloads/paper-1.21.8-60.jar",
+  "verifiedAt": "2026-11-20",
+  "verifiedAgainst": "本仓 data/server/server.jar（sha256sum 实测一致）",
+  "notes": [
+    "本文件**必须入库**：干净检出靠它知道要供给哪个版本的 Paper。",
+    "旧实现读 data/server/.paper-url，但该文件被 .gitignore 排除（.gitignore 只放行 data/server 下的文本配置白名单），干净检出里必然没有它 —— 于是连 -JarFile 离线路径都会在配置读取阶段 exit 2。",
+    "sha256 就是 PaperMC fill-data 下载 URL 的最后一段（PaperMC 的 CDN 用文件指纹做对象名），所以 url 与 sha256 天然自洽。",
+    "换版本时改这四项（minecraftVersion / build / version / fileName）+ url + sha256，并重跑 scripts/tests/paper-config-regression.ps1。",
+    "data/server/paper.json 可放一份**同名同格式**的本地覆盖（同样入库，用于临时钉某个 build），优先级高于本文件；旧 data/server/.paper-url 仍被兼容读取但已废弃。",
+    "★ 落库时的验证状态（2026-11-20）：sha256 与本仓 data/server/server.jar 实测一致；**下载路径也已在有网环境实测通过** —— HTTP 200、Content-Length: 52811717（与 jar 字节数一致）、下载后 sha256 = 8de7c52c…7f1e 与入库值逐字一致。离线/被墙的机器仍可用 -JarFile 走同一条落地路径（不下载、只校验+落地）。"
+  ]
+}

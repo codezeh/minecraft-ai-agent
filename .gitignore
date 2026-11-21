@@ -37,6 +37,15 @@ node_modules/
 !/data/server/eula.txt
 !/data/server/help.yml
 !/data/server/permissions.yml
+# ★ t3-clean-checkout（2026-11-20）：Paper 的版本 / 下载地址 / sha256 现在**入库**。
+#   真源是 config/paper.json（不在 data/ 下，本来就不被忽略）；这里额外放行
+#   data/server/paper.json 作为「可入库的本地覆盖」（同 schema，优先级更高，用于临时钉某个 build）。
+#   旧 data/server/.paper-url **故意不放行**：干净检出里没有它，provision 也不再依赖它
+#   （scripts/lib/paper_config.ps1 只在两种 paper.json 都没有时才兼容读它，并打废弃警告）。
+#   自检（应无输出 = 未被忽略）：
+#     git check-ignore -v config/paper.json data/server/paper.json
+!/data/server/paper.json
+!/data/server/paper.json
 !/data/server/server.properties.example
 !/data/server/spigot.yml
 !/data/server/config/

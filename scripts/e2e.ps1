@@ -8,11 +8,11 @@
 
     这个脚本把那套手工流程固化成一条命令，并且每条断言都可重复执行：
 
-      1. 在 `tmp/e2e/<scenario>/` 建一个**一次性运行目录**（不碰 server-test，也不碰生产服）
+      1. 在 `data/tmp/e2e/<scenario>/` 建一个**一次性运行目录**（不碰 server-test，也不碰生产服）
          · server.properties 来自 test-template（端口 25566 / RCON 25576、超平坦、离线、关白名单）
          · world/ 来自 test-template/world（干净模板世界）
-         · libraries/ versions/ cache/ 用 junction 指到 server-test（只读复用，避免每次拷 158MB）
-      2. 起服（JDK 21 + server/server.jar），等日志出现 `Done (`，再用 RCON 确认真的能下指令
+         · libraries/ versions/ cache/ 用 junction 指到 data/server-test（只读复用，避免每次拷 158MB）
+      2. 起服（JDK 21 + data/server/server.jar），等日志出现 `Done (`，再用 RCON 确认真的能下指令
       3. 跑场景（claims / restart）
       4. 停服（RCON `stop`，超时再强杀）
       5. 重置：删掉本次世界，从模板重建；并**校验**运行目录与模板逐文件一致（重置生效的证据）
@@ -25,7 +25,15 @@
     claims  —— 多 bot 抢单争用（驱动 tools/t37_claims_contention_live.mjs）
     restart —— 重启恢复（箱子 / 熔炉进度 / bot 记忆跨停服存活）
     chest   —— bot **主动**存/取箱子 + 物品守恒（驱动 tools/e2e_chest_store_live.mjs，T23 覆盖缺口）
-    all     —— 三个都跑
+    firstnight
+            —— **t7 真机回归**（用户 2026-11-20 明确取舍：远程部署/后端分层/寻路重构先不做，
+               时间花在这条真实回归上）：新建 bot → 入服 → 跟随「跟着我」→ 采集「砍4块木头」
+               核对背包 +N → 长任务取消（不再产出）→ 正常停服 → **冷备 + 校验三个维度**。
+               模型回复走本地固定 stub（tools/fixtures/mock_llm.mjs，无 API key），
+               所以这条测的是**游戏与任务行为**，不是模型这次答得怎么样。
+               驱动脚本：mindcraft/tools/e2e_first_contact_live.mjs（步骤 1~4）+ 本脚本（步骤 5）。
+    all     —— claims / restart / chest 三个都跑（**不含 firstnight**：它要额外起 agent 进程、
+               跑冷备与三维度校验，耗时远长于其它三个；需要时显式 `-Scenario firstnight`）
 
 .PARAMETER KeepRun
     保留运行目录（默认跑完删除，只在排查时用）。
@@ -52,7 +60,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('claims', 'restart', 'chest', 'all')]
+    [ValidateSet('claims', 'restart', 'chest', 'firstnight', 'all')]
     [string]$Scenario = 'restart',
     [switch]$KeepRun,
     [switch]$SkipReset,
@@ -62,13 +70,28 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # ── 路径 ──────────────────────────────────────────────────────────
+# ★ t3-clean-checkout（P1，2026-11-20）：这里原来写 $RepoRoot/'server/server.jar' 与
+#   $RepoRoot/'tmp/e2e'（**旧布局**）。仓库 2026-11-16 已改成 data/ 布局，路径真源是
+#   scripts/lib/repo_paths.ps1 —— 旧写法在干净检出里只会得到一句
+#   「缺少必需路径 …\server\server.jar」，而真正的修法（跑 provision）根本没被提到。
+#   现在四个路径全部从 repo_paths 取；jar 用 server_jar.ps1 解析（server.jar 优先，
+#   兼容历史 paper-*.jar 命名），缺什么在**启动前**逐条说清。
 $ScriptDir  = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot   = Split-Path -Parent $ScriptDir
-$MindDir    = Join-Path $RepoRoot 'mindcraft'
+. (Join-Path $ScriptDir 'lib/repo_paths.ps1')
+# repo_paths.ps1 自带 Set-StrictMode -Version Latest，dot-source 后**会留在本脚本作用域**；
+# 而本脚本大量依赖"未初始化即 $null"（如 finally 里的 $runDir），故立刻还原默认行为。
+Set-StrictMode -Off
+. (Join-Path $ScriptDir 'lib/server_jar.ps1')
+
+$MindDir    = Get-RepoPath 'mindcraft' -Root $RepoRoot
 $TemplateDir= Join-Path $RepoRoot 'test-template'
-$ServerJar  = Join-Path $RepoRoot 'server/server.jar'
-$SrvTestDir = Join-Path $RepoRoot 'data/server-test'
-$RunRoot    = Join-Path $RepoRoot 'tmp/e2e'
+$ServerDir  = Get-RepoPath 'server' -Root $RepoRoot        # data/server（jar/config/world）
+$SrvTestDir = Get-RepoPath 'serverTest' -Root $RepoRoot    # data/server-test（libraries 复用源）
+$RunRoot    = Join-Path (Get-RepoPath 'tmp' -Root $RepoRoot) 'e2e'   # data/tmp/e2e/<scenario>
+
+$ServerJarInfo = Resolve-ServerJar -ServerDir $ServerDir
+$ServerJar     = $ServerJarInfo.Path
 
 $RCON_PORT = 25576
 $MC_PORT   = 25566
@@ -108,7 +131,7 @@ function Resolve-Java {
     # R6 #53：原来取 $cands[0]（顺序不确定）；多 JDK 时可能拿到 17，报错却只说"起服超时"。
     $cands = @(Get-ChildItem -Path (Join-Path $RepoRoot '.tools') -Filter 'jdk*' -Directory -ErrorAction SilentlyContinue |
                ForEach-Object { Join-Path $_.FullName 'bin/java.exe' } | Where-Object { Test-Path $_ })
-    if ($cands.Count -eq 0) { Stop-E2E '找不到 JDK：.tools/jdk*/bin/java.exe' '把 JDK 21 放到 .tools/ 下（与 server/server.jar 配套）。' }
+    if ($cands.Count -eq 0) { Stop-E2E '找不到 JDK：.tools/jdk*/bin/java.exe' '把 JDK 21 放到 .tools/ 下（与 data/server/server.jar 配套），或先跑 scripts/provision.ps1 -JdkZip/-JavaHome。' }
     $best = $null
     foreach ($c in $cands) {
         $ver = $null
@@ -538,18 +561,293 @@ function Invoke-ChestScenario {
     }
 }
 # ══════════════════════════════════════════════════════════════════
+# 场景：firstnight（t7 真机回归）
+#
+# 用户 2026-11-20 的取舍：**先不铺远程部署和后端分层、不急着重写寻路**，把时间用在这条
+# 真实回归上。所以这里只做一件事，但每步都可判定：
+#
+#   1) 新建 bot → 断言出现在面板状态里且入服（agents-status.in_game + state-update 里的 position，
+#      并与 RCON `data get entity Pos` 交叉核对 —— 面板位置报错了这条会红）
+#   2) 跟随「跟着我」→ 断言与玩家距离收敛到 4.5 格内；**目标再挪 13 格后再收敛一次**
+#      （一次巧合不算"持续收敛"）
+#   3) 采集「砍4块木头」→ 作业 accepted → running → succeeded，且服务端统计的 oak_log 增量 ≥ 4
+#   4) 另起长任务（砍 64 块）→ job:stop → cancelled，且取消后 12 秒内背包不再增长
+#   5) 正常停服 → 冷备（scripts/backup-world.ps1）→ 校验（scripts/verify-world-backup.ps1）
+#      且**三个维度都在包里**（world / world_nether / world_the_end；依赖 t1 的 P0 修复）
+#
+# 隔离口径（一条都不许破）：
+#   · 服务端跑在 data/tmp/e2e/firstnight（模板世界副本），端口 25566/25576/18093；
+#   · bot 记忆/任务板走 MC_BOTS_ROOT=运行目录/bots，世界走 MC_WORLD_DIR=运行目录/world；
+#   · 冷备用**独立数据根**：MINDCRAFT_DATA_ROOT=<运行目录>/dataroot，其中
+#     dataroot/server 是指向运行目录的 junction ⇒ 备份读到的是**本次测试的世界**，
+#     仓库的 data/server（真存档）一个字节都不碰。
+# ══════════════════════════════════════════════════════════════════
+function Invoke-FirstNightScenario {
+    param([string]$RunDir, [string]$Java)
+
+    $liveScript = Join-Path $MindDir 'tools/e2e_first_contact_live.mjs'
+    if (-not (Test-Path -LiteralPath $liveScript)) { Stop-E2E "找不到 $liveScript" 'mindcraft 仓库不完整（tools/ 被裁剪？）。' }
+
+    # ── 隔离环境（agent 子进程继承这些）──
+    $env:MC_BOTS_ROOT    = Join-Path $RunDir 'bots'
+    $env:MC_WORLD_DIR    = Join-Path $RunDir 'world'
+    $env:MC_PORT         = $MC_PORT
+    $env:MINDSERVER_PORT = $MS_PORT
+
+    # ★ 三维度存档的前提：模板 server.properties 里 allow-nether=false ⇒ 下界维度不会被生成，
+    #   第 5 步「备份含三个维度」就永远不可能过。本场景把**运行目录里的副本**改成 true
+    #   （模板 repo 里的字面量不动 —— 其它场景不需要下界，改模板会影响它们）。
+    $propsPath = Join-Path $RunDir 'server.properties'
+    $propsRaw  = Get-Content -LiteralPath $propsPath -Raw -Encoding UTF8
+    $propsNew  = $propsRaw -replace '(?m)^allow-nether=false\s*$', 'allow-nether=true'
+    if ($propsNew -ne $propsRaw) {
+        Set-Content -LiteralPath $propsPath -Value $propsNew -Encoding ASCII -NoNewline
+    }
+    $netherOn = (Get-Content -LiteralPath $propsPath -Raw -Encoding UTF8) -match '(?m)^allow-nether=true\s*$'
+    Add-Result 'firstnight：allow-nether=true（否则下界维度不会被生成，第5步无从校验）' $netherOn 'server.properties（运行目录副本）'
+
+    # ── 步骤 1~4：起服 → 跑真 agent → 断言 → 停服 ──
+    $server = Start-TestServer -RunDir $RunDir -Java $Java
+    try {
+        if (-not (Wait-ServerReady -Log $server.Log -TimeoutSec $BootTimeoutSec)) {
+            Stop-E2E '起服超时（firstnight）' "看 $($server.Log)（端口被占 / jar 依赖缺失）"
+        }
+        if (-not (Test-RconReady)) {
+            Stop-E2E 'RCON 未就绪（firstnight）' '检查 server.properties 的 enable-rcon / rcon.password。'
+        }
+        Add-Result 'firstnight：起服就绪（Done ( + RCON 可用）' $true "日志 $($server.Log)"
+
+        # ★ 场地静默必须在**起 agent 之前**做（实测第 6 跑）：模板服是
+        #   difficulty=normal + spawn-monsters=true，她进服后每 8 秒被史莱姆打死一次，
+        #   死亡会中断所有动作、还会排一张"回去捡东西"的板单 ⇒ 跟随/采集必然时红时绿。
+        #   这不是产品缺陷，是测试场地没收拾干净。
+        Invoke-Rcon -Command 'difficulty peaceful' | Out-Null
+        Invoke-Rcon -Command 'gamerule doMobSpawning false' | Out-Null
+        Invoke-Rcon -Command 'gamerule doDaylightCycle false' | Out-Null
+        Invoke-Rcon -Command 'time set day' | Out-Null
+        Invoke-Rcon -Command 'kill @e[type=!player]' -AllowFail | Out-Null
+        Start-Sleep -Seconds 1
+        $diffNow = (Invoke-Rcon -Command 'difficulty' -AllowFail).Output
+        Add-Result 'firstnight：场地已静默（peaceful + 关刷怪 + 白天）' ($diffNow -match 'peaceful') `
+            ("difficulty=" + ($diffNow -replace '\s+', ' ').Trim())
+
+        Invoke-LiveScript -Script $liveScript -LogName 'scenario-firstnight.log' -RunDir $RunDir `
+            -Title 'firstnight 步骤1~4（入服 / 跟随 / 采集核对背包 / 取消）' `
+            -ExtraArgs @('--run-dir', $RunDir)
+    }
+    finally {
+        $stoppedFN = Stop-TestServer -Server $server
+        Add-Result '步骤5a 正常停服（RCON stop → java 自己退出，世界被正常保存）' $stoppedFN '冷备必须在停服后做'
+    }
+
+    # ── 步骤 5：冷备 + 校验（独立数据根；绝不碰 data/server 的真存档）──
+    $dataRoot  = Join-Path $RunDir 'dataroot'
+    $backupOut = Join-Path $dataRoot 'backups'
+    $linkDir   = Join-Path $dataRoot 'server'     # ← repo_paths 的 'server'（junction 到运行目录）
+    New-Item -ItemType Directory -Path $dataRoot -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $dataRoot 'tmp') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $dataRoot 'logs') -Force | Out-Null
+    New-Item -ItemType Directory -Path $backupOut -Force | Out-Null
+    if (Test-Path -LiteralPath $linkDir) { cmd /c rmdir "`"$linkDir`"" 2>$null | Out-Null }
+    New-Item -ItemType Junction -Path $linkDir -Target $RunDir | Out-Null
+
+    $psExe = (Get-Process -Id $PID).Path
+    $backupLog = Join-Path $RunDir 'scenario-backup.log'
+    $verifyLog = Join-Path $RunDir 'scenario-verify-backup.log'
+    $oldDataRoot = $env:MINDCRAFT_DATA_ROOT
+    $env:MINDCRAFT_DATA_ROOT = $dataRoot
+    try {
+        # 显式断言：备份源不是 data/server（隔离成立才谈得上"不碰真存档"）
+        Add-Result '步骤5b 备份源与真存档隔离（运行目录不在 data/server 下）' `
+            (-not $RunDir.StartsWith($ServerDir, [StringComparison]::OrdinalIgnoreCase)) `
+            "runDir=$RunDir 真存档=$ServerDir"
+
+        $prevEapB = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $bOut  = & $psExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $ScriptDir 'backup-world.ps1') `
+                        -OutDir $backupOut -Mode Cold -Keep 5 2>&1
+            $bCode = $LASTEXITCODE
+        }
+        finally { $ErrorActionPreference = $prevEapB }
+        ($bOut | Out-String) | Set-Content -LiteralPath $backupLog -Encoding UTF8
+
+        $bText = ($bOut | Out-String)
+        Add-Result '步骤5b 冷备成功（backup-world.ps1 exit 0）' ($bCode -eq 0) "exit=$bCode 日志 $backupLog"
+        if ($bCode -ne 0) {
+            Write-Host '  ---- backup-world.ps1 输出末尾 ----' -ForegroundColor Yellow
+            Write-Host (($bText -split "`n" | Select-Object -Last 25) -join "`n") -ForegroundColor Yellow
+            Add-Result '步骤5c 备份产物可校验' $false '冷备失败，跳过 verify（失败原因见 scenario-backup.log）'
+        }
+        else {
+            $newest = Get-ChildItem -LiteralPath $backupOut -Directory -ErrorAction SilentlyContinue |
+                      Where-Object { $_.Name -notlike '*.partial' -and (Test-Path -LiteralPath (Join-Path $_.FullName 'manifest.json')) } |
+                      Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if (-not $newest) {
+                Add-Result '步骤5c 备份产物可校验' $false "在 $backupOut 里找不到含 manifest.json 的备份目录"
+            }
+            else {
+                Add-Result '步骤5c 备份产物的 manifest 三个维度都 included=true' `
+                    ((Test-FirstNightManifestWorlds -ManifestPath (Join-Path $newest.FullName 'manifest.json')).ok) `
+                    (Test-FirstNightManifestWorlds -ManifestPath (Join-Path $newest.FullName 'manifest.json')).detail
+
+                $prevEapV = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try {
+                    $vOut  = & $psExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $ScriptDir 'verify-world-backup.ps1') `
+                                 -BackupDir $newest.FullName 2>&1
+                    $vCode = $LASTEXITCODE
+                }
+                finally { $ErrorActionPreference = $prevEapV }
+                ($vOut | Out-String) | Set-Content -LiteralPath $verifyLog -Encoding UTF8
+
+                Add-Result '步骤5d verify-world-backup.ps1 全部通过（exit 0）' ($vCode -eq 0) "exit=$vCode 日志 $verifyLog"
+
+                # 三个维度**各要一条** PASS（不许用"整包 ALL PASS"含糊过去）
+                $vLines = @($vOut | ForEach-Object { [string]$_ })
+                $mustDims = @(
+                    @{ Name = 'world';         Pattern = '主世界维度已进包' },
+                    @{ Name = 'world_nether';  Pattern = '维度 world_nether 有对应压缩包' },
+                    @{ Name = 'world_the_end'; Pattern = '维度 world_the_end 有对应压缩包' }
+                )
+                foreach ($d in $mustDims) {
+                    $hit = @($vLines | Where-Object { $_ -match [regex]::Escape($d.Pattern) -and $_ -match 'PASS' }).Count -gt 0
+                    Add-Result ("步骤5e 备份含维度 {0}" -f $d.Name) $hit `
+                        ($(if ($hit) { 'verify 有该维度的 PASS 行' } else { "verify 输出里没有『$($d.Pattern)』的 PASS 行（见 scenario-verify-backup.log）" }))
+                }
+            }
+        }
+    }
+    finally {
+        if ($null -ne $oldDataRoot) { $env:MINDCRAFT_DATA_ROOT = $oldDataRoot } else { Remove-Item Env:\MINDCRAFT_DATA_ROOT -ErrorAction SilentlyContinue }
+        # junction 必须自己摘掉：PS 5.1 的 Remove-Item -Recurse 会**跟随** junction 删到真数据
+        # （R6 #53 的教训），而这里的目标正好是运行目录本身。
+        if (Test-Path -LiteralPath $linkDir) { cmd /c rmdir "`"$linkDir`"" 2>$null | Out-Null }
+        Remove-Item Env:\MC_PORT -ErrorAction SilentlyContinue
+        Remove-Item Env:\MINDSERVER_PORT -ErrorAction SilentlyContinue
+    }
+
+    # 失败时把最需要的现场路径**明确打出来**（不许"失败了但不知道看哪"）
+    $fnFail = @($script:Results | Where-Object { $_.Scenario -eq 'firstnight' -and -not $_.Pass }).Count
+    if ($fnFail -gt 0) {
+        Write-Host ("  INFO  firstnight 有 {0} 条失败，现场：" -f $fnFail) -ForegroundColor Yellow
+        foreach ($p in @(
+            (Join-Path $RunDir 'scenario-firstnight.log'),
+            (Join-Path $RunDir 'agent.log'),
+            (Join-Path $RunDir 'agent.err.log'),
+            (Join-Path $RunDir 'server.log'),
+            $backupLog,
+            $verifyLog
+        )) { Write-Host ("        " + $p) -ForegroundColor DarkGray }
+    }
+}
+
+<#
+.SYNOPSIS
+    读备份的 manifest.json，断言**三个维度**都在 worldDimensions 里且 included=true。
+
+.DESCRIPTION
+    与 verify-world-backup.ps1 的逐条断言互补：这里看的是"脚本自己记录的意图"，
+    verify 看的是"产物里真的有东西"，两边都过才叫三个维度都在。
+#>
+function Test-FirstNightManifestWorlds {
+    param([string]$ManifestPath)
+    if (-not (Test-Path -LiteralPath $ManifestPath)) { return @{ ok = $false; detail = "找不到 manifest：$ManifestPath" } }
+    try { $m = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return @{ ok = $false; detail = "manifest 不是合法 JSON：$($_.Exception.Message)" } }
+    $want = @('world', 'world_nether', 'world_the_end')
+    $dims = @($m.worldDimensions)
+    $missing = @()
+    $detail = @()
+    foreach ($w in $want) {
+        $d = @($dims | Where-Object { [string]$_.name -eq $w })[0]
+        if (-not $d) { $missing += "$w(无记录)"; continue }
+        $detail += ("{0}=included:{1}" -f $w, $d.included)
+        if ($d.included -ne $true) { $missing += "$w(included=false, reason=$($d.reason))" }
+    }
+    if ($missing.Count -gt 0) { return @{ ok = $false; detail = "缺维度：" + ($missing -join ', ') + "；全部=" + ($detail -join ' ') } }
+    return @{ ok = $true; detail = ($detail -join ' ') }
+}
+
+# ══════════════════════════════════════════════════════════════════
 # 主流程
 # ══════════════════════════════════════════════════════════════════
 Write-Host ''
 Write-Host '隔离服 E2E（第四轮审计 ③）' -ForegroundColor White
 Write-Host "  仓库根    : $RepoRoot"
+Write-Host "  服务端目录: $ServerDir"
+Write-Host "  服务端 jar: $(if ($ServerJar) { $ServerJar + '（' + $ServerJarInfo.Kind + '）' } else { '(缺失)' })"
+Write-Host "  复用源    : $SrvTestDir"
 Write-Host "  场景      : $Scenario"
 Write-Host "  运行根目录: $RunRoot"
 Write-Host "  测试服端口: $MC_PORT / RCON $RCON_PORT"
 
-foreach ($p in @($MindDir, $TemplateDir, $ServerJar)) {
-    if (-not (Test-Path -LiteralPath $p)) { Stop-E2E "缺少必需路径：$p" '把 mindcraft 仓 clone 到仓库根、保留 test-template/ 与 server/server.jar。' }
+# ── 启动前体检：把「缺什么 + 怎么补」一次列清（而不是启动时才炸）──────────
+# t3-clean-checkout（P1）：以前这里只有一句 `Stop-E2E "缺少必需路径：$p"`，而提示语还写的是
+# 旧布局（server/server.jar）。干净检出上跑 e2e 的人得到的信息不足以修好——现在逐项说清。
+$script:PreflightMissing = New-Object System.Collections.Generic.List[string]
+
+if (-not (Test-Path -LiteralPath $MindDir)) {
+    $script:PreflightMissing.Add(("mindcraft 子仓缺失：{0}" -f $MindDir) + "`n" +
+        '        补法：mindcraft 是**独立 git 仓库**，父仓检出里没有它。' + "`n" +
+        '              pwsh scripts/clone-all.ps1 -LocalSource -Dest <新目录>（本机复现干净检出）' + "`n" +
+        '              或 pwsh scripts/clone-all.ps1 -ParentUrl <父仓> -MindcraftUrl <子仓> -Dest <新目录>')
 }
+else {
+    foreach ($rel in @('tools/e2e_server_ctl.mjs', 'tools/e2e_rcon.mjs')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $MindDir $rel))) {
+            $script:PreflightMissing.Add(("mindcraft 仓不完整：缺少 {0}" -f (Join-Path $MindDir $rel)) + "`n" +
+                '        补法：重新 clone 子仓（scripts/clone-all.ps1），别手工拷半个目录。')
+        }
+    }
+}
+
+if (-not $ServerJar) {
+    $script:PreflightMissing.Add(("服务端 jar 缺失：{0} 里没有 server.jar / paper-*.jar" -f $ServerDir) + "`n" +
+        '        补法：powershell -NoProfile -ExecutionPolicy Bypass -File scripts/provision.ps1' + "`n" +
+        '              离线机器：同上再加 -JarFile <本地 paper.jar>（打 / 版本 / sha256 全在 config/paper.json）')
+}
+
+if (-not (Test-Path -LiteralPath (Join-Path $TemplateDir 'world'))) {
+    $script:PreflightMissing.Add(("模板世界缺失：{0}" -f (Join-Path $TemplateDir 'world')) + "`n" +
+        '        补法：test-template/ 是**入库**的，缺它说明检出/解包不完整 —— 重新检出。')
+}
+
+if (-not (Test-Path -LiteralPath $SrvTestDir)) {
+    $script:PreflightMissing.Add(("只读复用源缺失：{0}" -f $SrvTestDir) + "`n" +
+        '        它提供 libraries/ versions/ cache/（合计数百 MB，每次拷不现实，所以用 junction 复用）。' + "`n" +
+        '        补法：跑一次正式服让 Paper 生成这三个目录（首次启动会自动生成），' + "`n" +
+        '              再把 data/server/{libraries,versions,cache} 整体复制到 data/server-test/ 下。')
+}
+else {
+    foreach ($d in @('libraries', 'versions', 'cache')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $SrvTestDir $d))) {
+            $script:PreflightMissing.Add(("复用源里缺少 {0}：{1}" -f $d, (Join-Path $SrvTestDir $d)) + "`n" +
+                '        后果：该目录不会做 junction，Paper 起服时得自己下载依赖（离线机器会直接卡死/失败）。' + "`n" +
+                '        补法：见上一条（从跑过的 data/server 复制过来）。')
+        }
+    }
+}
+
+if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+    $script:PreflightMissing.Add('Node 不在 PATH 上：起服守护器（tools/e2e_server_ctl.mjs）与场景脚本都用 node。' + "`n" +
+        '        补法：装 Node 22+；或用环境变量 MC_NODE_EXE 指定 node.exe。')
+}
+
+if ($script:PreflightMissing.Count -gt 0) {
+    Write-Host ''
+    Write-Host ('  FATAL 启动前体检未通过：缺 {0} 项' -f $script:PreflightMissing.Count) -ForegroundColor Red
+    $i = 0
+    foreach ($m in $script:PreflightMissing) {
+        $i++
+        Write-Host ("        [{0}] {1}" -f $i, $m) -ForegroundColor Yellow
+    }
+    Write-Host ''
+    Write-Host '        补完上面各项后重跑：powershell -NoProfile -ExecutionPolicy Bypass -File scripts/e2e.ps1' -ForegroundColor Yellow
+    Write-Host '        （README「从零开始（4 步）」是这条路径的权威步骤）' -ForegroundColor DarkGray
+    Write-Host ''
+    exit 1
+}
+
 $Java = Resolve-Java
 Write-Host "  JDK       : $Java"
 
@@ -594,6 +892,10 @@ try {
         }
         elseif ($sc -eq 'restart') {
             Invoke-RestartScenario -RunDir $runDir -Java $Java -RconPassword $rconPass
+        }
+        elseif ($sc -eq 'firstnight') {
+            # t7 真机回归：入服 / 跟随 / 采集核对背包 / 取消 / 停服 + 冷备三维度校验
+            Invoke-FirstNightScenario -RunDir $runDir -Java $Java
         }
         else {
             # chest：两段起服 —— 第一段做守恒+反证，第二段验证跨重启不丢
