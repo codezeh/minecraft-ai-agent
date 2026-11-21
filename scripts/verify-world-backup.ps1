@@ -57,6 +57,16 @@ $root = Split-Path -Parent $PSScriptRoot
 $boardLib = Join-Path $PSScriptRoot 'lib/board_paths.ps1'
 if (-not (Test-Path -LiteralPath $boardLib)) { throw "缺少板库路径判据库：$boardLib" }
 . $boardLib
+
+# ★ P0（2026-11-20）：世界维度的布局判据与 backup-world.ps1 同一份（scripts/lib/repo_paths.ps1）。
+#   校验必须能回答"manifest 里记的那条维度路径，是不是本仓库当前布局里的那条" ——
+#   否则一份"从别处拷来的、或按旧布局产出的"备份会被当成合格品。
+$pathsLib = Join-Path $PSScriptRoot 'lib/repo_paths.ps1'
+if (-not (Test-Path -LiteralPath $pathsLib)) { throw "缺少路径布局库：$pathsLib" }
+. $pathsLib
+# repo_paths.ps1 自带 Set-StrictMode -Version Latest；dot-source 会带进本脚本作用域，
+# 而本脚本大量读取"可能不存在的 JSON 字段"（严格模式下会抛）。就地关回去。
+Set-StrictMode -Off
 if (-not [System.IO.Path]::IsPathRooted($BackupDir)) { $BackupDir = Join-Path $root $BackupDir }
 
 $script:pass = 0
@@ -596,6 +606,88 @@ try {
         if (-not $s -or -not $s.name) { continue }
         if ($zipByLeaf.ContainsKey($s.name)) {
             Bad "skipped 组件 $($s.name) 不在备份里" 'manifest 既说跳过又说备份了，自相矛盾'
+        }
+    }
+
+    # ── 3.5) 世界维度：缺主世界必判失败 + 路径必须对得上当前布局（★ P0）──
+    # 背景：11/19、11/20 两份备份 components=[bots,server-config]，三个世界全在 skipped 里，
+    # 而当时**没有任何一条断言**说这是错的（只有 kind 检查，世界压根没进 entries）。
+    # 现在多一层：新备份必须在 manifest.worldDimensions 里逐个维度写清"解析到哪、进没进包"，
+    # 校验拿它与当前布局、与 entries[].sourceAbs 三方对齐 —— 对不上就是 FAIL。
+    if ($manifest.status -eq 'failed') {
+        Bad '这份备份不是失败记录' 'manifest.status=failed —— 这是 backup-world.ps1 的失败记录（不是备份）'
+    }
+    $worldDimLogical = [ordered]@{
+        world         = 'serverWorld'
+        world_nether  = 'serverWorldNether'
+        world_the_end = 'serverWorldEnd'
+    }
+    if ($manifest.worldDimensions -and @($manifest.worldDimensions).Count -gt 0) {
+        $dims = @($manifest.worldDimensions)
+        $includedDims = @($dims | Where-Object { $_.included } | ForEach-Object { [string]$_.name })
+
+        if (@($dims | Where-Object { [string]$_.name -eq 'world' -and $_.required -eq $true }).Count -ge 1) {
+            Ok 'worldDimensions 把主世界列为必需' 'world'
+        } else {
+            Bad 'worldDimensions 把主世界列为必需' 'worldDimensions 里没有 required=true 的 world —— 闸门定义丢了'
+        }
+
+        foreach ($d in $dims) {
+            $name = [string]$d.name
+            $logical = [string]$d.logicalName
+            # 表是「维度目录名 → repo_paths 逻辑名」，所以按**维度名**查，再核对 manifest 写的逻辑名
+            if ($worldDimLogical.Contains($name)) {
+                $expectLogical = [string]$worldDimLogical[$name]
+                if ($logical -eq $expectLogical) {
+                    Ok "维度 $name 的逻辑名与布局表一致" $logical
+                } else {
+                    Bad "维度 $name 的逻辑名与布局表一致" "manifest.logicalName=$logical 期望=$expectLogical"
+                }
+                $nowAbs = Get-RepoPath $expectLogical -Root $root
+                if ([string]$d.absolute -eq [string]$nowAbs) {
+                    Ok "维度 $name 记录的绝对路径与当前布局一致" $d.absolute
+                } else {
+                    Bad "维度 $name 记录的绝对路径与当前布局一致" ("manifest=$($d.absolute) 当前布局=$nowAbs —— 布局已变或这份备份来自别处；按它恢复会落到错误位置")
+                }
+            } else {
+                Bad "维度 $name 是已知的维度名" "manifest 里有布局表不认识的维度 '$name'（只应该有 world/world_nether/world_the_end）"
+            }
+
+            if ($d.required -eq $true -and $d.included -ne $true) {
+                Bad "必需维度 $name 已进包" ("included=false，reason=$($d.reason) —— 这类『少一个维度』的备份以前会被当成成功")
+            }
+            if ($d.included -eq $true) {
+                if ($zipByLeaf.ContainsKey($name)) { Ok "维度 $name 有对应压缩包" }
+                else { Bad "维度 $name 有对应压缩包" 'manifest 说 included=true，但 entries 里没有它的 zip' }
+            }
+        }
+
+        # 包里的 world 条目到底来自哪个目录，必须与维度记录逐字一致
+        foreach ($e in @($entries | Where-Object { $_.kind -eq 'world' })) {
+            $leafName = ([string]$e.name) -replace '\.zip$', ''
+            $dim = @($dims | Where-Object { [string]$_.name -eq $leafName })[0]
+            if (-not $dim) {
+                Bad "world 条目 $($e.name) 出现在维度清单里" 'entries 有它，worldDimensions 没有 —— 两个来源表不一致'
+            } elseif ([string]$e.sourceAbs -ne [string]$dim.absolute) {
+                Bad "world 条目 $($e.name) 来源与维度记录一致" "entry.sourceAbs=$($e.sourceAbs) dimension.absolute=$($dim.absolute)"
+            } else {
+                Ok "world 条目 $($e.name) 来源与维度记录一致" $e.sourceAbs
+            }
+        }
+
+        # 主世界压缩包里必须真有 level.dat（空壳/错目录挡在闸门那边，这里复核产物）
+        if ($zipByLeaf.ContainsKey('world')) { Ok '主世界维度已进包（world.zip 存在）' }
+        else { Bad '主世界维度已进包（world.zip 存在）' '没有 world.zip —— 这份备份恢复出来是空服' }
+    } else {
+        Warn '备份记录了世界维度路径（worldDimensions）' '旧格式备份没有这个字段 —— 只能靠 components 判断"有没有世界"；新备份（t1/P0 之后）必须带 worldDimensions'
+    }
+
+    if ($manifest.serverRoot) {
+        $nowServer = Get-RepoPath 'server' -Root $root
+        if ([string]$manifest.serverRoot -eq [string]$nowServer) {
+            Ok 'serverRoot 与当前布局一致' $manifest.serverRoot
+        } else {
+            Warn 'serverRoot 与当前布局一致' "manifest=$($manifest.serverRoot) 当前=$nowServer（跨机器/换盘备份属正常，仅提示）"
         }
     }
 

@@ -41,6 +41,11 @@ $script:RepoLayout = [ordered]@{
     data        = 'data'           # 数据根，下面几项都挂在它底下
     server      = 'data/server'    # Minecraft 服务端运行目录（jar/config/world/logs）
     serverWorld = 'data/server/world'  # ★ 唯一存档；compose 挂载点
+    # ★ P0（2026-11-20）：三维度存档**各自是布局里的一项**。以前只有 serverWorld 一项，
+    #   于是想解析下界/末地的脚本只能自己拼 "server/world_nether" —— 11-16 目录整理把
+    #   server/ 搬到 data/server/ 之后，那种拼法指向不存在的目录，备份"成功"却不含任何世界。
+    serverWorldNether = 'data/server/world_nether'  # 下界维度存档
+    serverWorldEnd = 'data/server/world_the_end'    # 末地维度存档
     # ★ bot 状态 + 任务板 sqlite 的真源是 `mindcraft/bots`（**不在** data/ 下）。
     #   依据：board_paths.ps1 与 backup-world.ps1:829 都写「mindcraft/bots 是唯一真相目录」。
     #   根目录曾另有旧的 bots/（2026-11-08 起未再更新、38 个文件），属旧布局遗留，不是这份数据。

@@ -1,4 +1,4 @@
-﻿# ============================================================================
+# ============================================================================
 # server_proc.ps1 -- "is this java process OUR server?"  (single owner, P2-7)
 #
 # Criterion (same as start-panel.ps1's Get-ServerJava): the command line must
@@ -44,4 +44,31 @@ function Get-OwnServerJava {
         if (Test-OwnServerCommandLine -CommandLine $cl -ProjectRoot $ProjectRoot) { $own += $p }
     }
     return $own
+}
+
+function Test-FileExclusivelyHeld {
+    <#
+    .SYNOPSIS
+      True only when another process genuinely holds the file open.
+    .DESCRIPTION
+      Probes with Read + FileShare.None:
+        open succeeds            -> nobody holds it
+        UnauthorizedAccessException -> permission problem, NOT a lock
+        anything else (IO/sharing) -> really held
+      Do NOT probe with ReadWrite: hardened data dirs deny write, and that denial
+      masquerades as "locked" (it made backup-world.ps1 refuse every cold backup
+      once the world paths were finally resolved). Shared here so restore-drill
+      and backup-world can use one criterion.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    try {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+        $fs.Dispose()
+        return $false
+    } catch [System.UnauthorizedAccessException] {
+        return $false
+    } catch {
+        return $true
+    }
 }

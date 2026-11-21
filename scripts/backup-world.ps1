@@ -32,8 +32,10 @@
           R8 #3 的真实缺陷就是恢复侧没剥，于是配置落到 drill/server-config/...（详见该文件）。
                                    bukkit.yml / spigot.yml / commands.yml / help.yml / permissions.yml /
                                    server/config/**、仓库 config/**
-         · `logs.zip`           —— `server/logs` 最近 N 天（`-LogDays`，默认 7）
+         · `logs.zip`           —— `data/server/logs` 最近 N 天（`-LogDays`，默认 7）
          · `bots.zip`           —— 机器人记忆/历史/地图 + **任务板快照**
+         · `world.zip` / `world_nether.zip` / `world_the_end.zip` —— 三个维度存档，
+           路径一律经 `scripts/lib/repo_paths.ps1` 解析（见下面 t1/P0 一节）
 
       **双 bots 目录歧义**（根 `bots/` 与 `mindcraft/bots/`，`bot_paths.js:41-52`）：
          唯一真相是 **`mindcraft/bots`** —— mindserver 以 `-WorkingDirectory <repo>\mindcraft` 启动
@@ -41,6 +43,27 @@
          仓库根的 `bots/` 是历史遗留（`user_version=0`、`shared` 表 0 行，早就不迁移了）。
          现在 manifest 明确写出：`botsSource.canonical = 'mindcraft/bots'`、两个绝对路径、
          以及旧目录的处置说明；verify 会**拒绝**来源不是 `mindcraft/bots` 的备份（避免恢复到错库）。
+
+    ═══ t1/P0（2026-11-20）：世界维度漏备份 + "缺主世界不算成功"硬闸门 ═══
+      症状（真实发生）：11/19、11/20 两份备份 components=[bots, server-config]，
+        三个世界全在 skipped 里 —— 恢复出来是**空服**，而报告写着"成功"。
+      根因：脚本用 `Join-Path $root "server/<dim>"` 拼存档路径；11-16 根目录整理把服务端
+        运行目录搬到 `data/server/`（repo_paths.ps1: server='data/server'）之后，那种拼法
+        指向**不存在**的目录 ⇒ 三维度恒被判"从未生成"。同一处错误还让
+        `session.lock` 热备检测（Get-WorldEvidence）一起失效 —— 它检查的也是假路径。
+      现在：
+        ① 三维度（world/world_nether/world_the_end）**只**经 `Get-RepoPath` 解析
+           （逻辑名 serverWorld/serverWorldNether/serverWorldEnd），脚本里不再拼 "<dir>/<dim>"；
+           plugins / logs / server.properties / server-config 的**源**同理。
+        ② 硬闸门：主世界未进包（或进了个没有 level.dat 的同名空壳）⇒ FAIL + 非零退出 +
+           `.partial/manifest.json` 记 `status=failed` + **不打印任何成功字样**；
+           磁盘上存在却为空的其它维度同样拒绝（不存在=从没生成，属正常）。
+        ③ 保留策略（keep 清理旧备份）只在「全部必需组件就绪 + manifest 写成功」之后执行 ——
+           否则会出现"新备份没做成、旧备份已被删"的双输。
+        ④ manifest 新增 `serverRoot` / `worldDimensions`（每个维度解析到的绝对路径+是否进包）/
+           `worldGate` / `status`，verify 与恢复不再靠猜路径。
+      注意：`server-config.zip` **包内**条目仍必须是 `server-config/server/<file>`（zip_layout
+        契约，恢复侧按它剥一层）—— 包内前缀 `server/` 与仓库目录 `data/server/` 是两件事。
 
     安全边界：
       · 默认冷备：world 侧被占用（java/session.lock）就拒绝；任务板库被 mindserver 开着不拒绝，
@@ -77,7 +100,7 @@
     冷备检测到 world 侧被占用时，最多等待多少秒再复查（默认 0 = 立即拒绝）。
 
 .PARAMETER LogDays
-    `server/logs` 只备份最近多少天（默认 7；0 = 不备份日志）。
+    `data/server/logs` 只备份最近多少天（默认 7；0 = 不备份日志）。
 
 .PARAMETER ExcludeSecrets
     `server/server.properties` 里的 `rcon.password` 抹空后入包（其余设置全保留，保证可恢复）。
@@ -101,7 +124,8 @@
     powershell -ExecutionPolicy Bypass -File scripts\backup-world.ps1 -IncludeSecrets
 
 .NOTES
-    退出码：0 成功；1 失败；2 拒绝（服务端在跑，需先关服）；3 拒绝（Hot 未加 -Force）；
+    退出码：0 成功；1 失败（**包括世界组件闸门拒绝**：主世界没进包时不产出备份）；
+            2 拒绝（服务端在跑，需先关服）；3 拒绝（Hot 未加 -Force）；
             4 跳过（-FromConfig 模式下 config/backup.json 的 enabled=false —— 这是"没备份"，不是"备份成功"，R6 #51）。
 #>
 [CmdletBinding()]
@@ -127,6 +151,35 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+
+# ★ P0（2026-11-20）：**世界维度漏备份**的根因就在这里。
+#   以前世界路径是 `Join-Path $root "server/$dim"`，而 11-16 根目录整理把服务端运行目录
+#   搬到了 `data/server/`（scripts/lib/repo_paths.ps1 的 server='data/server'）。
+#   于是三维度的源目录全部"不存在" ⇒ 每份备份都把它们记进 skipped，产出
+#   components=[bots,server-config] 的"成功"备份（11/19、11/20 就是这样，恢复出来是空服）。
+#   现在：布局只有一个真源，三维度一律经 Get-RepoPath 解析，脚本里不再拼 '<dir>/<dim>'。
+$pathsLib = Join-Path $PSScriptRoot 'lib/repo_paths.ps1'
+if (-not (Test-Path -LiteralPath $pathsLib)) { throw "缺少路径布局库：$pathsLib" }
+. $pathsLib
+# repo_paths.ps1 是库，自带 Set-StrictMode -Version Latest；dot-source 会把严格模式带进
+# 本脚本当前作用域，而本脚本大量使用 $hash.MaybeKey 这种"取不存在的键"写法
+# （严格模式下直接抛）。就地关回去，保持本脚本原有语义。
+Set-StrictMode -Off
+
+# 逻辑名 → 维度叶子目录名：**唯一映射表**（世界相关的每条路径都从它派生）
+$worldDimSpecs = @(
+    [ordered]@{ Leaf = 'world'; Logical = 'serverWorld'; Required = $true }   # 主世界：硬闸门
+    [ordered]@{ Leaf = 'world_nether'; Logical = 'serverWorldNether'; Required = $false }
+    [ordered]@{ Leaf = 'world_the_end'; Logical = 'serverWorldEnd'; Required = $false }
+)
+
+$serverDir = Get-RepoPath 'server' -Root $root
+$serverRel = $null   # 仓库相对路径（诊断/manifest 用），下面 Get-RepoRel 定义后填充
+# ★ 包内前缀，**不是仓库路径**：server-config.zip 的条目必须是 `server-config/server/<file>`，
+#   恢复侧（scripts/lib/zip_layout.ps1）剥掉第一段 Leaf 后落回 drill/server/。
+#   11-16 之后仓库侧是 data/server/，两者不再是同一个字符串 —— 所以显式分开，
+#   谁也别指望"包内前缀 == 仓库目录"。
+$configPkgRoot = 'server'
 
 # RCON 只有一份实现（scripts/lib/rcon.ps1）：auth 正文=密码、且必须校验应答。
 # 老的自制实现在真实 Paper 上从未通过认证（type=3 正文发的是命令），save-off/save-on 全部空转。
@@ -220,7 +273,7 @@ Write-Host ("口令：excludeSecrets={0}（来源：{1}）" -f [bool]$ExcludeSec
 if ($FromConfig) {
     Write-Host ("自动备份配置：enabled={0} dailyAt={1}" -f $backupCfg.enabled, $backupCfg.dailyAt) -ForegroundColor DarkGray
 }
-if (-not $OutDir) { $OutDir = Join-Path $root 'data/backups' }
+if (-not $OutDir) { $OutDir = Get-RepoPath 'backups' -Root $root }
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $finalName = "world-$stamp"
@@ -230,6 +283,16 @@ function Write-Step([string]$msg) { Write-Host "==> $msg" -ForegroundColor Cyan 
 function Write-Info([string]$msg) { Write-Host "    $msg" -ForegroundColor DarkGray }
 function Write-Warn2([string]$msg) { Write-Host "WARN $msg" -ForegroundColor Yellow }
 function Write-Fail([string]$msg) { Write-Host "FAIL $msg" -ForegroundColor Red }
+
+# 绝对路径 → 仓库相对 POSIX 路径（manifest/source 字段一律用这种形式：人可读、跨盘可读）
+function Get-RepoRel([string]$Abs) {
+    $a = ([System.IO.Path]::GetFullPath($Abs)).Replace('\', '/')
+    $r = ([System.IO.Path]::GetFullPath($root)).Replace('\', '/')
+    if ($a.StartsWith($r + '/')) { return $a.Substring($r.Length + 1) }
+    return $a
+}
+$serverRel = Get-RepoRel $serverDir
+
 
 # ── 通用工具 ────────────────────────────────────────────────────────
 function Get-TextSha256([string]$Text) {
@@ -270,11 +333,25 @@ function Copy-StreamHashed($In, $Out) {
 
 function Test-PathLocked([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    # ★ P0（2026-11-20）：用 **只读 + FileShare.None** 判"有没有别人开着"。
+    #   以前用 ReadWrite 打开 —— 而 data/server/** 的 ACL 是只读的（scripts/harden-*-acl 收紧过），
+    #   于是一次 UnauthorizedAccessException 就被当成"被独占"：
+    #     实测 data/server/world/session.lock 用 ReadWrite 打开=拒绝访问，用 Read 打开=成功，
+    #     说明**根本没有进程持有它**（只是本进程没写权限）。
+    #   修好世界路径之后这条误判才第一次生效（以前路径指向不存在的目录，检查恒为 false）——
+    #   后果是所有冷备都被"请先关服"挡住。所以这里必须把"没权限"和"被占用"分开：
+    #     · Read + None 成功        ⇒ 没被任何进程持有
+    #     · UnauthorizedAccess     ⇒ 权限问题，不是占用（不阻止冷备）
+    #     · IOException/Sharing    ⇒ 真有进程持有（服务端在跑）
     try {
-        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
         $fs.Dispose()
         return $false
-    } catch { return $true }
+    } catch [System.UnauthorizedAccessException] {
+        return $false
+    } catch {
+        return $true
+    }
 }
 
 # ★ OPS-06（2026-11-15）：备份与存档**同盘**，写满时最先受害的是 Minecraft 存档；
@@ -297,10 +374,14 @@ function Format-Bytes([int64]$n) {
 
 function Get-WorldEvidence {
     # 世界侧硬闸门：Paper 在跑就必然压不动（B1）。空 = 世界是静止的。
+    # ★ P0：锁文件也经 repo_paths 解析。以前这里是 Join-Path $root "server/<dim>/session.lock"，
+    #   指向不存在的路径 ⇒ Test-PathLocked 恒 false ⇒ **"服务端在跑就拒绝"这条保护也跟着失效**
+    #   （同一处路径错误的第二个受害者：不只少备份，还会真的去压活动存档）。
     $ev = @()
-    foreach ($dim in @('world', 'world_nether', 'world_the_end')) {
-        $lock = Join-Path $root "server/$dim/session.lock"
-        if (Test-PathLocked $lock) { $ev += "session.lock 被独占：server/$dim/session.lock" }
+    foreach ($spec in $worldDimSpecs) {
+        $dimAbs = Get-RepoPath $spec.Logical -Root $root
+        $lock = Join-Path $dimAbs 'session.lock'
+        if (Test-PathLocked $lock) { $ev += "session.lock 被独占：$(Get-RepoRel $lock)" }
     }
     # P2-7：只认**本项目** server.jar 的 java（别的 MC 装 / 普通 java 不算占用）；session.lock 仍是硬闸门。
     try {
@@ -364,6 +445,8 @@ function Get-ExclusionReason([string]$Rel) {
 
 # ── SQLite：一致性快照 + 只读查询（node:sqlite 优先，python 兜底）────
 $script:sqlHelperDir = $null
+# 上一次 node/python 的失败原因（Invoke-Sqlite 写入，抛错时带出来 —— 不再只剩一句"都可用吗？"）
+$script:lastSqlError = $null
 function Get-SqlHelper {
     if ($script:sqlHelperDir) { return $script:sqlHelperDir }
     $dir = Join-Path ([System.IO.Path]::GetTempPath()) ('wbackup-sql-' + [guid]::NewGuid().ToString('n').Substring(0, 8))
@@ -436,19 +519,47 @@ function Invoke-Sqlite {
     $dir = Get-SqlHelper
     $tblArg = ($Tables -join ',')
 
-    $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
-    if ($nodeCmd) {
-        $args = @((Join-Path $dir 'q.js'), $DbPath, $Mode)
-        if ($Mode -eq 'vacuum') { $args += $Dest } else { $args += $tblArg }
-        $out = & $nodeCmd.Path @args 2>$null
+    # ★ P0 附带修（2026-11-20）：以前 node/python 的 stderr 被 `2>$null` 丢掉，失败时只剩
+    #   一句"VACUUM INTO 失败（node:sqlite / python 都可用吗？）"——真正的原因（哪个库打不开、
+    #   权限还是 WAL）一行都看不到，排查只能靠猜。现在把两边 stderr 收进 $script:lastSqlError，
+    #   失败时由调用方报出来。用 2>&1 收成数据（不是终止错误），所以不会再被
+    #   $ErrorActionPreference='Stop' 变成 NativeCommandError 提前炸掉。
+    $script:lastSqlError = $null
+    foreach ($tool in @('node', 'python')) {
+        $cmd = Get-Command $tool -ErrorAction SilentlyContinue
+        if (-not $cmd) { continue }
+        $scriptName = if ($tool -eq 'node') { 'q.js' } else { 'q.py' }
+        $a = @((Join-Path $dir $scriptName), $DbPath, $Mode)
+        if ($Mode -eq 'vacuum') { $a += $Dest } else { $a += $tblArg }
+        # ★ 关键细节：stderr 用 `2>$errFile` 落到文件，**不要**用 2>&1 或 2>$null。
+        #   本脚本 $ErrorActionPreference='Stop'：native 命令往 stderr 写东西时 PowerShell 会把它
+        #   包装成 ErrorRecord，Stop 下直接变成**终止错误** —— 于是"VACUUM 失败"还没走到兜底
+        #   分支脚本就炸了（实测：q.js:7 unable to open database file 以异常形式抛出，
+        #   连"源目录只读就复制再 VACUUM"的兜底都没机会执行）。写文件则拿得到原文，也不抛。
+        $errFile = Join-Path $dir ("stderr-$tool.txt")
+        if (Test-Path -LiteralPath $errFile) { Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue }
+        # ★ 还有第二个坑（实测）：即使把 stderr 重定向到文件，PS 5.1 在
+        #   $ErrorActionPreference='Stop' 下仍会把 native 进程的 stderr **当成终止错误抛出**
+        #   （q.js:7 unable to open database file 就是这样做成异常的，连兜底分支都进不去）。
+        #   所以调用这一句时临时把 EAP 降成 Continue，回来立刻恢复 —— 只影响这一条语句。
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $out = & $cmd.Path @a 2>$errFile
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        $errText = ''
+        if (Test-Path -LiteralPath $errFile) {
+            # 不用 `(Get-Content -Raw) -replace ...`：那个表达式在本机 PS 5.1 上会退化成数组，
+            # 于是 .Trim() 抛 "[System.Object[]] does not contain a method named 'Trim'"。
+            # 拆成显式两步，类型是确定的。
+            $raw = Get-Content -LiteralPath $errFile -Raw
+            if ($null -ne $raw) { $errText = ([string]$raw).Replace("`r", '').Trim() }
+        }
         if ($LASTEXITCODE -eq 0 -and $out) { return ($out | Out-String | ConvertFrom-Json) }
-    }
-    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
-    if ($pyCmd) {
-        $args = @((Join-Path $dir 'q.py'), $DbPath, $Mode)
-        if ($Mode -eq 'vacuum') { $args += $Dest } else { $args += $tblArg }
-        $out = & $pyCmd.Path @args 2>$null
-        if ($LASTEXITCODE -eq 0 -and $out) { return ($out | Out-String | ConvertFrom-Json) }
+        $why = $(if ($errText) { ($errText -split "`n" | Where-Object { $_ } | Select-Object -First 3) -join ' | ' } else { "exit=$LASTEXITCODE，无 stderr" })
+        $script:lastSqlError = "$tool 失败：$why"
     }
     return $null
 }
@@ -457,12 +568,52 @@ function New-SqliteSnapshot {
     # VACUUM INTO 出一份一致副本：把 -wal 里未 checkpoint 的提交也包含进去（B6 的解法）
     param([string]$SrcDb, [string]$DestDb, [string[]]$Tables = @())
     if (Test-Path -LiteralPath $DestDb) { Remove-Item -LiteralPath $DestDb -Force }
+
+    $copyNote = $null
     $r = Invoke-Sqlite -DbPath $SrcDb -Mode 'vacuum' -Dest $DestDb
-    if (-not $r -or -not $r.ok) { throw "VACUUM INTO 失败（node:sqlite / python 都可用吗？）：$SrcDb" }
+    if (-not $r -or -not $r.ok) {
+        # ★ P0 附带修（2026-11-20）：**只读源目录**下 VACUUM 必然失败，必须先绕过去。
+        #   实测：WAL 模式的库以 mode=ro 打开时，SQLite 要在**源目录**里建 -shm；
+        #   源目录只读（存档/插件目录被 harden-credentials-acl 收紧、或本来就是只读挂载）
+        #   ⇒ 报 "unable to open database file"（node 与 python 一样，不是驱动问题）。
+        #   备份场景里"源只读"很正常，所以这里退一步：
+        #     ① 把源库（连同 -wal/-shm）**字节级**复制到可写临时目录；
+        #     ② 从副本 VACUUM INTO 出快照（副本目录可写，-shm 能建）；
+        #     ③ 复制前后比对源的 (大小,mtime)：变了就说明源在动，照样拒绝 —— 一致性不打折。
+        $why = $script:lastSqlError
+        $srcDir = Split-Path -Parent $SrcDb
+        $writable = $true
+        try {
+            $probe = Join-Path $srcDir ('.wbackup-write-probe-' + [guid]::NewGuid().ToString('n').Substring(0, 6))
+            Set-Content -LiteralPath $probe -Value 'x' -ErrorAction Stop
+            Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+        } catch { $writable = $false }
+
+        if (-not $writable) {
+            $before = @(Get-Item -LiteralPath $SrcDb, "$SrcDb-wal", "$SrcDb-shm" -ErrorAction SilentlyContinue |
+                    ForEach-Object { "$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" })
+            $copyDb = "$DestDb.source-copy.db"
+            Copy-Item -LiteralPath $SrcDb -Destination $copyDb -Force
+            foreach ($suffix in @('-wal', '-shm')) {
+                if (Test-Path -LiteralPath "$SrcDb$suffix") { Copy-Item -LiteralPath "$SrcDb$suffix" -Destination "$copyDb$suffix" -Force }
+            }
+            $after = @(Get-Item -LiteralPath $SrcDb, "$SrcDb-wal", "$SrcDb-shm" -ErrorAction SilentlyContinue |
+                    ForEach-Object { "$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" })
+            if (($before -join ';') -ne ($after -join ';')) {
+                throw "源库在复制期间发生了变化（$SrcDb）→ 快照不是同一时刻，拒绝出报告"
+            }
+            $r = Invoke-Sqlite -DbPath $copyDb -Mode 'vacuum' -Dest $DestDb
+            $copyNote = "源目录只读 ⇒ 先字节级复制再 VACUUM INTO（$why）"
+            foreach ($suffix in @('', '-wal', '-shm')) {
+                Remove-Item -LiteralPath "$copyDb$suffix" -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    if (-not $r -or -not $r.ok) { throw "VACUUM INTO 失败：$SrcDb → $DestDb（$($script:lastSqlError)）" }
     if (-not (Test-Path -LiteralPath $DestDb)) { throw "VACUUM INTO 没有产出文件：$DestDb" }
 
     $q = Invoke-Sqlite -DbPath $DestDb -Mode 'ro' -Tables $Tables
-    if (-not $q) { throw "无法校验快照：$DestDb" }
+    if (-not $q) { throw "无法校验快照：$DestDb（$($script:lastSqlError)）" }
     if ($q.integrity -ne 'ok') { throw "快照 integrity_check 不是 ok（$($q.integrity)）：$DestDb" }
     $tbl = [ordered]@{}
     foreach ($t in $Tables) { $tbl[$t] = $q.tables.$t }
@@ -477,6 +628,8 @@ function New-SqliteSnapshot {
         userVersion = [int64]$q.userVersion
         tables      = $tbl
         integrity   = [string]$q.integrity
+        # 快照怎么来的：默认空；源目录只读时会写"先复制再 VACUUM"的说明（可回查）
+        copyFallback = $copyNote
     }
 }
 
@@ -753,12 +906,21 @@ $flushed = $false
 # 每条一致性动作的应答原样留档：不再用"没抛异常"当成成功
 $rconLog = [ordered]@{}
 $manifestWritten = $false
+# ★ P0：下面这些容器在 try **之前**初始化 —— catch 里要写"失败 manifest"（status=failed），
+#   而失败可能发生在它们被填满之前。全部预先建好，失败路径就不会再抛第二个异常。
+$targets = New-Object System.Collections.Generic.List[object]
+$skipped = New-Object System.Collections.Generic.List[object]
+$worldDims = New-Object System.Collections.Generic.List[object]
+$gateFailures = New-Object System.Collections.Generic.List[string]
+$exclusions = @{}
+$requiredReady = $false
+$failureManifestWritten = $false
 $exitCode = 0
 
 # RCON 实现见 scripts/lib/rcon.ps1（dot-source 在上面）
 
 if ($Mode -eq 'Hot') {
-    $propsPath = Join-Path $root 'data\server\server.properties'
+    $propsPath = Join-Path $serverDir 'server.properties'
     if (Test-Path -LiteralPath $propsPath) {
         $kv = @{}
         foreach ($line in Get-Content -LiteralPath $propsPath) {
@@ -807,23 +969,80 @@ try {
     }
 
     # ── 收集组件 ────────────────────────────────────────────────────
-    $targets = New-Object System.Collections.Generic.List[object]
-    $skipped = New-Object System.Collections.Generic.List[object]
-    $exclusions = @{}
+    # $targets / $skipped / $exclusions 在 try 之前就初始化（见上方），这里只做追加。
 
-    foreach ($name in @('world', 'world_nether', 'world_the_end')) {
-        $p = Join-Path $root "server/$name"
-        if (Test-Path -LiteralPath $p) {
-            $targets.Add([pscustomobject]@{
-                    Leaf = $name; Kind = 'world'; Source = "server/$name"
-                    SourceAbs = (Resolve-Path -LiteralPath $p).Path
-                    Files = @(Get-FileList $p); Replace = @{}; DbTables = @{}
-                    Databases = [ordered]@{}
-                })
+    # ── 世界三维度：路径一律经 repo_paths 解析（★ P0）───────────────────
+    # 每个维度都留一条**可审计的记录**（解析到哪、进没进包、为什么没进），
+    # 这份记录最后写进 manifest.worldDimensions —— 光在屏幕上说"目录不存在"是不够的。
+    $worldDims = New-Object System.Collections.Generic.List[object]
+    foreach ($spec in $worldDimSpecs) {
+        $dimAbs = Get-RepoPath $spec.Logical -Root $root
+        $dimRel = Get-RepoRel $dimAbs
+        $dim = [ordered]@{
+            name        = $spec.Leaf
+            logicalName = $spec.Logical
+            path        = $dimRel
+            absolute    = $dimAbs
+            required    = [bool]$spec.Required
+            included    = $false
+            fileCount   = 0
+            reason      = $null
+        }
+        if (-not (Test-Path -LiteralPath $dimAbs)) {
+            $dim.reason = "目录不存在：$dimRel（该维度从未生成）"
         } else {
-            $skipped.Add([ordered]@{ name = $name; reason = "目录不存在：server/$name（该维度从未生成）" })
+            $dimFiles = @(Get-FileList $dimAbs)
+            if ($dimFiles.Count -eq 0) {
+                $dim.reason = "目录为空：$dimRel（没有任何可备份的文件）"
+            } else {
+                $dim.included = $true
+                $dim.fileCount = $dimFiles.Count
+                $targets.Add([pscustomobject]@{
+                        Leaf = $spec.Leaf; Kind = 'world'; Source = $dimRel
+                        SourceAbs = (Resolve-Path -LiteralPath $dimAbs).Path
+                        Files = $dimFiles; Replace = @{}; DbTables = @{}
+                        Databases = [ordered]@{}
+                    })
+            }
+        }
+        if (-not $dim.included) { $skipped.Add([ordered]@{ name = $spec.Leaf; reason = $dim.reason }) }
+        $worldDims.Add($dim)
+    }
+
+    # ── 硬闸门：主世界必须真的进包（★ P0，本任务的核心）────────────────
+    # 为什么是"硬"闸门：缺主世界的备份**没有任何恢复价值**（恢复出来是空服），
+    # 而 11/19、11/20 两份备份恰恰就是这样 —— components=[bots,server-config]，
+    # 三个世界全在 skipped 里，屏幕和日志却都写着"成功"。少备份可以，
+    # **把"少备份"报告成"成功"不可以**。
+    # 判据（全过才放行）：
+    #   ① 主世界 world 解析到、非空、且含 level.dat（防止把同名空壳当成存档）；
+    #   ② 磁盘上存在但解析为空的其它维度不许静默丢（不存在=从没生成，正常）。
+    $gateFailures = New-Object System.Collections.Generic.List[string]
+    $primaryDim = @($worldDims | Where-Object { $_.name -eq 'world' })[0]
+    if (-not $primaryDim.included) {
+        $gateFailures.Add("主世界未进包：$($primaryDim.path) —— $($primaryDim.reason)")
+    } else {
+        $primaryTarget = @($targets | Where-Object { $_.Leaf -eq 'world' })[0]
+        $hasLevelDat = @($primaryTarget.Files | Where-Object { $_.Rel -eq 'level.dat' }).Count -gt 0
+        if (-not $hasLevelDat) {
+            $gateFailures.Add("主世界缺少 level.dat：$($primaryDim.absolute) 不像一份存档（拒绝把同名目录当成 world 打包）")
         }
     }
+    # ★ 注意：这里必须直接遍历 List，不能写 @($worldDims) —— PowerShell 5.1 里
+    #   `foreach ($x in @(<List[T]>))` 会抛 "Argument types do not match"（数组子表达式
+    #   包住泛型 List 的枚举器，foreach 关键字吃不下）。实测过，别"顺手加个 @"。
+    foreach ($d in $worldDims) {
+        if ($d.required -or $d.included) { continue }
+        if ($d.reason -and $d.reason.StartsWith('目录不存在')) { continue }   # 该维度确实从未生成
+        $gateFailures.Add("维度 $($d.name) 存在却没进包：$($d.path) —— $($d.reason)")
+    }
+    if ($gateFailures.Count -gt 0) {
+        Write-Fail ("闸门拒绝：世界组件未就绪（{0} 项）—— 不产出备份，保留策略也不会执行" -f $gateFailures.Count)
+        foreach ($g in $gateFailures) { Write-Info "  · $g" }
+        throw ("备份闸门拒绝：世界组件未就绪 —— " + ($gateFailures -join '；'))
+    }
+    $requiredReady = $true
+    Write-Info ("世界维度：{0}" -f ((@($worldDims | ForEach-Object { "$($_.name)=$(if ($_.included) { "$($_.fileCount) 文件" } else { '未进包' })" })) -join '，'))
 
     # ── robots：单一真相 = mindcraft/bots（mindserver 的 cwd）─────────
     $botsDir = Join-Path $root 'mindcraft/bots'
@@ -895,7 +1114,7 @@ try {
 
 
     # ── plugins：配置与数据库（排除 jar）────────────────────────────
-    $pluginsDir = Join-Path $root 'server/plugins'
+    $pluginsDir = Join-Path $serverDir 'plugins'
     if (Test-Path -LiteralPath $pluginsDir) {
         $cpDb = Join-Path $pluginsDir 'CoreProtect/database.db'
         $replace = @{}
@@ -904,20 +1123,20 @@ try {
             $cpSnap = Join-Path $snapDir 'coreprotect.db'
             $cpMeta = New-SqliteSnapshot -SrcDb $cpDb -DestDb $cpSnap -Tables @()
             $cpMeta['path'] = 'plugins/CoreProtect/database.db'
-            $cpMeta['sourceDb'] = 'server/plugins/CoreProtect/database.db'
+            $cpMeta['sourceDb'] = "$serverRel/plugins/CoreProtect/database.db"
             $cpMeta['walIncluded'] = $false
             $replace['CoreProtect/database.db'] = $cpSnap
             $dbs['plugins/CoreProtect/database.db'] = $cpMeta
             Write-Info ("CoreProtect 快照：{0:N1} MB（VACUUM INTO）" -f ($cpMeta.bytes / 1MB))
         }
         $targets.Add([pscustomobject]@{
-                Leaf = 'plugins'; Kind = 'plugins'; Source = 'server/plugins'
+                Leaf = 'plugins'; Kind = 'plugins'; Source = "$serverRel/plugins"
                 SourceAbs = (Resolve-Path -LiteralPath $pluginsDir).Path
                 Files = @(Get-FileList $pluginsDir); Replace = $replace; DbTables = @{}
                 Databases = $dbs
             })
     } else {
-        $skipped.Add([ordered]@{ name = 'plugins'; reason = '目录不存在：server/plugins' })
+        $skipped.Add([ordered]@{ name = 'plugins'; reason = "目录不存在：$serverRel/plugins" })
     }
 
     # ── server-config：恢复出一台"能跑的服务器"必需的文件 ──────────
@@ -928,7 +1147,8 @@ try {
         'banned-ips.json', 'banned-players.json', 'usercache.json',
         'bukkit.yml', 'spigot.yml', 'commands.yml', 'help.yml', 'permissions.yml', 'version_history.json')
     foreach ($n in $serverCfgNames) {
-        $p = Join-Path $root "server/$n"
+        # 源：<repo>/data/server/<file>（经 repo_paths 解析）；包内：server-config/server/<file>（契约）
+        $p = Join-Path $serverDir $n
         if (-not (Test-Path -LiteralPath $p)) { continue }
         # ★ R6 #9（2026-11-10）：`-ExcludeSecrets` 原来是**整份丢掉** server.properties。
         #   后果：备份恢复出来的是另一台服（enable-rcon/online-mode/white-list/view-distance
@@ -941,33 +1161,41 @@ try {
                 if ($l -match '^\s*rcon\.password\s*=') { 'rcon.password=' } else { $l }
             }
             Set-Content -LiteralPath $redacted -Value $outLines -Encoding ASCII
-            $cfgFiles.Add((Get-FileEntry $redacted "server/$n"))
-            $cfgRedacted.Add([ordered]@{ path = "server/$n"; field = 'rcon.password'; reason = '-ExcludeSecrets：口令抹空后入包（其余设置全保留，保证可复现）' })
+            $cfgFiles.Add((Get-FileEntry $redacted "$configPkgRoot/$n"))
+            $cfgRedacted.Add([ordered]@{ path = "$configPkgRoot/$n"; field = 'rcon.password'; reason = '-ExcludeSecrets：口令抹空后入包（其余设置全保留，保证可复现）' })
             Write-Info 'server.properties：已脱敏入包（rcon.password 置空）'
             continue
         }
-        $cfgFiles.Add((Get-FileEntry $p "server/$n"))
+        $cfgFiles.Add((Get-FileEntry $p "$configPkgRoot/$n"))
     }
-    foreach ($sub in @('server/config', 'config')) {
-        $p = Join-Path $root $sub
+    # 源目录与包内前缀**分别**给出：仓库侧是 data/server/config 与 config/，
+    # 包内仍必须叫 server/config/... 与 config/...（zip_layout 契约，恢复侧按它剥一层）。
+    $cfgSources = @(
+        [ordered]@{ Abs = (Join-Path $serverDir 'config'); Prefix = "$configPkgRoot/config" }
+        [ordered]@{ Abs = (Join-Path $root 'config'); Prefix = 'config' }
+    )
+    foreach ($src in $cfgSources) {
+        $p = $src.Abs
         if (-not (Test-Path -LiteralPath $p)) { continue }
         $pFull = (Resolve-Path -LiteralPath $p).Path.TrimEnd('\', '/')
         foreach ($f in @(Get-ChildItem -LiteralPath $pFull -Recurse -File -Force -ErrorAction Stop)) {
-            $rel = $sub + '/' + $f.FullName.Substring($pFull.Length + 1).Replace('\', '/')
+            $rel = $src.Prefix + '/' + $f.FullName.Substring($pFull.Length + 1).Replace('\', '/')
             $cfgFiles.Add((Get-FileEntry $f.FullName $rel))
         }
     }
     if ($cfgFiles.Count -gt 0) {
         $targets.Add([pscustomobject]@{
-                # ★ 契约（R8 #3）：server-config 的 rel 是**相对仓库根**的路径
-                #   （上面 Get-FileEntry 传的是 "server/$n" / "server/config/..." / "config/..."），
+                # ★ 契约（R8 #3）：server-config 的 rel 是**包内路径**，不是仓库路径。
+                #   上面 Get-FileEntry 传的是 "$configPkgRoot/<file>" / "$configPkgRoot/config/..." / "config/..."，
                 #   于是包内条目是 server-config/server/server.properties、server-config/config/backup.json。
+                #   ★ P0 提醒：11-16 目录整理后，仓库侧的真实位置是 data/server/... —— 包内前缀
+                #   仍然必须叫 server/（恢复侧按它剥一层），所以这两者**故意**不同，别再"对齐"它们。
                 #   恢复侧必须剥掉第一段 server-config 才能落回 <drill>/server 与 <drill>/config；
                 #   不剥就落到 <drill>/server-config/...，而演练读的是 <drill>/server/server.properties ——
                 #   读到的会是它自己合成的最小配置。写入侧保持不变（不为了好解压而改名），
                 #   剥前缀的责任在恢复侧，兼容逻辑也只在那一处。
-                Leaf = 'server-config'; Kind = 'config'; Source = 'server/*.json|*.yml|*.properties + server/config + config'
-                SourceAbs = (Resolve-Path -LiteralPath (Join-Path $root 'data/server')).Path
+                Leaf = 'server-config'; Kind = 'config'; Source = "$serverRel/*.json|*.yml|*.properties + $serverRel/config + config"
+                SourceAbs = $serverDir
                 Files = $cfgFiles.ToArray(); Replace = @{}; DbTables = @{}
                 Databases = [ordered]@{}
             })
@@ -977,13 +1205,13 @@ try {
 
     # ── logs：只留最近 N 天 ─────────────────────────────────────────
     if ($LogDays -gt 0) {
-        $logsDir = Join-Path $root 'server/logs'
+        $logsDir = Join-Path $serverDir 'logs'
         if (Test-Path -LiteralPath $logsDir) {
             $cutoff = (Get-Date).AddDays(-$LogDays)
             $lf = @(Get-FileList $logsDir | Where-Object { $_.MTimeUtc -ge $cutoff.Ticks })
             if ($lf.Count -gt 0) {
                 $targets.Add([pscustomobject]@{
-                        Leaf = 'logs'; Kind = 'logs'; Source = "server/logs（最近 $LogDays 天）"
+                        Leaf = 'logs'; Kind = 'logs'; Source = "$serverRel/logs（最近 $LogDays 天）"
                         SourceAbs = (Resolve-Path -LiteralPath $logsDir).Path
                         Files = $lf; Replace = @{}; DbTables = @{}
                         Databases = [ordered]@{}
@@ -992,7 +1220,7 @@ try {
                 $skipped.Add([ordered]@{ name = 'logs'; reason = "最近 $LogDays 天没有日志" })
             }
         } else {
-            $skipped.Add([ordered]@{ name = 'logs'; reason = '目录不存在：server/logs' })
+            $skipped.Add([ordered]@{ name = 'logs'; reason = "目录不存在：$serverRel/logs" })
         }
     }
 
@@ -1148,13 +1376,24 @@ try {
 
     $manifest = [ordered]@{
         schemaVersion   = 3
+        # ★ P0：status 字段让"这份备份到底是不是有效备份"有一个字符串答案（旧备份没有这个字段）
+        status          = 'ok'
         createdAt       = (Get-Date).ToString('o')
         mode            = $Mode
         consistent      = $consistent
         note            = $note
         project         = $root
         partialName     = $partialName
+        # ★ P0：服务端运行目录解析到哪（以前世界路径写死 server/，与真实布局 data/server 不符）
+        serverRoot      = $serverDir
         components      = @($targets | ForEach-Object { $_.Leaf })
+        # ★ P0：三维度各自解析到的**绝对路径** + 是否进包。verify 与恢复都靠它，而不是靠猜。
+        worldDimensions = $worldDims.ToArray()
+        worldGate       = [ordered]@{
+            ok       = [bool]$requiredReady
+            required = @($worldDimSpecs | Where-Object { $_.Required } | ForEach-Object { $_.Leaf })
+            present  = @($worldDims | Where-Object { $_.included } | ForEach-Object { $_.name })
+        }
         sourceQuiescent = $true
         openDbHandles   = @($openDbHandles)
         rcon            = $(if ($rconLog.Count -gt 0) { $rconLog } else { $null })
@@ -1172,7 +1411,7 @@ try {
         }
         # ★ R6 #46：插件 jar 按约定不进备份（53MB 可重下），但**清单必须留**，
         #   否则恢复者不知道原来装了哪几个插件、什么版本 —— "恢复可重现"就不成立。
-        pluginJars      = @(Get-ChildItem (Join-Path $root 'server/plugins') -Filter '*.jar' -File -ErrorAction SilentlyContinue |
+        pluginJars      = @(Get-ChildItem (Join-Path $serverDir 'plugins') -Filter '*.jar' -File -ErrorAction SilentlyContinue |
             Sort-Object Name |
             ForEach-Object { [ordered]@{ name = $_.Name; bytes = $_.Length; sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash } })
         containsSecrets = (-not $ExcludeSecrets)
@@ -1210,10 +1449,44 @@ try {
     }
     $exitCode = 0
 } catch {
-    Write-Fail "备份失败：$($_.Exception.Message)"
+    # 先抓住错误文本：下面还要用它写失败 manifest（嵌套 try/catch 会让 $_ 指向新错误）
+    $failMessage = [string]$_.Exception.Message
+    Write-Fail "备份失败：$failMessage"
     if ($_.ScriptStackTrace) { Write-Info "位置：$($_.ScriptStackTrace)" }
+    # ★ P0：失败也要在磁盘上留一份 **status=failed 的 manifest**。
+    #   为什么：屏幕红字会滚走、计划任务的日志会轮转；而"这次到底备没备上世界"必须可回查。
+    #   该目录名仍以 .partial 结尾 ⇒ verify 第一条断言就判半成品，永远不会被当成有效备份；
+    #   保留策略也只认含 manifest 且非 .partial 的目录，不会把它算进 keep。
+    if (-not $manifestWritten -and (Test-Path -LiteralPath $partial)) {
+        try {
+            $failManifest = [ordered]@{
+                schemaVersion   = 3
+                status          = 'failed'
+                createdAt       = (Get-Date).ToString('o')
+                mode            = $Mode
+                consistent      = $false
+                note            = '失败：本次没有产出备份（目录名以 .partial 结尾，verify 会判为半成品）'
+                project         = $root
+                partialName     = $partialName
+                serverRoot      = $serverDir
+                failure         = [ordered]@{
+                    message = $failMessage
+                    gate    = $gateFailures.ToArray()
+                }
+                components      = @($targets | ForEach-Object { $_.Leaf })
+                worldDimensions = $worldDims.ToArray()
+                skipped         = $skipped.ToArray()
+            }
+            $failJson = $failManifest | ConvertTo-Json -Depth 10
+            [System.IO.File]::WriteAllText((Join-Path $partial 'manifest.json'), $failJson, (New-Object System.Text.UTF8Encoding($false)))
+            $failureManifestWritten = $true
+            Write-Info "已写入失败 manifest：$(Join-Path $partialName 'manifest.json')（status=failed）"
+        } catch {
+            Write-Warn2 "失败 manifest 也写不进去：$($_.Exception.Message)"
+        }
+    }
     if ($FromConfig) {
-        Write-BackupAutoLog -Root $root -Level 'ERROR' -Message "自动备份失败：$($_.Exception.Message)"
+        Write-BackupAutoLog -Root $root -Level 'ERROR' -Message "自动备份失败：$failMessage"
     }
     $exitCode = 1
 } finally {
@@ -1232,7 +1505,11 @@ try {
 
     if ($exitCode -ne 0) {
         if (Test-Path -LiteralPath $partial) {
-            if (-not $manifestWritten -and -not $KeepPartial) {
+            if ($failureManifestWritten) {
+                # 失败 manifest 是**证据**，不是垃圾：留着，并说清它是什么（.partial ⇒ verify 判半成品）
+                Write-Warn2 "已保留失败记录：$partial（含 status=failed 的 manifest.json；目录名以 .partial 结尾，不会被当成备份）"
+                Write-Info '  排查完可整目录删除；保留策略不统计、也不清理它。'
+            } elseif (-not $manifestWritten -and -not $KeepPartial) {
                 Remove-Item -LiteralPath $partial -Recurse -Force -ErrorAction SilentlyContinue
                 Write-Info "已清理半成品目录（$partialName）—— 失败不会留下会被误认为备份的目录"
             } else {
@@ -1255,7 +1532,11 @@ if ($exitCode -ne 0) { exit $exitCode }
 #     · 有任何一条失败 ⇒ 记 ERROR 到 backup-auto.log 并且**退出码非 0**（不假装成功）。
 $pruneFailed = 0
 $pruneDone = 0
-if ($Keep -gt 0) {
+# ★ P0：保留策略**必须**排在"全部必需组件就绪 + manifest 已写成功"之后。
+#   理由：prune 会真删旧备份目录。如果这次备份其实没产出来（闸门拒绝/压缩失败），
+#   却顺手删掉旧的 —— 用户就同时失去了旧备份和新备份，而屏幕上还写着"清理了 N 份"。
+#   三个条件缺一不可（$exitCode 已经保证失败在上一行 exit 走掉，这两条是二次保险）。
+if ($Keep -gt 0 -and $exitCode -eq 0 -and $manifestWritten -and $requiredReady) {
     $olds = @(Get-ChildItem $outFull -Directory -Filter 'world-*' |
             Where-Object { $_.Name -notlike '*.partial' -and (Test-Path (Join-Path $_.FullName 'manifest.json')) } |
             Sort-Object LastWriteTime -Descending |

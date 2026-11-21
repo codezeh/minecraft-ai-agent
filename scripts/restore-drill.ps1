@@ -9,8 +9,9 @@
       这个脚本把"能恢复"跑成一条可重复的命令：解压 → 起一台隔离服务端 → 15 条断言 → PASS/FAIL + 证据文件。
 
     安全边界（重要）：
-      · **绝不写 server/ 与 backups/**：所有产物都在 `<repo>/tmp/drill-<时间戳>/` 里，
-        骨架（server.jar / libraries / versions / cache）是从 server/ **只读复制**过去的；
+      · **绝不写 server/ 与 backups/**：所有产物都在 `data/tmp/drill-<时间戳>/` 里（经
+        scripts/lib/repo_paths.ps1 的 tmp 解析；t2 之前写的是 `<repo>/tmp/`，属 11-16 旧布局残留），
+        骨架（server.jar / libraries / versions / cache）是从 data/server **只读复制**过去的；
       · 隔离端口：Minecraft `25567`、RCON `25568`，与主服（25565 / 25575）互不干扰；
       · 演练用的 server.properties 由本脚本生成（独立世界目录、online-mode=false），不读也不改主服配置；
       · 结束时（含失败/异常路径）一定把 java 进程收掉，不会留下孤儿服占端口。
@@ -96,8 +97,29 @@ if (-not (Test-Path -LiteralPath $jarLib)) { throw "缺少服务端 jar 判据�
 $boardLib = Join-Path $PSScriptRoot 'lib/board_paths.ps1'
 if (-not (Test-Path -LiteralPath $boardLib)) { throw "缺少板库路径判据库：$boardLib" }
 . $boardLib
+# ★ t2（2026-11-20）：**恢复演练也必须走唯一布局真源**（scripts/lib/repo_paths.ps1）。
+#   以前骨架是按 `Join-Path $root "server/<sub>"` 复制的 —— 11-16 目录整理把运行目录搬到
+#   data/server/ 之后，那行指向不存在的 <repo>/server，于是 libraries/versions/cache
+#   **一个都没拷进演练目录**；而 paper 的 jar 没有这些根本起不来。
+#   结果就是演练会以"缺 libraries"这种**假原因**失败，看起来像"备份不可恢复"。
+#   这与 t1 修的是同一类缺陷（仓库布局只有一份真源，谁也不许自己拼）。
+$pathsLib = Join-Path $PSScriptRoot 'lib/repo_paths.ps1'
+if (-not (Test-Path -LiteralPath $pathsLib)) { throw "缺少路径布局库：$pathsLib" }
+. $pathsLib
+# repo_paths.ps1 是库、自带 Set-StrictMode -Version Latest；dot-source 会带进本脚本作用域，
+# 而本脚本要读可能不存在的 JSON/报告字段（严格模式下会抛）。就地关回去。
+Set-StrictMode -Off
+# ★ 服务端"在不在跑"的唯一判据（scripts/lib/server_proc.ps1）：演练前先证明服务端已停。
+$procLib = Join-Path $PSScriptRoot 'lib/server_proc.ps1'
+if (-not (Test-Path -LiteralPath $procLib)) { throw "缺少进程判据库：$procLib" }
+. $procLib
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$drillRoot = Join-Path $root "tmp/drill-$stamp"
+# 骨架源 = 真实服务端运行目录（只读复制，绝不写它）
+$realServerDir = Get-RepoPath 'server' -Root $root
+# 演练产物目录 = 布局里的 tmp（data/tmp），**不在**真实存档路径下
+$drillBaseDir = Get-RepoPath 'tmp' -Root $root
+if (-not (Test-Path -LiteralPath $drillBaseDir)) { New-Item -ItemType Directory -Force -Path $drillBaseDir | Out-Null }
+$drillRoot = Join-Path $drillBaseDir "drill-$stamp"
 $serverDir = Join-Path $drillRoot 'server'
 $rconPass = 'drill-' + [guid]::NewGuid().ToString('n').Substring(0, 12)
 
@@ -332,11 +354,50 @@ if (-not (Test-PortFree $RconPort)) { $problems += "端口 $RconPort 已被占�
 $d = Get-PSDrive -Name ([System.IO.Path]::GetPathRoot($root).TrimEnd(':')) -ErrorAction SilentlyContinue
 if ($d -and $d.Free -lt 2GB) { $problems += "磁盘剩余不足 2GB（当前 $([math]::Round($d.Free/1GB,1))GB）" }
 
+# ── ★ t2 三条安全前置：演练绝不许碰真存档，也绝不许在服务端运行时开工 ──────
+# ① 本项目服务端进程还在跑 ⇒ 拒绝（它正独占 data/server/world* 的 region/*.mca 与 session.lock）
+#   ★ 注意：CIM 读不到进程时**不能**说"0 个"（那就是假绿灯）。这里分开记，
+#     下面打印的结论会如实写成"进程判据不可用，只靠 session.lock"。
+$ownJava = @()
+$procCheckOk = $true
+$procCheckWhy = ''
+try {
+    $ownJava = @(Get-OwnServerJava -ProjectRoot $root)
+} catch {
+    $procCheckOk = $false
+    $procCheckWhy = $_.Exception.Message
+    $ownJava = @()
+}
+if ($ownJava.Count -gt 0) {
+    $pids = (($ownJava | ForEach-Object { [string]$_.ProcessId }) -join ',')
+    $problems += "本项目服务端仍在运行（PID $pids）：先关服（scripts/stop-panel.ps1）再演练 —— 否则隔离服会读到写了一半的存档"
+}
+# ② 存档 session.lock 被独占 ⇒ 同样拒绝（CIM 不可用时这是唯一可靠判据）
+foreach ($dimName in @('serverWorld', 'serverWorldNether', 'serverWorldEnd')) {
+    $dimDir = Get-RepoPath $dimName -Root $root
+    $lockPath = Join-Path $dimDir 'session.lock'
+    if (Test-FileExclusivelyHeld -Path $lockPath) {
+        $problems += "存档仍被占用（$lockPath 被独占）：服务端可能没退干净"
+    }
+}
+# ③ 演练目录必须落在隔离位置：不允许等于/位于真实服务端目录内（防"演练=覆盖真存档"）
+$drillFull = [System.IO.Path]::GetFullPath($drillRoot).TrimEnd('\', '/')
+$realFull = [System.IO.Path]::GetFullPath($realServerDir).TrimEnd('\', '/')
+if ($drillFull -eq $realFull -or $drillFull.StartsWith($realFull + '\') -or $drillFull.StartsWith($realFull + '/')) {
+    $problems += "演练目录解析进了真实服务端目录（$drillFull）：拒绝执行（会覆盖真存档）"
+}
+if (Test-Path -LiteralPath $drillRoot) {
+    $problems += "演练目录已存在（$drillRoot）：拒绝在旧产物上覆盖，换一个时间戳或先清理"
+}
+
 if ($problems.Count -gt 0) {
     Write-Host 'FAIL 前置条件不满足：' -ForegroundColor Red
     foreach ($p in $problems) { Write-Host "     · $p" -ForegroundColor Yellow }
     exit 1
 }
+
+$procNote = $(if ($procCheckOk) { '服务端 java 进程 0 个（Get-OwnServerJava）' } else { "进程判据不可用（CIM：$procCheckWhy）→ 只靠 session.lock 判据" })
+Write-Info ("安全前置：{0}；三维度 session.lock 均未被独占；演练目录 {1} 不在真存档目录 {2} 内" -f $procNote, $drillRoot, $realServerDir)
 
 Write-Step "演练备份：$resolved"
 Write-Info "演练目录：$drillRoot"
@@ -389,9 +450,12 @@ try {
             (Split-Path -Leaf $jar), $(if ($jarState.Kind -eq 'server.jar') { 'server.jar 优先' } else { "$($jarState.Kind)-*.jar 兼容回退" }))
     Copy-Item -LiteralPath $jar -Destination (Join-Path $serverDir 'server.jar') -Force
     foreach ($sub in @('libraries', 'versions', 'cache')) {
-        $src = Join-Path $root "server/$sub"
+        # ★ t2：源必须是真实运行目录（data/server），不是 <repo>/server（11-16 之后已不存在）
+        $src = Join-Path $realServerDir $sub
         if (Test-Path -LiteralPath $src) {
             Copy-Item -LiteralPath $src -Destination (Join-Path $serverDir $sub) -Recurse -Force
+        } else {
+            Write-Info ("骨架：$sub 不存在于 $realServerDir（跳过；若 jar 是 paperclip，起服会因缺依赖失败）")
         }
     }
     Set-Content -LiteralPath (Join-Path $serverDir 'eula.txt') -Value 'eula=true' -Encoding ASCII
