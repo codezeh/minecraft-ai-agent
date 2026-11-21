@@ -16,18 +16,31 @@
  * ═══════════════════════════════════════════════════════════════════════════
  * 状态机（**只有这五态**；新语义请放进 reason/detail，别再加第六态）
  *
- *        accept()               start()                succeed()
- *   (无) ─────────► accepted ──────────► running ───────────────► succeeded
- *                      │                   │
- *                      ├─ cancel() ────────┼─ fail(reason) ─────► failed   （reason 必须可读）
- *                      │                   └─ cancel(reason) ──► cancelled
+ *        accept()             start()             succeed()
+ *   (无) ─────────► accepted ─────────► running ──────────────► succeeded
+ *                      │                  │ ▲
+ *                      │                  │ └─ markExecuted()：动作**真的开始**了
+ *                      │                  │    （succeed() 的前置条件，不改状态）
+ *                      ├─ cancel() ───────┼─ fail(reason) ─────► failed   （reason 必须可读）
+ *                      │                  └─ cancel(reason) ───► cancelled
  *                      └──────────── 终态不可变（job_terminal）
  *
  *   · accepted  ——「已接单」：服务端已把指令投给 bot 通道，还没开始跑。
  *   · running   ——「执行中」：可带 `progress: {done,total,label}`（如「已采集 2/4（木头）」）。
- *   · succeeded ——「成功」：命令层的结构化结果 `ok:true`（或回复已返回且没报错，`settledBy:'reply'`）。
+ *   · succeeded ——「成功」：**只有真的执行过**才可能到达（`executed === true` 是 `succeed()` 的
+ *                  前置条件，`markExecuted()` 由动作层在动作真正启动时调用）。含义是
+ *                  「命令层给出了结构化结果 `ok:true`」或「动作正常返回、由命令层确认完成」。
+ *                  ⚠️ **不存在"回复已返回就算成功"**：那个以回复结算的 `reply` 取值在 t9 被
+ *                  删除（`settledBy` 只剩下面那几个），它正是"指令收到但从未执行、
+ *                  作业却显示成功"的来源。
  *   · failed    ——「失败」：**必须带 `reason`**（可读中文，如 `NO_PATH: 附近没有可安全到达的树`）。
  *   · cancelled ——「已取消」：面板 `job:stop` / 玩家 `!stop` / 被新指令打断。
+ *
+ * `settledBy`（谁把它推入终态的，面板据此区分"真做完"与"只回了一句话"）：
+ *   `action`（命令/动作层给的结构化结果，生产路径的正常值）/ `cancel` / `error` /
+ *   `unexecuted`（回合结束但没执行过）/ `action-missing`（执行过、动作已不在、没人报结果）/
+ *   `not-executed`（内部护栏：有人想把没执行过的作业记成功，被 `succeed()` 挡下并如实判失败）。
+ *   `command` 只是 `succeed()/fail()` 的默认参数，生产调用点都显式传值。
  *
  * 终态不可变：再迁移一律 `{ok:false, reason:'job_terminal'}`。重试**不是**把终态改回
  * running，而是 `retry()` 开一张新作业（`attempt+1` + 保留 `previousFailure`）。
@@ -286,8 +299,8 @@ export function createJobRegistry(opts = {}) {
      * 成功：**只有执行过**才允许（t9 的硬约束）。
      *
      * 这条前置条件放在状态机里、而不是放在调用方：`succeed()` 是"成功"的唯一入口，
-     * 只要它自己守着，`settledBy:'reply'` 那类"回复一返回就算成功"的写法就再也写不回来
-     * （真机 e2e 第 10 跑就是这么假的）。
+     * 只要它自己守着，"用回复结算成功"（t9 已删除的那个 `reply` 取值）那类写法就再也
+     * 写不回来（真机 e2e 第 10 跑就是这么假的）。
      */
     const succeed = (id, { detail = null, settledBy = 'command' } = {}) => {
         const job = typeof id === 'string' ? jobs.get(id) : null;
@@ -478,26 +491,35 @@ export function reportCommandOutcome(jobId, input = {}) {
 }
 
 /**
- * ★ t9：「收到了，但**从未执行**」——这是面板消息最常见的一种假成功来源。
+ * ★ t9/t13：「收到了，但**从未执行**」——这是面板消息最常见的一种假成功来源。
  *
  * 判据来自 `handleMessage` 的返回值 `used_command`（F-AI-205 的口径：被权限拒绝也算没命令）。
- * 代理层在一轮**真的结束之后**才调它，所以这里既不是猜测，也不是超时兜底。
+ * 代理层在一轮**真的结束之后**才调它（`mindserver_proxy._onTurnSettled`），所以这里既不是
+ * 猜测，也不是超时兜底。
+ *
+ * ★ t13：这条文案的**唯一家**就在本函数。t9 时它先是死代码、而代理层又内联了一份同样的
+ * 文案（两份必然漂），现在由 `_onTurnSettled` 直接调用它 —— 谁的判断谁负责：
+ *   · 代理层知道"这一轮结束了没有、动作还在不在跑"（那是它对 agent 的观察）；
+ *   · 本文件负责"没执行该怎么说、落成哪个 `settledBy`"（这是作业语义）。
+ *
+ * 为什么是 `settledBy:'unexecuted'` 而不是 `'not-executed'`：两者含义不同 ——
+ * `unexecuted` = 回合结束但没执行过（这里，**正常会发生的结局**）；
+ * `not-executed` = 有人想把没执行过的作业记成功、被 `succeed()` 挡下（**内部护栏**）。
+ * 混成一个值会让面板分不清"她没做"与"状态机拒绝了假成功"。
  *
  * @param {string|null} jobId
- * @param {{reply?:any}} [extra]
- * @returns {object|null}
+ * @param {{usedCommand?:boolean}} [extra] `handleMessage` 的返回值；true = 她调了命令但没进动作
+ * @returns {object|null} 迁移结果（没有作业 / 已终态 / 已执行过 ⇒ null，不插手）
  */
 export function reportNotExecuted(jobId, extra = {}) {
     if (typeof jobId !== 'string' || !jobId) return null;
     const job = panelJobs.get(jobId);
     if (!job || TERMINAL.has(job.state)) return null;
     if (job.executed === true) return null;      // 执行过：由动作层结算，这里不插手
-    const hint = typeof extra.reply === 'string' && extra.reply.trim()
-        ? `（她只回了：${text(extra.reply, 60)}）`
-        : '';
-    return panelJobs.fail(jobId, `这条指令没有执行：面板发出去了，但她没有调用对应命令${hint}`, {
-        settledBy: 'not-executed',
-    });
+    const reason = extra?.usedCommand === true
+        ? '这条指令没有真正执行：她调用了命令，但命令没有进入任何动作'
+        : '这条指令没有执行：面板发出去了，但她没有调用对应命令（可能被权限拒绝，或她只回了一句话）';
+    return panelJobs.fail(jobId, reason, { settledBy: 'unexecuted' });
 }
 
 /**

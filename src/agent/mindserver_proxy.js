@@ -14,7 +14,7 @@ import { since as traceSince, stats as traceStats, clear as traceClear, onPush a
 //   本文件是**唯一**写作业状态的地方之一（另一处是命令层的 reportCommandOutcome）——
 //   因为"面板下了一条指令"与"那条指令失败了"这两件事都只在这里/命令层看得见。
 import {
-    panelJobs, classifyPanelMessage, newJobId, reasonOfError,
+    panelJobs, classifyPanelMessage, newJobId, reasonOfError, reportNotExecuted,
 } from './library/panel_jobs.js';
 import { startLoopLagWatch, describeLoopLag } from '../utils/loop_lag.js';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -655,18 +655,23 @@ class MindServerProxy {
             });
             return;
         }
-        // ③：没执行过 ⇒ 显式失败（不是"成功"，也不是静默留在 accepted）
-        panelJobs.fail(jobId, usedCommand
-            ? '这条指令没有真正执行：她调用了命令，但命令没有进入任何动作'
-            : '这条指令没有执行：面板发出去了，但她没有调用对应命令（可能被权限拒绝，或她只回了一句话）',
-        { settledBy: 'unexecuted' });
+        // ③：没执行过 ⇒ 显式失败（不是"成功"，也不是静默留在 accepted）。
+        // ★ t13：这里原来内联了整段文案，而 `panel_jobs.reportNotExecuted()` 里也有一份
+        //   （t9 写了却没人调用 ⇒ 死代码 + 两份文案必然漂）。现在交给那一处：
+        //   代理层只负责"观察到什么"（回合结束了没 / 动作还在不在跑），
+        //   "没执行该怎么说、落成哪个 settledBy" 归作业语义（panel_jobs.js）。
+        reportNotExecuted(jobId, { usedCommand });
     }
 
     /**
      * 失败**必须落到状态里**（需求 3），而不是只进日志。
+     *
+     * ★ t13：类型收窄成 `'error'` —— 旧的 `'reply'` 选项随 t9 的"回复已返回不算成功"一起消失了，
+     *   留着它会让人以为还有一条"用回复结算"的路。所有调用点都传 `'error'`。
+     *
      * @param {string|null} jobId
      * @param {any} error
-     * @param {'error'|'reply'} settledBy
+     * @param {'error'} [settledBy]
      */
     _failJob(jobId, error, settledBy = 'error') {
         if (!jobId) return;
