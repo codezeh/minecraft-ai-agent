@@ -57,13 +57,29 @@ export async function startMockLLM({ rules = [], fallback = '嗯，我在。', o
             let payload = {};
             try { payload = JSON.parse(body || '{}'); } catch { payload = {}; }
             const messages = Array.isArray(payload.messages) ? payload.messages : [];
-            // 只看 user 消息（system 里塞着整份提示词/文档，容易误命中"砍木头"这类词）
-            const userText = messages
+            // ★★ 只认**最后一条** user 消息（第 2 轮复验踩到的真坑，2026-11-21）：
+            //   原来把**所有** user 消息拼起来去匹配规则，于是"记忆摘要"这类内部提示词
+            //   （里面带着整段历史对话，历史里就有「砍4块木头」）也被命中 ⇒ 每 3 秒一条
+            //   `!collectBlocks("木头", 4)` 被真的执行 ⇒ 木头被吃光、队列被塞满，
+            //   表现为「3a 要 4 拿 6」「4a 作业早已 failed」「4b 时红时绿」。
+            //   判据改成：**只有聊天回合**才可能命中 ——
+            //     ① 只取最后一条 user 消息（聊天回合里它就是玩家那句话）；
+            //     ② 排除摘要/记忆类提示词的标记词；
+            //     ③ 长度上限：聊天消息很短，内部提示词动辄上千字符。
+            const userMsgs = messages
                 .filter((m) => m && (m.role === 'user' || m.role === 'human'))
-                .map((m) => (typeof m.content === 'string' ? m.content : ''))
-                .join('\n');
+                .map((m) => (typeof m.content === 'string' ? m.content : ''));
+            const lastUser = userMsgs.length ? String(userMsgs[userMsgs.length - 1]) : '';
+            // 内部提示词（记忆摘要 / bot 决策）的标记词。只留**强特征**：
+            // 第 3 跑曾把 `summariz` 也当标记，结果把正常聊天回合一起排除了（"跟着我"没命中）。
+            const INTERNAL_MARKERS = /Old Memory:|Recent conversation:|TO_SUMMARIZE|Summarize your old memory|Decide by outputting/i;
+            // 聊天回合的提示词可能很长（含记忆/背包/文档），但**玩家那句话在末尾**。
+            // 所以只拿最后 400 字符去匹配规则，而不是拿整段（也避免历史里的旧句子被误命中）。
+            const tail = lastUser.slice(-400);
+            const isChatTurn = lastUser.length > 0 && !INTERNAL_MARKERS.test(lastUser);
+            const userText = isChatTurn ? tail : '';
             const { reply, matched } = pick(userText);
-            calls.push({ at: Date.now(), matched, userChars: userText.length, reply: reply.slice(0, 200) });
+            calls.push({ at: Date.now(), matched, userChars: userText.length, userLen: lastUser.length, reply: reply.slice(0, 200) });
             try { onCall?.({ matched, text: userText }); } catch { /* 观测回调不许影响服务 */ }
 
             const out = {
