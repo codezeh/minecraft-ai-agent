@@ -2,11 +2,17 @@
 /**
  * #68：任务板最小入口。
  * 只要求"能看到板、能取消/重试"；建单/编辑/共享数据不在本条范围内。
+ *
+ * ★ t5：顶部加了「一起过第一夜」卡（`components/FirstNightCard.vue`）。
+ *   它**不建单**：发的是已有的 `!do("first_night", "")`，由 `strat_first_night` 自己拆单；
+ *   卡片右上角显示的是**面板作业**（接单→执行中→结果 + 停止/重试），
+ *   下面的表格仍然是任务板本身（父单 + 六步子单）。
  */
 import { onMounted, onUnmounted } from 'vue'
 import { board, visibleJobs, openJobs, refreshBoard, cancelJob, retryJob, canCancel, canRetry, initBoard } from '../stores/board'
 import { store } from '../stores/agents'
 import { humanize } from '../api/humanize'
+import FirstNightCard from '../components/FirstNightCard.vue'
 
 const TONE: Record<string, string> = {
   pending: 'warn', ready: 'info', claimed: 'act', running: 'act',
@@ -46,6 +52,8 @@ onUnmounted(() => { board.watching = false })
 
     <div v-if="board.error" class="msg bad">{{ humanize(board.error) }}</div>
     <div v-if="board.notice" class="msg ok">{{ board.notice }}</div>
+
+    <FirstNightCard />
 
     <div class="table">
       <div class="thead">

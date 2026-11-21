@@ -5,6 +5,8 @@ import IdentityPanel from '../components/IdentityPanel.vue'
 import InventoryGrid from '../components/InventoryGrid.vue'
 import ChatStream from '../components/ChatStream.vue'
 import QuickCommands from '../components/QuickCommands.vue'
+// t5：首页一键玩法「和 AI 队友一起过第一夜」（接单→执行中→结果 + 停止/重试都在一张卡里）
+import FirstNightCard from '../components/FirstNightCard.vue'
 import { store } from '../stores/agents'
 import { reconnectNow } from '../api/socket'
 </script>
@@ -43,6 +45,7 @@ import { reconnectNow } from '../api/socket'
 
     <section class="center panel">
       <ChatStream />
+      <FirstNightCard />
       <QuickCommands />
     </section>
   </div>

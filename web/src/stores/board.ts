@@ -1,9 +1,21 @@
 import { reactive, computed } from 'vue'
-import { socket, request } from '../api/socket'
+import { socket, request, emitControl } from '../api/socket'
+import { humanizeControl } from '../api/humanize'
+// ★ t5：第一夜的**判据**全在纯逻辑叶子里（零依赖、有离线单测 web/scripts/first-night-core-unit.mjs）。
+//   这里只做"取数 + 状态搬运"，判据不在这里再写一遍（否则界面与单测必然漂）。
+import {
+  summarizeNight,
+  findNightParent,
+  FIRST_NIGHT_COMMAND as firstNightCommand,
+} from '../api/first-night-core'
 
 /**
  * #68：任务板最小入口（后端 board:* 早就有，前端一直零入口）。
  * 只做三件事：列单、取消、重试。不做建单/编辑/共享数据 —— 那些留给完整产品。
+ *
+ * ★ t5：文件末尾追加了「和 AI 队友一起过第一夜」那一段（`job:*` 作业状态 + 板上子单进度）。
+ *   它同样**不建单**：一键开局发的是**已有的** `!do("first_night", "")` 命令，
+ *   由后端的 `strat_first_night` 策略自己拆单 —— 前端不加任何新契约。
  *
  * 契约（board_server.js）：`board:list {scope:'all',openOnly,limit}` → `{ok,jobs}`；
  * `board:set-state {id,state}` → `{ok,job}`；面板连接（role=panel）允许改任意单。
@@ -24,6 +36,10 @@ export interface Job {
   interrupted?: any
   createdAt?: number
   updatedAt?: number
+  /** 子单指回父单（`strat_first_night` 用它把六步挂在一张父单下）。 */
+  parentId?: string | null
+  /** 这一步"为什么要做"（`board_store` 的 `why`，06 §4）。 */
+  why?: string | null
 }
 
 const TERMINAL = new Set(['done', 'failed', 'cancelled'])
@@ -172,5 +188,367 @@ export function initBoard() {
   socket.on('board:changed', () => {
     if (!board.watching) return
     scheduleRefresh()
+  })
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * t5：「和 AI 队友一起过第一夜」+ 面板作业状态（`job:*`）
+ *
+ * 为什么这一段放在 board.ts 而不是新开一个 store：
+ *   它读的是**同一批**单（任务板）+ 同一只 bot 的作业状态，跟 `board:*` 用同一套
+ *   `request` / 竞态守卫 / 防抖口径。新开一个 store 会造出"两份列表、两套刷新"，
+ *   正是本仓反复踩过的"库一套、socket 一套"。
+ *
+ * 两层数据（缺一不可，见 `api/first-night-core.ts` 的说明）：
+ *   ① `job:*`（t4）—— 接单 / 在跑 / 结果 + 停止 / 重试。**外壳**。
+ *   ② `board:list`   —— 父单 + 六步子单的真实状态、进度、失败原因。**内容**。
+ *      `!do("first_night","")` 只负责开单，动作是调度器跑的，所以进度只能从子单来。
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/** 面板作业（`job:list` / `job:changed` 的形状，白名单字段见 `panel_job_server.js`）。 */
+export interface PanelJob {
+  id: string
+  agent?: string | null
+  command?: string | null
+  message?: string | null
+  state: string
+  attempt?: number
+  retryOf?: string | null
+  previousFailure?: any
+  progress?: { done?: number | null; total?: number | null; label?: string | null } | null
+  reason?: string | null
+  detail?: string | null
+  settledBy?: string | null
+  createdAt?: number
+  updatedAt?: number
+  startedAt?: number | null
+  endedAt?: number | null
+}
+
+/** 第一夜卡片的状态：作业外壳 + 板上步骤（**只读**投影，不改任何后端契约）。 */
+export const night = reactive({
+  /** 这张卡盯着哪只 bot（切换 agent 时换）。 */
+  agent: '',
+  /** 该 bot 的作业（新在前；`job:changed` 推送会 upsert 进来）。 */
+  panelJobs: [] as PanelJob[],
+  /**
+   * 板上与第一夜相关的单（父单 + 子单 + 之前见过的子单）。
+   * ★ **只增不删**（同一次开局内）：`board:list` 是 `priority DESC, createdAt ASC` + LIMIT，
+   *   历史单多的时候"刚做完的子单"可能被挤出窗口；如果每次整表替换，进度就会**倒退**。
+   *   父单换了（新开一夜）才清空 —— 这样进度只可能往前走。
+   */
+  boardJobs: [] as Job[],
+  /** 当前盯着的父单 id（换了就重置 boardJobs）。 */
+  parentId: '',
+  loading: false,
+  /** 有请求在飞（按钮防连点）。 */
+  busy: false,
+  error: '',
+  notice: '',
+  /** 只有卡片在页面上时才跟着 `job:changed` 自动刷新。 */
+  watching: false,
+})
+
+/** 一键开局的按钮串（`!do` 的参数只认双引号；见 `commands/actions.js` 的 t53 注释）。 */
+export const FIRST_NIGHT_COMMAND = firstNightCommand
+
+/** 合成视图：组件只渲染它（所有判据在 `api/first-night-core.ts`，有离线单测）。 */
+export const nightView = computed(() => summarizeNight({
+  panelJobs: night.panelJobs,
+  boardJobs: night.boardJobs,
+}))
+
+let nightSeq = 0
+let nightTimer: ReturnType<typeof setTimeout> | null = null
+let nightDirty = false
+
+/**
+ * 防抖刷新（调度器跑单时 `board:changed` 很密）。
+ *
+ * `boardOnly` 的用途：子单变化只需要重读任务板。`job:list` 在服务端是**限流**的
+ * （60 次/60 秒，`panel_job_server.js` 的 RATE.list），跟着每一拍都去拉一次会被打回
+ * RATE_LIMITED —— 那时面板反而看不到作业状态。
+ */
+export function scheduleNightRefresh(delayMs = 600, boardOnly = false): void {
+  if (nightTimer) clearTimeout(nightTimer)
+  nightTimer = setTimeout(() => {
+    nightTimer = null
+    void (boardOnly ? refreshNightBoard() : refreshNight())
+  }, Math.max(0, delayMs))
+}
+
+/** 只重读任务板（子单进度/原因）；不发 `job:list`（省限流配额）。 */
+export async function refreshNightBoard(agentName?: string): Promise<void> {
+  const name = String(agentName ?? night.agent ?? '').trim()
+  if (!name) return
+  if (night.loading) { nightDirty = true; return }
+  const seq = ++nightSeq
+  night.loading = true
+  try {
+    const [openRes, allRes] = await Promise.all([
+      request<{ ok: boolean; jobs?: Job[]; reason?: string }>('board:list', { scope: 'all', openOnly: true, limit: 500 }),
+      request<{ ok: boolean; jobs?: Job[]; reason?: string }>('board:list', { scope: 'all', openOnly: false, limit: 500 }),
+    ])
+    if (seq !== nightSeq) return
+    const rows: Job[] = []
+    if (openRes?.ok && Array.isArray(openRes.jobs)) rows.push(...openRes.jobs)
+    if (allRes?.ok && Array.isArray(allRes.jobs)) rows.push(...allRes.jobs)
+    if (!openRes?.ok && !allRes?.ok) {
+      night.error = `任务板读不到：${openRes?.reason || allRes?.reason || '服务端没回原因'}`
+      return
+    }
+    ingestNightRows(rows)
+  } catch (e: any) {
+    if (seq !== nightSeq) return
+    night.error = '读取第一夜步骤失败：' + (e?.message || String(e))
+  } finally {
+    if (seq === nightSeq) night.loading = false
+    if (nightDirty && seq === nightSeq) { nightDirty = false; scheduleNightRefresh(0) }
+  }
+}
+
+/**
+ * 拉一次"作业 + 板上单"。
+ *
+ * 两个 list 都发（不是二选一）：
+ *   · `job:list` 的回答是作业外壳；
+ *   · `board:list` 用 `openOnly:true` 保证**没终结的子单不会被历史挤掉**（SQL 里过滤），
+ *     再用 `openOnly:false` 尽量把已完成的子单也拿到（拿不到就靠"只增不删"的记忆保住进度）。
+ * 任一个失败都**不吞**：把原因挂到 `night.error`，界面上说清"作业状态读不到"。
+ */
+export async function refreshNight(agentName?: string): Promise<void> {
+  const name = String(agentName ?? night.agent ?? '').trim()
+  if (!name) return
+  if (night.loading) { nightDirty = true; return }
+  const seq = ++nightSeq
+  night.loading = true
+  night.error = ''
+  try {
+    const [jobsRes, openRes, allRes] = await Promise.all([
+      request<{ ok: boolean; jobs?: PanelJob[]; code?: string; message?: string }>(
+        'job:list', name, { limit: 50 },
+      ),
+      request<{ ok: boolean; jobs?: Job[]; reason?: string }>(
+        'board:list', { scope: 'all', openOnly: true, limit: 500 },
+      ),
+      request<{ ok: boolean; jobs?: Job[]; reason?: string }>(
+        'board:list', { scope: 'all', openOnly: false, limit: 500 },
+      ),
+    ])
+    if (seq !== nightSeq) return // RACE-GUARD night：旧回执到达 ⇒ 丢弃（不覆盖新的）
+    const problems: string[] = []
+    if (jobsRes?.ok) {
+      night.panelJobs = Array.isArray(jobsRes.jobs) ? jobsRes.jobs : []
+    } else {
+      problems.push(`作业状态读不到：${jobsRes?.message || jobsRes?.code || '服务端没回原因'}`)
+    }
+    const rows: Job[] = []
+    if (openRes?.ok && Array.isArray(openRes.jobs)) rows.push(...openRes.jobs)
+    if (allRes?.ok && Array.isArray(allRes.jobs)) rows.push(...allRes.jobs)
+    if (!openRes?.ok && !allRes?.ok) {
+      problems.push(`任务板读不到：${openRes?.reason || allRes?.reason || '服务端没回原因'}`)
+    }
+    ingestNightRows(rows)
+    night.error = problems.join(' · ')
+  } catch (e: any) {
+    if (seq !== nightSeq) return
+    night.error = '读取第一夜状态失败：' + (e?.message || String(e))
+  } finally {
+    if (seq === nightSeq) night.loading = false
+    if (nightDirty && seq === nightSeq) {
+      nightDirty = false
+      scheduleNightRefresh(0)
+    }
+  }
+}
+
+/** 把一次 `board:list` 的结果并进 `night.boardJobs`（**父单换了才清空**，否则只增不删）。 */
+function ingestNightRows(rows: Job[]): void {
+  if (!rows.length) return
+  /** 只认这只 bot 的单（板上还有别的 bot 的、以及共享单）。 */
+  const mine = (j: Job) => !night.agent || !j.assignee || String(j.assignee) === night.agent
+  const parent = findNightParent(rows as any) as Job | null
+  const keepIds = new Set<string>()
+  if (parent?.id) {
+    if (night.parentId && night.parentId !== parent.id) {
+      // 换了新一夜：旧父单的子单不再属于"这一次"，清掉（否则进度会把两夜混起来）
+      night.boardJobs = []
+    }
+    night.parentId = parent.id
+    for (const j of rows) {
+      if (j.id === parent.id || String(j.parentId ?? '') === parent.id) keepIds.add(j.id)
+    }
+  } else if (night.parentId) {
+    // 板上一张第一夜父单都没读到时，不要顺手把已有视图清空（可能是窗口被历史挤掉了）
+    for (const j of night.boardJobs) keepIds.add(j.id)
+  } else {
+    // 还没有父单：只把这只 bot 自己的单收进来，**不要**把别人整张板灌进内存
+    for (const j of rows) if (mine(j)) keepIds.add(j.id)
+  }
+  const byId = new Map<string, Job>()
+  for (const j of night.boardJobs) byId.set(j.id, j)
+  for (const j of rows) {
+    if (keepIds.size && !keepIds.has(j.id)) continue
+    byId.set(j.id, { ...(byId.get(j.id) ?? {}), ...j })
+  }
+  night.boardJobs = Array.from(byId.values())
+}
+
+/** 面板作业推送：upsert 一条（`job:changed` 只有白名单字段，形状与 `job:list` 一致）。 */
+function upsertPanelJob(view: PanelJob): void {
+  if (!view?.id) return
+  if (night.agent && view.agent && String(view.agent) !== night.agent) return
+  const i = night.panelJobs.findIndex((j) => j.id === view.id)
+  if (i >= 0) night.panelJobs.splice(i, 1, { ...night.panelJobs[i], ...view })
+  else night.panelJobs = [view, ...night.panelJobs]
+}
+
+/**
+ * 一键开局：**只发一条已有命令**（`!do("first_night", "")`），不新建后端入口。
+ *
+ * 服务端对"有副作用的快捷指令"会在 ack 里带回 `jobId`（t4），这里把它当成"已接单"的
+ * 第一帧显示出来，随后 `job:changed` 推送会把执行/结果补齐 —— 玩家不用等轮询。
+ */
+export async function startFirstNight(agentName: string): Promise<boolean> {
+  const name = String(agentName || '').trim()
+  if (!name) { night.error = '没有选中的 bot'; return false }
+  if (night.busy) return false
+  night.busy = true
+  night.error = ''
+  night.notice = ''
+  night.agent = name
+  try {
+    const r = await emitControl('send-message', name, { from: '面板', message: FIRST_NIGHT_COMMAND })
+    if (!r.ok) {
+      night.error = humanizeControl(r.code, (r as any).message)
+      return false
+    }
+    const jobId = typeof (r as any).jobId === 'string' ? (r as any).jobId : ''
+    if (jobId) {
+      upsertPanelJob({
+        id: jobId,
+        agent: name,
+        command: '!do',
+        message: FIRST_NIGHT_COMMAND,
+        state: String((r as any).state || 'accepted'),
+        createdAt: Date.now(),
+      })
+      night.notice = '已接单：她开始按顺序准备第一夜了'
+    } else {
+      // 老服务端（没有 t4 的作业 ack）：仍然发了指令，但要说清"没有作业状态可跟"
+      night.notice = '指令已发出（这个 mindserver 没有作业状态，只能看任务板）'
+    }
+    night.watching = true
+    scheduleNightRefresh(300)
+    return true
+  } catch (e: any) {
+    night.error = '发送失败：' + (e?.message || String(e))
+    return false
+  } finally {
+    night.busy = false
+  }
+}
+
+/** 停止：`job:stop` → 作业立即 `cancelled`（服务端先落状态再打断，见 `_stopJob`）。 */
+export async function stopNightJob(): Promise<boolean> {
+  const job = nightView.value.job
+  const name = night.agent
+  if (!job?.id || !name) return false
+  if (night.busy) return false
+  night.busy = true
+  night.error = ''
+  night.notice = ''
+  try {
+    const r = await request<{ ok: boolean; state?: string; job?: PanelJob; code?: string; message?: string }>(
+      'job:stop', name, job.id,
+    )
+    if (!r?.ok) {
+      night.error = `停止没成功：${r?.message || humanizeControl(r?.code)}`
+      return false
+    }
+    if (r.job) upsertPanelJob(r.job)
+    else if (job.id) upsertPanelJob({ ...job, id: job.id, state: 'cancelled' })
+    night.notice = '已停止：这一单不会再继续（要接着做请点「重试」）'
+    scheduleNightRefresh(200)
+    return true
+  } catch (e: any) {
+    night.error = '停止失败：' + (e?.message || String(e))
+    return false
+  } finally {
+    night.busy = false
+  }
+}
+
+/**
+ * 重试：`job:retry` 开一张**新作业**（`attempt+1`，保留上次失败原因），不是把终态改回 running。
+ * 新作业会立刻回 `{jobId}`，界面上"第 N 次"和"上次为什么失败"都还在。
+ */
+export async function retryNightJob(): Promise<boolean> {
+  const job = nightView.value.job
+  const name = night.agent
+  if (!job?.id || !name) return false
+  if (night.busy) return false
+  night.busy = true
+  night.error = ''
+  night.notice = ''
+  try {
+    const r = await request<{ ok: boolean; jobId?: string; state?: string; job?: PanelJob; code?: string; message?: string }>(
+      'job:retry', name, job.id,
+    )
+    if (!r?.ok) {
+      night.error = `重试没成功：${r?.message || humanizeControl(r?.code)}`
+      return false
+    }
+    if (r.job) upsertPanelJob(r.job)
+    else if (r.jobId) {
+      upsertPanelJob({
+        id: String(r.jobId), agent: name, command: '!do', message: FIRST_NIGHT_COMMAND,
+        state: String(r.state || 'accepted'), createdAt: Date.now(), attempt: (job.attempt ?? 1) + 1,
+      })
+    }
+    night.notice = '已重试：这是新的一次（上一次的原因还留在下面）'
+    scheduleNightRefresh(300)
+    return true
+  } catch (e: any) {
+    night.error = '重试失败：' + (e?.message || String(e))
+    return false
+  } finally {
+    night.busy = false
+  }
+}
+
+/** 单张**子单**放回 ready（"缺工具补上了，这一步再做一次"；走已有 `board:set-state`）。 */
+export async function retryNightStep(j: Job): Promise<boolean> {
+  const ok = await retryJob(j)
+  if (ok) scheduleNightRefresh(200)
+  return ok
+}
+
+let nightInited = false
+/**
+ * 登记监听（幂等）。
+ *
+ * ★ 帧形状：服务端 `panel_job_server.js` 广播的是 **`job:changed(agentName, frame)`**（两个参数，
+ *   与 `bot-output` / `agent-event` 同口径），不是我一开始想当然的"一个对象"。
+ *   所以这里两个参数都收：`agentName` 用来过滤"别的 bot 的作业"，`frame` 才是白名单字段的作业快照。
+ */
+export function initNight(): void {
+  if (nightInited) return
+  nightInited = true
+  socket.on('job:changed', (agentName: string, frame?: PanelJob) => {
+    if (!night.watching) return
+    const view = (frame && typeof frame === 'object' ? frame : null) as PanelJob | null
+    if (!view || !view.id) return
+    if (night.agent && agentName && String(agentName) !== night.agent) return
+    upsertPanelJob(view)
+    scheduleNightRefresh()
+  })
+  /**
+   * ★ 子单的状态变化走的是 `board:changed`（调度器改单），**不是** `job:changed`
+   *   （那是"一条面板指令"的作业）。少了这一条，进度只会停在打开页面那一刻。
+   */
+  socket.on('board:changed', () => {
+    if (!night.watching) return
+    scheduleNightRefresh(600, true)   // 只重读板：`job:list` 有限流，别跟着每一拍打
   })
 }

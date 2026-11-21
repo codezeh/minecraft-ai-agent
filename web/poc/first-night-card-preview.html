@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>「一起过第一夜」卡片预览（真实组件 + 假数据）</title>
+<style>
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 13px/1.55 var(--mono); }
+  #app { padding: 12px; max-width: 820px; }
+  .poc-note { color: var(--fg-faint); font-size: 11px; margin: 0 0 8px; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<!--
+  t5 的**截图夹具**：只为了在离线环境里把 `components/FirstNightCard.vue` 的三种状态
+  渲染出来拍照（没有 mindserver、没有真 bot）。数据形状照抄
+  `panel_job_server.js` 的白名单字段 与 `board:list` 的真实返回（父单 + 六步子单）。
+  用法：?state=running|failed|stopped|done
+  跑法见 poc/first-night-preview.md（vite dev + playwright 截图）。
+-->
+<script type="module" src="./first-night-card-preview.ts"></script>
+</body>
+</html>
