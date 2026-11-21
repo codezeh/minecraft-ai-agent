@@ -391,6 +391,32 @@ const quiet = (fn) => async () => {
     check('★ ⑤-D 也不许出现默认 detail「执行完成」（那是假成功的标志）',
         !/^执行完成$/.test(String(unexec?.detail ?? '')), String(unexec?.detail));
 
+    // ── ⑤-D1 `used_command=true` 但**没进动作**（t14：这一支此前零断言保护）──
+    //   为什么必须单独立一条：t13 把这段文案收进 `panel_jobs.reportNotExecuted()` 时发现，
+    //   原实现**缺这一支** —— 直接接线会把「她调了命令、但命令没进任何动作」与
+    //   「她根本没调用命令」collapse 成同一句话，于是玩家看到的失败原因会指向错误的方向
+    //   （前者该查动作层/动作槽，后者该查权限或模型有没有听懂）。
+    //   所以本用例守的是**两句不同的话**，不是"能报失败就行"。
+    const agentD1 = makeAgent();
+    agentD1.respondFunc = () => Promise.resolve(true);      // true = 调了命令，但没进入任何动作
+    serverProxy.agent = agentD1;
+    frames.length = 0;
+    const usedNoActionJobId = newJobId(1730000000998);
+    serverProxy._onSendMessage({ message: '!collectBlocks("木头",4)', jobId: usedNoActionJobId });
+    await tick(); await tick();
+    const usedNoAction = panelJobs.get(usedNoActionJobId);
+    check('★ ⑤-D1 used_command=true 但没进动作 ⇒ failed + 另一句原因',
+        usedNoAction?.state === JOB_STATE.FAILED && usedNoAction.settledBy === 'unexecuted'
+        && /调用了命令，但命令没有进入任何动作/.test(String(usedNoAction.reason)),
+        `${usedNoAction?.state} / ${usedNoAction?.settledBy} / ${usedNoAction?.reason}`);
+    // ★ 回归防线本身：两种"没执行"必须**不是同一句话**（合并分支/共用文案 ⇒ 这里必红）
+    check('★ ⑤-D1 两种「没执行」的原因必须是**两句不同的话**（防 collapse 回归）',
+        typeof usedNoAction?.reason === 'string' && typeof unexec?.reason === 'string'
+        && usedNoAction.reason !== unexec.reason
+        && !/面板发出去了/.test(String(usedNoAction.reason))
+        && !/调用了命令，但命令没有进入任何动作/.test(String(unexec.reason)),
+        `true→${String(usedNoAction?.reason).slice(0, 40)} | false→${String(unexec?.reason).slice(0, 40)}`);
+
     // ── ⑤-D2 **执行了**、动作也报过结果 ⇒ succeeded（settledBy 来自动作层）──
     const agentD2 = makeAgent();
     agentD2.respondFunc = () => {
