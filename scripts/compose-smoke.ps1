@@ -101,6 +101,11 @@ param(
     [string]$ProjectName = '',
     [string]$SmokeId = '',
     [int]$ReadyTimeoutSec = 180,
+    # ★ t6（2026-11-20）：compose 的 project-directory（docker 那一侧看得懂的形态）。
+    #   默认空 = 保持原行为（按 compose 文件所在目录推断），所以不传时行为与以前完全一致。
+    #   需要时用：docker 在 WSL 里、而 Windows 路径对 WSL 侧的 docker 不可见 / 想显式钉住
+    #   构建上下文所在目录。Windows 形态（E:\…）会被自动翻成 /mnt/e/…（与 -f 同一套转换）。
+    [string]$DockerContextPath = '',
     [switch]$KeepOnFailure
 )
 
@@ -229,7 +234,7 @@ function Invoke-Capture {
 #   （那是最坏的一种：config 看着是副本、up 却是生产）。
 function Get-ComposeArgs {
     param([string[]]$Rest)
-    return (@('-p', $ProjectName) + $composeFileArgs + @($Rest))
+    return (@('-p', $ProjectName) + $composeProjectDirArgs + $composeFileArgs + @($Rest))
 }
 
 # Windows 路径 → WSL 路径（docker 在 WSL 里时，compose -f 必须给 /mnt/...）
@@ -679,6 +684,23 @@ $consoleUrl = $baseUrl + '/console?token=' + $token
 $composeFileArgs = @('-f', $ComposeFile, '-f', $ComposeSmokeFile)
 if ($dockerCmd[0] -eq 'wsl') {
     $composeFileArgs = @('-f', (Convert-ToWslPath $ComposeFile), '-f', (Convert-ToWslPath $ComposeSmokeFile))
+}
+
+# ★ t6：可选显式 project-directory（默认空 ⇒ 不出现这个参数，行为与以前逐字一致）。
+#   给了就必须是 docker 那一侧能解析的形态：wsl 时用同一套 Convert-ToWslPath 翻。
+$composeProjectDirArgs = @()
+if ($DockerContextPath) {
+    $ctx = $DockerContextPath
+    if ($dockerCmd[0] -eq 'wsl') { $ctx = Convert-ToWslPath $ctx }
+    # 存在性只在"Windows 侧看得见"的形态上检查：/mnt/… 这类 WSL 路径 Windows 侧 Test-Path 必假，
+    # 那不是错误（它正是给 docker 那一侧用的形态），不能在这里拦。
+    if ($DockerContextPath -notmatch '^/') {
+        if (-not (Test-Path -LiteralPath $DockerContextPath)) {
+            Stop-Smoke ('-DockerContextPath 指向的目录不存在：' + $DockerContextPath) '给一个真实存在的目录（通常就是 mindcraft/ 的绝对路径），或直接给 /mnt/<盘>/… 形态。'
+        }
+    }
+    $composeProjectDirArgs = @('--project-directory', $ctx)
+    Write-Info2 ('compose project-directory（显式指定）：' + $ctx)
 }
 
 # ★ OPS-01：副本目录必须在 `up` 之前建好 —— 宿主侧不存在时 docker 会自己建（root 所有、

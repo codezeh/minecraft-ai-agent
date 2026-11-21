@@ -48,12 +48,18 @@ const CHILD_DIR = 'mindcraft'
 const UI_ROOT = 'web/src'
 
 /**
- * 服务端**注册客户端事件**的两个文件（人工核对过：其余文件的 `.on(` 都是客户端侧监听）。
+ * 服务端**注册客户端事件**的文件（人工核对过：其余文件的 `.on(` 都是客户端侧监听）。
  * 若将来把事件注册挪进新文件，这里的 `otherRegistrars` 检查会把它报出来（见 extractProtocol）。
+ *
+ * ★ 2026-11-20（t4）：新增 `panel_job_server.js`（面板作业 `job:list/stop/retry/state`）。
+ *   加进这份口径而不是让它落进 `otherRegistrars` 的告警里 —— 作业的"停止/重试"是有副作用
+ *   的协议面，必须能被快照**枚举**，否则它就成了"锁看不见的私有渠道"。改动本清单
+ *   等于改抽取口径，下次 `--stamp` 后锁里的 `extraction.serverFiles` 会跟着变（这是有意的）。
  */
 const SERVER_FILES = [
   'mindcraft/src/mindcraft/mindserver.js',
   'mindcraft/src/agent/library/board_server.js',
+  'mindcraft/src/agent/library/panel_job_server.js',
 ]
 
 /** socket.io / 进程生命周期事件：不是「协议」，不进快照的比对口径。 */
@@ -74,6 +80,9 @@ const READONLY_EVENTS = [
   'board:list', 'board:get', 'board:get-checkpoint', 'board:claims',
   'board:shared-list', 'board:shared-get', 'board:shared-find-item',
   'team:list', 'team:chest-list',
+  // ★ t4：`job:list` 只读（拉一组作业状态）。`job:stop` / `job:retry` 相反 ——
+  //   会让 bot 停下/重跑，故意**不**放进来，于是它们自动落进"有副作用"清单，被人看一眼。
+  'job:list',
 ]
 
 // ────────────────────────────────────────────────────────────────────────
