@@ -206,6 +206,32 @@ const agentLogTail = () => {
     } catch { return '(读不到 agent.log)'; }
 };
 
+/** agent.log 当前字节数（0 = 读不到）。 */
+function logSize() {
+    try { return fs.statSync(agentLog).size; } catch { return 0; }
+}
+
+/**
+ * 读 agent.log 从 `offset` 开始的新增片段。
+ *
+ * 为什么用**字节偏移**而不是时间戳：时间戳要靠"取消时刻"这个字符串去比对，
+ * 时钟/缓冲/换行差异都会让它骗人；字节偏移是"取消发起之后新写进来的那些行"，
+ * 与时钟无关，也不会被同秒内的收尾行误伤。
+ */
+function logSince(offset) {
+    try {
+        const size = logSize();
+        if (size <= offset) return '';
+        const fd = fs.openSync(agentLog, 'r');
+        try {
+            const len = size - offset;
+            const buf = Buffer.alloc(len);
+            fs.readSync(fd, buf, 0, len, offset);
+            return buf.toString('utf8');
+        } finally { fs.closeSync(fd); }
+    } catch { return ''; }
+}
+
 /** 等服务端 `list` 里出现我们的 bot（=真的进服了）。 */
 async function waitInGame(name, timeoutMs) {
     const deadline = Date.now() + timeoutMs;
@@ -831,6 +857,8 @@ chk('步骤4 长任务真的在执行（面板 action.isIdle=false）', longBusy
 // 4a) 尝试取消：如实记录（已知缺陷：作业可能已终态）
 const listBeforeStop = await panelJobList(20);
 const jobBeforeStop = Array.isArray(listBeforeStop?.jobs) ? listBeforeStop.jobs.find((j) => j.id === longJob) : null;
+// ★ 4b 的判据要"只看取消之后新写进来的日志" ⇒ 在发 stop 之前先把 agent.log 的字节位置钉住。
+const cancelLogOffset = logSize();
 const stopAck = longJob ? await panelJobStop(longJob) : { ok: false, code: 'NO_JOB' };
 const longSeq = longJob ? stateSeq(longJob) : [];
 const cancelled = !!(stopAck.ok && (stopAck.state === 'cancelled' || longSeq.includes('cancelled')));
@@ -839,13 +867,64 @@ chk('步骤4a job:stop → 作业被取消（cancelled）', cancelled,
     + ` ack=${JSON.stringify({ ok: stopAck.ok, code: stopAck.code, state: stopAck.state })} 序列=${JSON.stringify(longSeq)}`
     + (cancelled ? '' : ' ⇒ 已知缺陷：作业在面板路径上被 respondFunc 立刻结算为 succeeded，stop 已太晚（见本段注释）'));
 
-// 4b) 取消后的游戏事实：12 秒内不再有新增采集
+// 4b) 取消之后她到底停没停手 —— **两条判据，一硬一软**
+//
+// 为什么拆成两条（t23，来自 captain 对 t22 那次 `8 → 9（增量 1）` 的现场核查）：
+//   只数背包增量有两个毛病：① 它分不清"她还在挖"和"取消前刚挖出的那块掉落物在 12 秒里被捡起"；
+//   ② 所以它既会偶发误红（落地中的掉落），又证明不了"停手"（真挖到了也可能正好凑成 0 增量）。
+//
+// ① **硬断言**：取消后不得产生任何**新的挖掘/收集动作**。
+//    判据来自 agent.log 的**新增片段**（字节偏移法，与时钟无关），任一出现即红：
+//      · `"type":"scaffold-dig"` —— 新的挖掘动作（她正在挖垫脚石/方块）
+//      · `"type":"step-into"`    —— 仍在驱动身体朝目标走（动作还在跑）
+//      · `"type":"progress"` 且 `count>0` —— 新拿到木头（真的又采到了）
+//      · `"type":"plan"/"plan3d"/"tree-judged"/"felling-plan"/"scan3d"` —— 采集循环又开了一轮
+//    允许出现的只有**取消收尾行**：`step-into ... INTERRUPTED`、`walk3d-failed`、
+//    `step-failed`、`progress count:0`、`walkTo ... 被取消`、`已记录失败点`。
+//    ★ 这条比"背包增量=0"更能证明停手，而且完全不受"落地中掉落物"干扰。
+// ② **弱断言**：背包增量 ≤ 1，且必须能说出这 1 个的来源。
+//    · 0 -> 完全停手（最强结论）；
+//    · 1 -> 只接受"取消前已挖出、仍在地上/半空中的掉落物在这一窗口里被自动拾取"，
+//           前提是 ① **必须为绿**（否则那 1 个就是新挖的，两条同时红）。
+//    不许放宽到 ≤2：2 个以上已经无法用"一块方块的掉落"解释。
 const beforeCancel = await inventoryCount(BOT, 'minecraft:oak_log');
 await sleep(12000);
 const afterCancel = await inventoryCount(BOT, 'minecraft:oak_log');
 const postGain = (afterCancel.count != null && beforeCancel.count != null) ? afterCancel.count - beforeCancel.count : null;
-chk('步骤4b 取消后 12 秒内不再产生新采集量（背包增量 = 0）', postGain === 0,
-    `取消瞬间 ${beforeCancel.count} → 12s 后 ${afterCancel.count}（增量 ${postGain}）`);
+
+// ── ① 硬断言：新增片段里没有新的挖掘/收集动作 ──
+const newLog = logSince(cancelLogOffset);
+const newLines = newLog.split('\n').filter((l) => l.trim().length > 0);
+const hitOf = (re) => newLines.filter((l) => re.test(l));
+const digHits = hitOf(/"type":"scaffold-dig"/);
+// ★ 注意：`step-into` 在**收尾**时也会出现一条（`{"type":"step-into",...,"ok":false,"code":"INTERRUPTED"}`，
+//   见 captain 贴的现场）。它属于"取消把这一步打断了"，不是新动作 ⇒ 只把 `ok":true` 的算新动作。
+const moveHits = hitOf(/"type":"step-into"[^}]*"ok":true/);
+const progHits = hitOf(/"type":"progress"\s*,\s*"count"\s*:\s*(?!0\b)\d+/);
+const planHits = hitOf(/"type":"(plan|plan3d|tree-judged|felling-plan|scan3d)"/);
+const newActions = [...digHits, ...moveHits, ...progHits, ...planHits];
+const tailOnly = newLines.filter((l) => !newActions.includes(l));
+
+chk('步骤4b① 取消后没有产生任何新的挖掘/收集动作（硬断言，判据=agent.log 新增片段）',
+    newActions.length === 0,
+    newActions.length === 0
+        ? `新增片段 ${newLines.length} 行，全部是取消收尾行（无 scaffold-dig / step-into / progress>0 / 新一轮 plan）`
+        : `发现 ${newActions.length} 行新动作：`
+          + ` scaffold-dig=${digHits.length}、step-into=${moveHits.length}、progress>0=${progHits.length}、plan=${planHits.length}`
+          + ` ⇒ 示例 ${JSON.stringify(newActions.slice(0, 2).map((l) => l.slice(0, 120)))}`);
+
+// ── ② 弱断言：背包增量 ≤ 1，且 1 必须能归因 ──
+const oneIsExplained = (postGain === 1 && newActions.length === 0);
+chk('步骤4b② 取消后 12 秒背包增量 ≤ 1（0=完全停手；1=取消前落地中的掉落被拾取）',
+    postGain != null && postGain <= 1,
+    `取消瞬间 ${beforeCancel.count} → 12s 后 ${afterCancel.count}（增量 ${postGain}）`
+    + (postGain === 0 ? '；来源：无新增（最强）'
+        : (oneIsExplained
+            ? '；来源：取消前已挖出、仍在落地中的掉落物被自动拾取（①为绿 ⇒ 不是新挖的）'
+            : `；来源无法归因（①未通过 ⇒ 这 ${postGain} 个可能是新挖的）`)));
+
+console.log(`  [4b 现场] 取消后新增日志 ${newLines.length} 行（收尾 ${tailOnly.length} / 新动作 ${newActions.length}）；`
+    + `progress 行=${JSON.stringify(hitOf(/"type":"progress"/).slice(0, 3).map((l) => l.trim().slice(-40)))}`);
 
 // ══════════════════════════════════════════════════════════════════
 // 8) 收尾：打印汇总（停服与备份校验由 scripts/e2e.ps1 接着做）
