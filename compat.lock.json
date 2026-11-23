@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-11-23T05:49:25Z",
+  "verifiedAt": "2026-11-23T08:18:41Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "4a5b3dc1d8363d9a7a8697574a205d1e50b0aa8b",
-    "short": "4a5b3dc",
+    "commit": "fdd0d8ede9441c25f65398fc9a0569aebe3270c3",
+    "short": "fdd0d8e",
     "branch": "main",
-    "subject": "test(e2e): 新增 idle 场景——空闲不自造板单的双向回归护栏",
+    "subject": "chore(compat): re-stamp 到 t21 之后的组合（parent 4a5b3dc + mindcraft d9be17f）",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -19,10 +19,10 @@
     "uiSourceFiles": 50
   },
   "mindcraft": {
-    "commit": "d9be17ff96b308193db6903c9b36d7f7083ace7b",
-    "short": "d9be17f",
+    "commit": "d85fbda3a7f8a3ac3dd2cf9f528bd9c4d73fac89",
+    "short": "d85fbda",
     "branch": "main",
-    "subject": "test(e2e): idle 场景驱动脚本（空闲不自造板单）",
+    "subject": "test(e2e): 4b 换成更强判据——取消后\"无新挖掘动作\"为硬断言，背包增量只许落地中掉落",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
