@@ -32,8 +32,17 @@
                模型回复走本地固定 stub（tools/fixtures/mock_llm.mjs，无 API key），
                所以这条测的是**游戏与任务行为**，不是模型这次答得怎么样。
                驱动脚本：mindcraft/tools/e2e_first_contact_live.mjs（步骤 1~4）+ 本脚本（步骤 5）。
-    all     —— claims / restart / chest 三个都跑（**不含 firstnight**：它要额外起 agent 进程、
-               跑冷备与三维度校验，耗时远长于其它三个；需要时显式 `-Scenario firstnight`）
+    idle    —— **空闲不自造板单**（驱动的体验修复：挂机时她不再自己按"缺什么"造板单去挖矿）。
+               起真 agent 后**不派任何指令**，各观察 60 秒，**双向断言**：
+                 · 默认（MC_IDLE_SELF_JOBS 未设）→ 板上 0 张、自造 0 张、agent.log 里
+                   `executing code` 0 次；
+                 · 对照（MC_IDLE_SELF_JOBS=1）→ 自造 ≥1 张且 `executing code` > 0。
+               只验前者会让"调度器被改死、什么都不发生"也变绿，所以两半缺一不可。
+               判据来源：板库 SQLite `jobs` 表快照 + agent.log 计数。
+               驱动脚本：mindcraft/tools/e2e_idle_guard.mjs。
+    all     —— claims / restart / chest / idle 四个都跑。
+               **不含 firstnight**：它要额外起 agent、跑冷备与三维度校验（耗时远长于其它四个，
+               且会产出备份产物），需要时显式 `-Scenario firstnight`。
 
 .PARAMETER KeepRun
     保留运行目录（默认跑完删除，只在排查时用）。
@@ -60,7 +69,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('claims', 'restart', 'chest', 'firstnight', 'all')]
+    [ValidateSet('claims', 'restart', 'chest', 'firstnight', 'idle', 'all')]
     [string]$Scenario = 'restart',
     [switch]$KeepRun,
     [switch]$SkipReset,
@@ -769,6 +778,84 @@ function Test-FirstNightManifestWorlds {
 }
 
 # ══════════════════════════════════════════════════════════════════
+# 场景：idle（空闲不自造板单）
+#
+# 用户真机反馈的体验缺陷：挂机时队友自己按"缺什么"造板单，还真的跑去挖矿，
+# 占住 action 槽 ⇒ 玩家下发的指令要排队。t19 给它加了开关（默认关闭）。
+# 本场景就是那条修复的**长期护栏** —— 单测只能证明纯函数，这条证明
+# "真 agent + 真调度器 + 真板库" 这一整条链。
+#
+# 断言**双向**（缺一不可，理由见 help 里的说明）：
+#   · 默认（MC_IDLE_SELF_JOBS 未设）：空闲 60 秒 → 板上 0 张、自造 0 张、executing code 0 次；
+#   · 对照（MC_IDLE_SELF_JOBS=1）：同样 60 秒 → 自造 ≥1 张、executing code > 0。
+#
+# 隔离：运行目录 data/tmp/e2e/idle（模板世界副本），端口 25566/25576/18093；
+#       MC_BOTS_ROOT / MC_WORLD_DIR 都指向运行目录 —— 不碰 data/server 的真存档。
+# ══════════════════════════════════════════════════════════════════
+function Invoke-IdleScenario {
+    param([string]$RunDir, [string]$Java)
+
+    $liveScript = Join-Path $MindDir 'tools/e2e_idle_guard.mjs'
+    if (-not (Test-Path -LiteralPath $liveScript)) { Stop-E2E "找不到 $liveScript" 'mindcraft 仓库不完整（tools/ 被裁剪？）。' }
+
+    $env:MC_BOTS_ROOT    = Join-Path $RunDir 'bots'
+    $env:MC_WORLD_DIR    = Join-Path $RunDir 'world'
+    $env:MC_PORT         = $MC_PORT
+    $env:MINDSERVER_PORT = $MS_PORT
+    # ★ 外层 shell 若设过这个开关，会污染"默认"模式 ⇒ 先清掉（探针内部再按模式显式设/删）。
+    #   不清的话，"默认应当是 0 张"这条断言会被用户环境里的遗留变量变成假红/假绿。
+    Remove-Item Env:\MC_IDLE_SELF_JOBS -ErrorAction SilentlyContinue
+
+    $server = Start-TestServer -RunDir $RunDir -Java $Java
+    try {
+        if (-not (Wait-ServerReady -Log $server.Log -TimeoutSec $BootTimeoutSec)) {
+            Stop-E2E '起服超时（idle）' "看 $($server.Log)（端口被占 / jar 依赖缺失）"
+        }
+        if (-not (Test-RconReady)) { Stop-E2E 'RCON 未就绪（idle）' '检查 server.properties 的 enable-rcon / rcon.password。' }
+        Add-Result 'idle：起服就绪（Done ( + RCON 可用）' $true "日志 $($server.Log)"
+
+        # 场地静默：不静默的话她会被怪打死 ⇒ "空闲"变成"死亡→重生→捡东西"，观察不干净
+        # （firstnight 已经踩过同一个坑：模板服是 difficulty=normal + spawn-monsters=true）。
+        Invoke-Rcon -Command 'difficulty peaceful' | Out-Null
+        Invoke-Rcon -Command 'gamerule doMobSpawning false' | Out-Null
+        Invoke-Rcon -Command 'gamerule doDaylightCycle false' | Out-Null
+        Invoke-Rcon -Command 'time set day' | Out-Null
+        Invoke-Rcon -Command 'kill @e[type=!player]' -AllowFail | Out-Null
+        $diffIdle = (Invoke-Rcon -Command 'difficulty' -AllowFail).Output
+        Add-Result 'idle：场地已静默（peaceful + 关刷怪 + 白天）' ($diffIdle -match 'peaceful') `
+            ("difficulty=" + ($diffIdle -replace '\s+', ' ').Trim())
+
+        # 隔离断言：运行目录不在 data/server 下（"不碰真存档"是可判定的，不是口号）
+        Add-Result 'idle：运行目录与真存档隔离（不在 data/server 下）' `
+            (-not $RunDir.StartsWith($ServerDir, [StringComparison]::OrdinalIgnoreCase)) `
+            "runDir=$RunDir 真存档=$ServerDir"
+
+        Invoke-LiveScript -Script $liveScript -LogName 'scenario-idle.log' -RunDir $RunDir `
+            -Title 'idle 空闲 60 秒（默认 0 自造 / 对照 自造>0，双向断言）' `
+            -ExtraArgs @('--run-dir', $RunDir, '--observe-ms', '60000', '--modes', 'off,on')
+    }
+    finally {
+        $stoppedIdle = Stop-TestServer -Server $server
+        Add-Result 'idle：停服（优雅退出）' $stoppedIdle 'RCON stop → java 退出'
+        Remove-Item Env:\MC_IDLE_SELF_JOBS -ErrorAction SilentlyContinue
+    }
+
+    # 失败时把现场路径明确打出来（与 firstnight 同一口径）
+    $idleFail = @($script:Results | Where-Object { $_.Scenario -eq 'idle' -and -not $_.Pass }).Count
+    if ($idleFail -gt 0) {
+        Write-Host ("  INFO  idle 有 {0} 条失败，现场：" -f $idleFail) -ForegroundColor Yellow
+        foreach ($p in @(
+            (Join-Path $RunDir 'scenario-idle.log'),
+            (Join-Path $RunDir 'agent-idle-off.log'),
+            (Join-Path $RunDir 'agent-idle-off.log.err'),
+            (Join-Path $RunDir 'agent-idle-on.log'),
+            (Join-Path $RunDir 'agent-idle-on.log.err'),
+            (Join-Path $RunDir 'server.log')
+        )) { Write-Host ("        " + $p) -ForegroundColor DarkGray }
+    }
+}
+
+# ══════════════════════════════════════════════════════════════════
 # 主流程
 # ══════════════════════════════════════════════════════════════════
 Write-Host ''
@@ -852,7 +939,10 @@ $Java = Resolve-Java
 Write-Host "  JDK       : $Java"
 
 $env:RCON_PORT = $RCON_PORT
-$scenarios = if ($Scenario -eq 'all') { @('claims', 'restart', 'chest') } else { @($Scenario) }
+# ★ t21：`all` 纳入 `idle`（约 4 分钟：起服 + 两个 60 秒观察窗），理由：它守的是一条
+#   **用户可见的行为**（挂机时她不再自己跑去挖矿），而单测只覆盖纯函数；成本与 chest 同量级。
+#   仍**不含 firstnight**（要额外起 agent、跑冷备与三维度校验，且会产出备份产物，明显更重）。
+$scenarios = if ($Scenario -eq 'all') { @('claims', 'restart', 'chest', 'idle') } else { @($Scenario) }
 
 try {
     foreach ($sc in $scenarios) {
@@ -896,6 +986,10 @@ try {
         elseif ($sc -eq 'firstnight') {
             # t7 真机回归：入服 / 跟随 / 采集核对背包 / 取消 / 停服 + 冷备三维度校验
             Invoke-FirstNightScenario -RunDir $runDir -Java $Java
+        }
+        elseif ($sc -eq 'idle') {
+            # t21：空闲不自造板单 —— 双向断言（默认 0 自造 / 对照 自造>0）
+            Invoke-IdleScenario -RunDir $runDir -Java $Java
         }
         else {
             # chest：两段起服 —— 第一段做守恒+反证，第二段验证跨重启不丢
