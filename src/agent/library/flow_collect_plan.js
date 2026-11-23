@@ -79,8 +79,24 @@ export function planCollect(bot, opts = {}) {
     let planned = 0;
     let cleared = 0;      // 清掉了多少处挡路方块（给上层看"是不是在清藤蔓"）
 
+    /**
+     * ★★★ t22（2026-11-23，用户实测的「要 4 拿 5」）：**挖取格数必须按 want 截断**。
+     *
+     * 缺陷原貌：`maxTargets` 只限制**树的数量**，不限制**格子数**。一棵 5 格的树在
+     * `want=4` 时会被整棵规划出来（5 个 digBlock）⇒ 砍完就多 1 个；历史上
+     * `want=4` 遇到 4 棵大树时更夸张（脚本注释记过「要 4 拿 16」）。
+     * 真机表现为间歇性：取决于那棵树多高 —— 所以必须在这里按 `want` 硬截断，
+     * 而不是靠"树恰好只有 N 格"碰运气。
+     *
+     * 为什么截在**格子**这一层而不是只截树：一棵树砍一半是正常的（用户要 4 块木头，
+     * 不必砍完整棵树），而"多砍一格"就是多拿一个 —— 单位就是格。
+     * `maxTargets` 保留为**额外的**上限（防止 want 很大时一次规划太多树），不是主判据。
+     */
+    const wantBudget = Math.max(1, Math.floor(Number(want) || 1));
+    const cellCap = Math.min(wantBudget, Math.max(1, Math.floor(Number(maxTargets) || 1)));
+
     for (const tree of plan.trees) {
-        if (planned >= maxTargets) break;
+        if (planned >= cellCap) break;
 
         // ---- 整树感知（用户设计：确定一根木头后扫整棵树，判断是不是自然树）----
         //
@@ -147,6 +163,9 @@ export function planCollect(bot, opts = {}) {
         const group = planned + 1;
 
         for (const pos of cells) {
+            // ★ t22：**按 want 截断**（`cells` 是整棵树的全部木头，want 只要 4 格就不要砍第 5 格）。
+            //   放在循环体最前面：连"找站位/清藤蔓"都不该为超出预算的格子做。
+            if (planned >= cellCap) break;
             // 当前位置够得着就不走；够不着才为这一格找站位
             const reachable = standPos
                 // rule:R3-01 挖方块实际可到 6.10 格，客户端侧取 5.1 保守值
@@ -220,7 +239,7 @@ export function planCollect(bot, opts = {}) {
             ],
         });
 
-        if (planned >= maxTargets) break;
+        if (planned >= cellCap) break;
     }
 
 
@@ -247,7 +266,41 @@ export function planCollect(bot, opts = {}) {
  * 拼错原子名会静默失败，显式表在启动时就能发现漏了。
  */
 export function makeHandlers(ctx = {}) {
-    const { countFn = () => 0, baseCount, onEvent = () => { }, mapDir = null } = ctx;
+    const { countFn = () => 0, baseCount, want, enoughBase, onEvent = () => { }, mapDir = null } = ctx;
+
+    /**
+     * ★★★ t22（2026-11-23）：**达到 want 就立刻停手**——执行链里断，而不是事后改数字。
+     *
+     * 为什么规划层截断（`cellCap`）还不够：一层截断只保证"规划不要多砍"，
+     * 但**一次动作可能产出多个**：
+     *   · 掉落物拴在一起（`collectDrops` 一次把附近 3 个木头全吸进来）；
+     *   · 将来若某方块一次破坏掉多个（mod / 大原木）；
+     *   · 上一轮遗留在地上的掉落物被这一轮顺手捡了。
+     * 这些**物理上无法在"挖之前"避免**，只能在**下一次动作开始前**看总数并停手。
+     *
+     * 判据与规划层**同一个真相**：同一个 `countFn`（= flow_collect 的 countAll）+ 同一个 `want`。
+     * 两层不是"两套判据"，而是"同一条判据的两个执行点"
+     * —— 规划层减少不必要的步骤，执行层保证必然多产时也不再继续。
+     *
+     * 返回值用 `ok`（不是 fail）：这**不是失败**，是"任务已经够了"。step_runner 收到 ok 会
+     * 正常走下一步；调用方从 `data.enough` 能看出"这一步没做，因为已经够了"。
+     *
+     * ★ `enoughBase` 与 `baseCount` 是**两件事，故意分开**：
+     *   · `baseCount` 是**传给 collectDrops** 的任务级基准（它那条路有自己的历史坑：
+     *     传任务级基准会让第 2 次以后的捡拾永远判成功 —— 见本文件 collectDrops 的注释）；
+     *   · `enoughBase` 只给本文件的 `reached()` 用（"这一轮从多少开始算"）。
+     * 合成一个参数就会把那条历史 bug 带回来，所以宁可多一个名字。
+     */
+    const reached = () => Number.isFinite(want)
+        && want > 0
+        && Number.isFinite(enoughBase)
+        && countFn() - enoughBase >= want;
+    /** 已经够了 ⇒ 挡掉这一次物理动作（返回 ok + 标记，不制造假失败）。 */
+    const skipBecauseEnough = (atom) => {
+        onEvent({ type: 'skip-enough', atom, count: countFn() - (Number.isFinite(enoughBase) ? enoughBase : 0), want });
+        return ok({ enough: true, skippedAtom: atom });
+    };
+
     return {
         // 接近目标方块。
         //
@@ -302,8 +355,15 @@ export function makeHandlers(ctx = {}) {
             return (await withNav(bot, () => moveTo(bot, args.target, opts)))
                 ?? fail('BLOCKED', '导航被别的任务占用（moveTo 这一步没做成）', { retryable: true });
         },
-        digBlock: (bot, args) => Promise.resolve(digBlock(bot, args.target)),
+        digBlock: (bot, args) => {
+            // ★ t22：已经够了就别再挖（多挖一格 = 多拿一个，面板会看到 5/4）
+            if (reached()) return Promise.resolve(skipBecauseEnough('digBlock'));
+            return Promise.resolve(digBlock(bot, args.target));
+        },
         collectDrops: (bot, args) => {
+            // ★ t22：已经够了就别再捡（一次捡拾会吸走附近所有同类掉落物 ⇒ 这是"要 4 拿 5"
+            //   最典型的物理来源；规划层再准也拦不住它）
+            if (reached()) return Promise.resolve(skipBecauseEnough('collectDrops'));
             const opts = { countFn, onStep: onEvent };
             // 只有调用方显式给了 baseCount 才传：否则让原子自己快照"本次调用前"的数量。
             // 传任务级基准会导致捡过 1 个之后，后续全部判成功而不再真捡（实测 bug）。

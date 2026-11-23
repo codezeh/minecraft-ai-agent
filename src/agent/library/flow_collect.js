@@ -187,10 +187,23 @@ export async function collect(bot, name, want, opts = {}) {
             const handlers = makeHandlers({
                 countFn: countAll,
                 // 不传 baseCount：让 collectDrops 每次调用自己快照，
-                // 否则"任务开始时"的基准会让第 2 次以后的捡拾永远判成功（实测 bug）
+                // 否则"任务开始时"的基准会让第 2 次以后的捡拾永远判成功（实测 bug）。
                 onEvent,
                 // 传了 mapDir，接近动作才会走 3D 链路（见 makeHandlers 里的说明）
                 mapDir,
+                // ★★★ t22：把**本轮的 want 与本轮起点的基准**交给执行层，
+                //   让它能在"已经够了"时立刻停手（多挖一格 = 多拿一个）。
+                //   `want` 用本轮剩余量口径（和 planCollect 同一个数字），
+                //   基准就是本轮开始前的 `before` —— 与规划层同一条判据的两个执行点，
+                //   不是第二套真相（同一个 countAll、同一个 want）。
+                //   ★ 注意：这里用 `before` 而不是任务级 `startCount`：
+                //     `baseCount` 在 collectDrops 里有"任务级基准会让第 2 次起永远判成功"
+                //     的历史坑；那些历史坑指的是**传给 collectDrops 的 baseCount**。
+                //     本参数只被我们的 reached() 用，不会传给 collectDrops（见 makeHandlers）。
+                want: want - (before - startCount),
+                // ★ t22：`enoughBase`（**不是** `baseCount`）—— 只给执行层的"够了就停"用，
+                //   绝不能被转给 collectDrops（那条参数有它自己的历史坑，见 makeHandlers 的注释）。
+                enoughBase: before,
             });
 
             const run = await runSteps(bot, plan.data.steps, {
@@ -225,8 +238,27 @@ export async function collect(bot, name, want, opts = {}) {
         }
 
         const collected = countAll() - startCount;
+        // ★★★ t22（requirements 3）：**无法避免的超量必须显式说出去**，不许静默按 want 报。
+        //
+        // 什么时候还会超：执行层已经"够了就停"，但仍有两类物理必然多产 ——
+        //   · 一次破坏产出多个（mod / 大原木）；
+        //   · 掉落物拴在一起被一次性吸走（collectDrops 扫到附近同类）。
+        // 这种时候 `count` 如实报**实际**数量（不截断成 want），并额外带 `overBy` /
+        // `requested`，同时发 `over-collect` 事件 + 一行 warn —— 面板与上游都能看出
+        // "实际拿了 5、她要的是 4"。**绝不把它改写成 4**（那正是本轮全程在治的"说假话"）。
+        const overBy = collected - want;
+        if (overBy > 0) {
+            console.warn(`[collect] 超量：请求 ${want}，实际 ${collected}（多 ${overBy}）—— 物理上无法避免，已如实上报`);
+            onEvent({ type: 'over-collect', count: collected, want, overBy });
+        }
         if (collected >= want) {
-            return ok({ count: collected, costMs: Date.now() - start, rounds });
+            return ok({
+                count: collected,
+                costMs: Date.now() - start,
+                rounds,
+                // 只在真的超了的时候带这两个字段（正常情形不塞噪音）
+                ...(overBy > 0 ? { requested: want, overBy } : {}),
+            });
         }
         const reason = noMoreTargets
             ? `${String(noMoreTargets).replace(/（已拿 \d+\/\d+）/, '')}，实际拿到 ${collected}/${want}`
