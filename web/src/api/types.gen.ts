@@ -2,7 +2,7 @@
 //
 // 单一真源：src/api/agents.js、src/api/terrain.js、src/api/board.js、src/api/index.js
 // 生成方式：zod 4 的 `z.toJSONSchema({ target: 'draft-2020-12' })` → 本脚本的 TS 映射
-// 内容哈希（sha256 of 输入契约）：7bece92c3f071e674fd86f74e3878bfa0e5a958984c4f12ae3b282c245e0d68b
+// 内容哈希（sha256 of 输入契约）：2b84d45ea43f4e085900891110bf8de65f9ad08289572332443af86252ac353d
 //
 // 重新生成：node tools/gen_api_types.mjs
 // 漂移检查：node tools/gen_api_types.mjs --check   （不一致 exit 1，可用于门禁）
@@ -18,6 +18,12 @@ export type AgentControlArgs = [string, { requestId: string; }?];
 
 /** any */
 export type AgentStateEntry = ({ name: string; gameplay: { position: { x: number; y: number; z: number; }; dimension: string; gamemode: string; health: number; hunger: number; biome: string; weather: string; timeOfDay: number; timeLabel: string; }; action: { current: string; kind: string; isIdle: boolean; }; surroundings: { below: string; legs: string; head: string; firstBlockAboveHead?: string; }; inventory: { counts: Record<string, number>; stacksUsed: number; totalSlots: number; equipment: { helmet: string | null; chestplate: string | null; leggings: string | null; boots: string | null; mainHand: string | null; }; }; nearby: { humanPlayers: string[]; botPlayers: string[]; entityTypes: string[]; }; modes?: { summary: string; }; facing: { name: string; text: string; } | null; lastFailure: unknown; sampledAt?: number; sampleStale?: boolean; }) | { error: string; };
+
+/** object — loose */
+export type BoardAddRequest = { skill: string; args?: unknown; kind?: string; parentId?: string | null; title?: string | null; why?: string | null; priority?: number; source?: string | null; assignee?: string | null; requires?: unknown; claims?: unknown; state?: "pending" | "ready" | "claimed" | "running" | "paused" | "blocked" | "done" | "failed" | "cancelled"; maxAttempts?: number; notBefore?: number | null; repeat?: { everyMs: number; } | null; dependsOn?: unknown; progress?: unknown; checkpoint?: unknown; result?: unknown; interrupted?: unknown; };
+
+/** any */
+export type BoardAddResponse = ({ ok: true; id: string; job: { id: string; kind: string; parentId: string | null; title: string | null; skill: string | null; args: unknown; why: string | null; priority: number; source: string | null; assignee: string | null; requires: unknown; claims: unknown; state: "pending" | "ready" | "claimed" | "running" | "paused" | "blocked" | "done" | "failed" | "cancelled"; attempts: number; maxAttempts: number; lease: { owner: string | null; until: number | null; }; progress: ({ count?: number | null; want?: number | null; item?: string | null; }) | null; checkpoint: unknown; result: ({ code?: string | null; message?: string | null; }) | null; interrupted: ({ code?: string | null; message?: string | null; }) | null; notBefore: number | null; repeat: { everyMs: number; } | null; dependsOn: unknown; createdAt: number; updatedAt: number; }; }) | { ok: false; code?: string; reason: string; };
 
 /** any */
 export type BoardGetRequest = string | { id: string; };
