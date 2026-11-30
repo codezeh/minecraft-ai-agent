@@ -425,6 +425,77 @@ export function createLocalIdentityImpl(deps = null) {
                 return { ok: false, reason: 'exception', detail: reasonOf(e) };
             }
         },
+        /** 白名单成功后记录邀请人；people 写入只允许在这里发生。 */
+        recordInvite({ agentName, playerName, actorName, uuid = null }) {
+            const d = runtime();
+            const name = String(agentName ?? '');
+            const target = String(playerName ?? '').trim();
+            const actor = String(actorName ?? '').trim();
+            if (!target) return { ok: false, reason: 'need-player' };
+            if (!actor) return { ok: false, reason: 'no-agent' };
+            try {
+                const hit = typeof d.resolveIdentityAuthority === 'function'
+                    ? d.resolveIdentityAuthority(name, { uuid, name: actor })
+                    : { level: null, reason: 'authority-unavailable' };
+                if (hit.level !== d.BOUND_LEVEL) {
+                    return {
+                        ok: false,
+                        reason: hit.reason ?? 'not-owner',
+                        detail: hit.level ? 'owner-required' : undefined,
+                    };
+                }
+                const out = d.mutatePeople((store) => {
+                    const ens = d.ensurePerson(store, { name: target });
+                    const person = ens.result.person;
+                    person.state = d.PERSON_STATE.ACTIVE;
+                    person.invited_by = actor;
+                    person.invited_at = Date.now();
+                    return { store: ens.store, result: { person, created: ens.result.created === true } };
+                });
+                if (!out.ok) return { ok: false, reason: 'people-write-failed', detail: out.reason };
+                return { ok: true, player: { id: out.result.person.id, name: out.result.person.name }, created: out.result.created === true };
+            } catch (e) {
+                return { ok: false, reason: 'exception', detail: reasonOf(e) };
+            }
+        },
+
+        /** 白名单移除成功后把 person 标成 revoked；人表不删除，保留审计痕迹。 */
+        recordRevoke({ agentName, playerName, actorName, uuid = null }) {
+            const d = runtime();
+            const name = String(agentName ?? '');
+            const target = String(playerName ?? '').trim();
+            const actor = String(actorName ?? '').trim();
+            if (!target) return { ok: false, reason: 'need-player' };
+            if (!actor) return { ok: false, reason: 'no-agent' };
+            try {
+                const hit = typeof d.resolveIdentityAuthority === 'function'
+                    ? d.resolveIdentityAuthority(name, { uuid, name: actor })
+                    : { level: null, reason: 'authority-unavailable' };
+                if (hit.level !== d.BOUND_LEVEL) {
+                    return {
+                        ok: false,
+                        reason: hit.reason ?? 'not-owner',
+                        detail: hit.level ? 'owner-required' : undefined,
+                    };
+                }
+                const out = d.mutatePeople((store) => {
+                    const person = d.findPerson(store, { name: target });
+                    if (!person) return null;
+                    person.state = d.PERSON_STATE.REVOKED;
+                    person.revoked_at = Date.now();
+                    person.revoked_by = actor;
+                    return { store, result: { id: person.id, name: person.name } };
+                });
+                if (!out.ok) return { ok: false, reason: 'people-write-failed', detail: out.reason };
+                return {
+                    ok: true,
+                    changed: out.skipped !== true,
+                    person: out.skipped ? null : { id: out.result.id, name: out.result.name },
+                };
+            } catch (e) {
+                return { ok: false, reason: 'exception', detail: reasonOf(e) };
+            }
+        },
         revokeSessionCodes({ sessionId, agentNames = [] }) {
             const d = runtime();
             const { recordIdentityEvent = () => {}, log = () => {} } = d;

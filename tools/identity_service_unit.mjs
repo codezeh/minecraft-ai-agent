@@ -19,11 +19,13 @@ try {
     const identityStore = await import('../src/mindcraft/identity_store.js');
     const peopleStore = await import('../src/mindcraft/people_store.js');
     const offline = await import('../src/mindcraft/offline_identity_risk.js');
+    const identityAuthority = await import('../src/mindcraft/identity_authority.js');
 
     const audit = [];
     const deps = {
         ...identityStore,
         ...peopleStore,
+        ...identityAuthority,
         readServerOnlineMode: offline.readServerOnlineMode,
         resolveIdentityPolicy: offline.resolveIdentityPolicy,
         rootSettings: { identity_binding: { offline_owner_mode: 'session', offline_session_minutes: 60 } },
@@ -120,6 +122,30 @@ try {
         const out = impl.claim({ agentName: AGENT, code: firstCode, playerName: 'Zed', uuid: 'uuid-zed' });
         assert.equal(out.ok, false);
         assert.ok(['invalid', 'no-codes'].includes(out.reason));
+    });
+
+    run('recordInvite/recordRevoke are server-side people writes with owner recheck', () => {
+        const denied = impl.recordInvite({
+            agentName: AGENT, playerName: 'IntruderTarget', actorName: 'Mallory', uuid: 'uuid-mallory',
+        });
+        assert.equal(denied.ok, false);
+        assert.equal(impl.status({ agentName: AGENT }).people.some((p) => p.name === 'IntruderTarget'), false);
+
+        const invited = impl.recordInvite({
+            agentName: AGENT, playerName: 'FriendA', actorName: 'Zed', uuid: 'uuid-zed',
+        });
+        assert.equal(invited.ok, true);
+        assert.equal(invited.created, true);
+        const friend = impl.status({ agentName: AGENT }).people.find((p) => p.name === 'FriendA');
+        assert.equal(friend.state, 'active');
+        assert.equal(friend.invited_by, 'Zed');
+
+        const revoked = impl.recordRevoke({
+            agentName: AGENT, playerName: 'FriendA', actorName: 'Zed', uuid: 'uuid-zed',
+        });
+        assert.equal(revoked.ok, true);
+        assert.equal(revoked.changed, true);
+        assert.equal(impl.status({ agentName: AGENT }).people.find((p) => p.name === 'FriendA').state, 'revoked');
     });
 
     run('recover consumes a person recovery code and writes the target agent cache', () => {

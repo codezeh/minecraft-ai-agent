@@ -18,6 +18,8 @@ export function createRemoteIdentityImpl(deps) {
         revokeSessionCodes() { throw new NotImplementedError('identity/remote.revokeSessionCodes', why('revokeSessionCodes', deps)); },
         claim() { throw new NotImplementedError('identity/remote.claim', why('claim', deps)); },
         recover() { throw new NotImplementedError('identity/remote.recover', why('recover', deps)); },
+        recordInvite() { throw new NotImplementedError('identity/remote.recordInvite', why('recordInvite', deps)); },
+        recordRevoke() { throw new NotImplementedError('identity/remote.recordRevoke', why('recordRevoke', deps)); },
     };
 }
 

@@ -219,6 +219,20 @@ export const EVENT_SCHEMAS = new Map([
         summary: 'agent 用一次性恢复码找回分身；核销/退役/改挂由 mindserver service 完成',
         source: "controller/identity_controller.js socket.on('identity-recover', (payload, cb))",
     }],
+    ['identity-record-invite', {
+        schema: identityApi.IdentityRecordInviteRequest,
+        response: identityApi.IdentityRecordInviteResponse,
+        direction: 'in',
+        summary: 'agent 在白名单成功后请求服务端记录邀请人与 person',
+        source: "controller/identity_controller.js socket.on('identity-record-invite', (payload, cb))",
+    }],
+    ['identity-record-revoke', {
+        schema: identityApi.IdentityRecordRevokeRequest,
+        response: identityApi.IdentityRecordRevokeResponse,
+        direction: 'in',
+        summary: 'agent 在白名单移除成功后请求服务端把 person 标成 revoked',
+        source: "controller/identity_controller.js socket.on('identity-record-revoke', (payload, cb))",
+    }],
     // federation / event-log 域。
     ['federation:grant-issue', {
         schema: federationApi.FederationGrantIssueRequest,
@@ -357,6 +371,10 @@ export const SCHEMAS = Object.freeze({
     IdentityClaimResponse: identityApi.IdentityClaimResponse,
     IdentityRecoverRequest: identityApi.IdentityRecoverRequest,
     IdentityRecoverResponse: identityApi.IdentityRecoverResponse,
+    IdentityRecordInviteRequest: identityApi.IdentityRecordInviteRequest,
+    IdentityRecordInviteResponse: identityApi.IdentityRecordInviteResponse,
+    IdentityRecordRevokeRequest: identityApi.IdentityRecordRevokeRequest,
+    IdentityRecordRevokeResponse: identityApi.IdentityRecordRevokeResponse,
     IdentityRpcFailure: identityApi.IdentityRpcFailure,
     // federation 域
     FederationFailure: federationApi.FederationFailure,

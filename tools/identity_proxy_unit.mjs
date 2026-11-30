@@ -37,6 +37,18 @@ await run('recover uses its distinct event', async () => {
     assert.equal(event, 'identity-recover');
 });
 
+await run('invite/revoke use their distinct record events', async () => {
+    const seen = [];
+    serverProxy.connected = true;
+    serverProxy.socket = {
+        connected: true,
+        emit(name, _payload, cb) { seen.push(name); cb({ ok: true }); },
+    };
+    assert.deepStrictEqual(await serverProxy.recordInvite({ playerName: 'Bob' }), { ok: true });
+    assert.deepStrictEqual(await serverProxy.recordRevoke({ playerName: 'Bob' }), { ok: true });
+    assert.deepStrictEqual(seen, ['identity-record-invite', 'identity-record-revoke']);
+});
+
 await run('bad ack / emit failure / timeout become semantic failures', async () => {
     serverProxy.connected = true;
     serverProxy.socket = { connected: true, emit(_e, _p, cb) { cb(null); } };

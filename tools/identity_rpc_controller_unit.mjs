@@ -25,6 +25,8 @@ function harness(overrides = {}) {
         identityService: {
             claim(input) { calls.push(['claim', input]); return { ok: true, marker: 'claim', ...input }; },
             recover(input) { calls.push(['recover', input]); return { ok: true, marker: 'recover', ...input }; },
+            recordInvite(input) { calls.push(['recordInvite', input]); return { ok: true, marker: 'recordInvite', ...input }; },
+            recordRevoke(input) { calls.push(['recordRevoke', input]); return { ok: true, marker: 'recordRevoke', ...input }; },
         },
         ...overrides,
     };
@@ -80,6 +82,20 @@ run('recover validates payload and calls service with the trusted agent name', (
     h.handlers.get('identity-recover')({ code: ' REC-CODE ', playerName: 'Zed', uuid: null }, (x) => { ack = x; });
     assert.deepStrictEqual(h.calls.at(-1), ['recover', { agentName: 'botA', code: 'REC-CODE', playerName: 'Zed', uuid: null }]);
     assert.equal(ack.marker, 'recover');
+});
+
+run('invite/revoke records derive agentName and pass actor context', () => {
+    const h = harness();
+    let inviteAck = null;
+    let revokeAck = null;
+    h.handlers.get('identity-record-invite')({ playerName: ' Bob ', actorName: ' Zed ', uuid: 'uuid-zed' }, (x) => { inviteAck = x; });
+    h.handlers.get('identity-record-revoke')({ playerName: 'Bob', actorName: 'Zed', uuid: 'uuid-zed' }, (x) => { revokeAck = x; });
+    assert.deepStrictEqual(h.calls, [
+        ['recordInvite', { agentName: 'botA', playerName: 'Bob', actorName: 'Zed', uuid: 'uuid-zed' }],
+        ['recordRevoke', { agentName: 'botA', playerName: 'Bob', actorName: 'Zed', uuid: 'uuid-zed' }],
+    ]);
+    assert.equal(inviteAck.marker, 'recordInvite');
+    assert.equal(revokeAck.marker, 'recordRevoke');
 });
 
 run('service exception maps to stable internal failure', () => {

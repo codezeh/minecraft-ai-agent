@@ -7,12 +7,14 @@
 import * as identityStore from '../../src/mindcraft/identity_store.js';
 import * as peopleStore from '../../src/mindcraft/people_store.js';
 import * as offline from '../../src/mindcraft/offline_identity_risk.js';
+import * as identityAuthority from '../../src/mindcraft/identity_authority.js';
 import { createLocalIdentityImpl } from '../../src/logic/identity/local.js';
 
 export function createLocalIdentityRpc(agentName = null) {
     const impl = createLocalIdentityImpl({
         ...identityStore,
         ...peopleStore,
+        ...identityAuthority,
         readServerOnlineMode: offline.readServerOnlineMode,
         resolveIdentityPolicy: offline.resolveIdentityPolicy,
         rootSettings: { identity_binding: { offline_owner_mode: 'session', offline_session_minutes: 60 } },
@@ -24,6 +26,8 @@ export function createLocalIdentityRpc(agentName = null) {
         impl,
         claimIdentity: (payload) => impl.claim(agentName == null ? payload : { ...payload, agentName }),
         recoverIdentity: (payload) => impl.recover(agentName == null ? payload : { ...payload, agentName }),
+        recordInvite: (payload) => impl.recordInvite(agentName == null ? payload : { ...payload, agentName }),
+        recordRevoke: (payload) => impl.recordRevoke(agentName == null ? payload : { ...payload, agentName }),
     };
 }
 

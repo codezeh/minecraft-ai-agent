@@ -198,6 +198,38 @@ export function registerIdentityController(socket, deps) {
                 { sourceIp: sourceIpOf(socket) },
             );
         });
+    });    socket.on('identity-record-invite', (payload, callback) => {
+        handleIdentityRpc('identity-record-invite', callback, (agentName) => {
+            if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+                return { ok: false, reason: 'bad_payload' };
+            }
+            const playerName = typeof payload.playerName === 'string' ? payload.playerName.trim().slice(0, 64) : '';
+            const actorName = typeof payload.actorName === 'string' ? payload.actorName.trim().slice(0, 64) : '';
+            const uuid = typeof payload.uuid === 'string' && payload.uuid ? payload.uuid.slice(0, 128) : null;
+            if (!playerName) return { ok: false, reason: 'need-player' };
+            if (!actorName) return { ok: false, reason: 'no-agent' };
+            return identityService.recordInvite(
+                { agentName, playerName, actorName, uuid },
+                { sourceIp: sourceIpOf(socket) },
+            );
+        });
+    });
+
+    socket.on('identity-record-revoke', (payload, callback) => {
+        handleIdentityRpc('identity-record-revoke', callback, (agentName) => {
+            if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+                return { ok: false, reason: 'bad_payload' };
+            }
+            const playerName = typeof payload.playerName === 'string' ? payload.playerName.trim().slice(0, 64) : '';
+            const actorName = typeof payload.actorName === 'string' ? payload.actorName.trim().slice(0, 64) : '';
+            const uuid = typeof payload.uuid === 'string' && payload.uuid ? payload.uuid.slice(0, 128) : null;
+            if (!playerName) return { ok: false, reason: 'need-player' };
+            if (!actorName) return { ok: false, reason: 'no-agent' };
+            return identityService.recordRevoke(
+                { agentName, playerName, actorName, uuid },
+                { sourceIp: sourceIpOf(socket) },
+            );
+        });
     });
 }
 

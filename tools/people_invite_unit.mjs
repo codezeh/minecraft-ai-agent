@@ -20,6 +20,8 @@ const { classifyWhitelistReply, readRconConfig } = await import('../src/agent/li
 const { invite, revoke, ownerGate } = await import('../src/agent/commands/identity.js');
 const { identityFileOf, writeStore, emptyStore, bindFromCode, BOUND_LEVEL } = await import('../src/mindcraft/identity_store.js');
 const { readPeopleStore, findPerson, PERSON_STATE, mutatePeople, ensurePerson, linkAvatar, retireAvatar, personForAvatar } = await import('../src/mindcraft/people_store.js');
+const { createLocalIdentityRpc } = await import('./fixtures/identity_rpc.mjs');
+const identityRpc = createLocalIdentityRpc('botA');
 
 let pass = 0; let fail = 0;
 function check(name, cond, detail = '') {
@@ -86,7 +88,7 @@ try {
     check('① 未绑定 → 拒绝且提示先 claim', g0.ok === false && g0.say.includes('!claim'));
     // 断言更严：不只查措辞，还要求**白名单一次都没被调用**
     let called = 0;
-    const r1 = await invite(stranger, 'Friend', () => { called += 1; return Promise.resolve({ ok: true }); });
+    const r1 = await invite(stranger, 'Friend', () => { called += 1; return Promise.resolve({ ok: true }); }, identityRpc);
     check('① 未绑定时 invite 拒绝且完全不碰白名单',
         called === 0 && r1.includes('还没绑定'), `${r1}（调用次数=${called}）`);
 
@@ -94,12 +96,12 @@ try {
     bindOwner('botA', 'Steve');
     const steve = mkAgent('botA', 'Steve');
     check('ownerGate：owner 通过', ownerGate(steve).ok === true);
-    const r2 = await invite(steve, 'Bob', () => Promise.resolve({ ok: false, reason: 'rcon 认证失败', reply: 'auth failed' }));
+    const r2 = await invite(steve, 'Bob', () => Promise.resolve({ ok: false, reason: 'rcon 认证失败', reply: 'auth failed' }), identityRpc);
     check('② 白名单失败 → 明确说没生效', r2.includes('没有生效') && r2.includes('rcon 认证失败'), r2);
     check('② 白名单失败 → 人表里没有 Bob', findPerson(readPeopleStore().store, { name: 'Bob' }) === null);
 
     // ── ③ 白名单成功 → 记人 + 绑定 ──
-    const r3 = await invite(steve, 'Bob', () => Promise.resolve({ ok: true, reply: 'Added Bob to the whitelist' }));
+    const r3 = await invite(steve, 'Bob', () => Promise.resolve({ ok: true, reply: 'Added Bob to the whitelist' }), identityRpc);
     check('③ 成功话术含"已邀请"', r3.includes('已邀请'), r3);
     const bob = findPerson(readPeopleStore().store, { name: 'Bob' });
     check('③ 人表里出现 Bob 且 state=active', !!bob && bob.state === PERSON_STATE.ACTIVE);
@@ -110,16 +112,16 @@ try {
     check('③ 邀请不改归属：botA 仍归 Steve', owned3?.person?.name === 'Steve', JSON.stringify(owned3?.person?.name ?? null));
     check('③ 重复邀请同一个人 → 不新建第二个 Bob',
         (readPeopleStore().store.people.filter((p) => p.name === 'Bob').length) === 1
-        && (await invite(steve, 'Bob', () => Promise.resolve({ ok: true }))).includes('已邀请'));
+        && (await invite(steve, 'Bob', () => Promise.resolve({ ok: true }), identityRpc)).includes('已邀请'));
 
     // ── ④ 撤销：白名单失败 → 状态不变 ──
-    const r4 = await revoke(steve, 'Bob', () => Promise.resolve({ ok: false, reason: 'rcon timeout' }));
+    const r4 = await revoke(steve, 'Bob', () => Promise.resolve({ ok: false, reason: 'rcon timeout' }), identityRpc);
     check('④ 撤销失败 → 明确说没生效', r4.includes('没有生效'), r4);
     check('④ 撤销失败 → Bob 仍是 active',
         findPerson(readPeopleStore().store, { name: 'Bob' })?.state === PERSON_STATE.ACTIVE);
 
     // ── ④b 撤销成功 → revoked 且保留记录 ──
-    const r5 = await revoke(steve, 'Bob', () => Promise.resolve({ ok: true, reply: 'Removed Bob from the whitelist' }));
+    const r5 = await revoke(steve, 'Bob', () => Promise.resolve({ ok: true, reply: 'Removed Bob from the whitelist' }), identityRpc);
     check('④ 撤销成功话术', r5.includes('已撤销'), r5);
     const bobAfter = findPerson(readPeopleStore().store, { name: 'Bob' });
     check('④ 状态变 revoked 且记录仍在', bobAfter?.state === PERSON_STATE.REVOKED && !!bobAfter.revoked_at);

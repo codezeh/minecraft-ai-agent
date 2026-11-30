@@ -13,6 +13,8 @@ export const IDENTITY_METHODS = Object.freeze([
     'revokeSessionCodes',
     'claim',
     'recover',
+    'recordInvite',
+    'recordRevoke',
 ]);
 export const identity = defineService('identity', IDENTITY_METHODS);
 

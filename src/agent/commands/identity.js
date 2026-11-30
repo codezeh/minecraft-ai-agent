@@ -10,7 +10,6 @@
  */
 import { recordClaim, BOUND_LEVEL } from '../../mindcraft/identity_store.js';
 // 阶段 2 切片 2：邀请/撤销 = 改"人"与白名单，走 people_store + 服务端 RCON（不双写 whitelist.json）
-import { mutatePeople, ensurePerson, findPerson, linkAvatar, PERSON_STATE } from '../../mindcraft/people_store.js';
 // ★ 决策 A：people 为权威，identity.json 只是本 bot 的绑定缓存 —— 判定只走这一个入口
 import { resolveIdentityAuthority, explainAuthorityReason } from '../../mindcraft/identity_authority.js';
 import { applyWhitelist } from '../library/whitelist_gate.js';
@@ -144,7 +143,7 @@ export function ownerGate(agent) {
  * 顺序很重要：**先让服务端改白名单，成功了才写人表**。
  * 反过来写会造出"表里说邀请了、服务端其实没加"的假记录（R6 的假成功就是这么来的）。
  */
-export async function invite(agent, playerName, apply = applyWhitelist) {
+export async function invite(agent, playerName, apply = applyWhitelist, rpc = serverProxy) {
     const gate = ownerGate(agent);
     if (!gate.ok) return gate.say;
     const target = String(playerName ?? '').trim();
@@ -156,18 +155,16 @@ export async function invite(agent, playerName, apply = applyWhitelist) {
             + (wl.reply ? `（服务端原文：${wl.reply}）` : '');
     }
 
-    // ★ 决策 A：`!invite` 只建"人"并记邀请人，**不再把这只 bot 挂到被邀请人**。
-    //   原来那样做等于邀请一次就把分身判给别人（owner 立刻失去权威）——与 people 权威冲突。
-    const out = mutatePeople((store) => {
-        const ens = ensurePerson(store, { name: target });
-        const person = ens.result.person;
-        person.state = PERSON_STATE.ACTIVE;
-        person.invited_by = gate.who.name;
-        person.invited_at = Date.now();
-        return { store: ens.store, result: { person } };
+    // ★ 决策 A：`!invite` 只建"人"并记邀请人，不改 bot 归属。
+    //   people 写由 mindserver service 执行，agent 只负责已成功的白名单动作。
+    const out = await rpc.recordInvite({
+        playerName: target, actorName: gate.who.name, uuid: gate.who.uuid,
     });
-    if (!out.ok) {
-        return `[身份] 白名单已加，但人表写不进去（${out.reason}）——这次邀请只完成了一半，请让面板核对。`;
+    if (!out || out.ok !== true) {
+        const why = out?.reason === 'people-write-failed'
+            ? `人表写不进去（${out.detail || '未知原因'}）`
+            : `控制面记录失败（${out?.detail || out?.reason || 'unknown'}）`;
+        return `[身份] 白名单已加，但${why}——这次邀请只完成了一半，请让面板核对。`;
     }
     return `[身份] 已邀请 ${target}：白名单已生效（服务端确认），并把他/她记进人表。`
         + ` ${target} 现在可以用这个名字进服。`;
@@ -177,7 +174,7 @@ export async function invite(agent, playerName, apply = applyWhitelist) {
  * `!revoke <玩家名>`：撤邀请——先让服务端移出白名单，成功了再把状态标成 revoked。
  * 人表**不删**（留证：谁在什么时候撤过谁）。
  */
-export async function revoke(agent, playerName, apply = applyWhitelist) {
+export async function revoke(agent, playerName, apply = applyWhitelist, rpc = serverProxy) {
     const gate = ownerGate(agent);
     if (!gate.ok) return gate.say;
     const target = String(playerName ?? '').trim();
@@ -189,19 +186,17 @@ export async function revoke(agent, playerName, apply = applyWhitelist) {
             + (wl.reply ? `（服务端原文：${wl.reply}）` : '');
     }
 
-    const out = mutatePeople((store) => {
-        const person = findPerson(store, { name: target });
-        if (!person) return null;                       // 不在人表：白名单已移出，无事可做
-        person.state = PERSON_STATE.REVOKED;
-        person.revoked_at = Date.now();
-        person.revoked_by = gate.who.name;
-        return { store, result: { person } };
+    const out = await rpc.recordRevoke({
+        playerName: target, actorName: gate.who.name, uuid: gate.who.uuid,
     });
-    if (!out.ok) {
-        return `[身份] 白名单已移出，但人表写不进去（${out.reason}）——请让面板核对。`;
+    if (!out || out.ok !== true) {
+        const why = out?.reason === 'people-write-failed'
+            ? `人表写不进去（${out.detail || '未知原因'}）`
+            : `控制面记录失败（${out?.detail || out?.reason || 'unknown'}）`;
+        return `[身份] 白名单已移出，但${why}——请让面板核对。`;
     }
     return `[身份] 已撤销 ${target} 的邀请：服务端已把他/她移出白名单。`
-        + (out.skipped ? '（人表里本来就没有这个人，只改了白名单。）' : '');
+        + (out.changed === false ? '（人表里本来就没有这个人，只改了白名单。）' : '');
 }
 
 /**
@@ -271,8 +266,8 @@ export const identityList = [
         params: {
             player: { type: 'string', description: 'Their in-game name.' },
         },
-        perform: function (agent, player) {
-            return invite(agent, player);
+        perform: function (agent, player, rpc) {
+            return invite(agent, player, applyWhitelist, rpc);
         },
     },
     {
@@ -281,8 +276,8 @@ export const identityList = [
         params: {
             player: { type: 'string', description: 'Their in-game name.' },
         },
-        perform: function (agent, player) {
-            return revoke(agent, player);
+        perform: function (agent, player, rpc) {
+            return revoke(agent, player, applyWhitelist, rpc);
         },
     },
     {

@@ -877,6 +877,14 @@ class MindServerProxy {
     recoverIdentity(payload) {
         return this._identityRequest('identity-recover', payload);
     }
+
+    recordInvite(payload) {
+        return this._identityRequest('identity-record-invite', payload);
+    }
+
+    recordRevoke(payload) {
+        return this._identityRequest('identity-record-revoke', payload);
+    }
     /**
      * ★ R11 CORE-10：记忆摘要（面板"记忆"卡片）。
      * 路径统一走 `botsRootOf()`（`MC_BOTS_ROOT` 才会生效），字节用 UTF-8 口径。

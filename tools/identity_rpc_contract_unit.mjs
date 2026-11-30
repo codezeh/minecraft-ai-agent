@@ -5,6 +5,10 @@ import {
     IdentityClaimResponse,
     IdentityRecoverRequest,
     IdentityRecoverResponse,
+    IdentityRecordInviteRequest,
+    IdentityRecordInviteResponse,
+    IdentityRecordRevokeRequest,
+    IdentityRecordRevokeResponse,
 } from '../src/api/identity.js';
 
 let pass = 0;
@@ -45,6 +49,25 @@ run('recover partial failure can report the person already linked', () => {
     assert.equal(IdentityRecoverResponse.safeParse({
         ok: false, reason: 'identity-write-failed', detail: 'lock-busy',
         person: { id: 'p1', name: 'Zed' }, retired: 1,
+    }).success, true);
+});
+
+run('invite/revoke record contracts reject spoofed agentName', () => {
+    const payload = { playerName: 'Bob', actorName: 'Zed', uuid: 'uuid-zed' };
+    assert.equal(IdentityRecordInviteRequest.safeParse(payload).success, true);
+    assert.equal(IdentityRecordRevokeRequest.safeParse(payload).success, true);
+    assert.equal(IdentityRecordInviteRequest.safeParse({ ...payload, agentName: 'victim' }).success, false);
+});
+
+run('invite/revoke success wires parse', () => {
+    assert.equal(IdentityRecordInviteResponse.safeParse({
+        ok: true, player: { id: 'p1', name: 'Bob' }, created: true,
+    }).success, true);
+    assert.equal(IdentityRecordRevokeResponse.safeParse({
+        ok: true, changed: true, person: { id: 'p1', name: 'Bob' },
+    }).success, true);
+    assert.equal(IdentityRecordRevokeResponse.safeParse({
+        ok: true, changed: false, person: null,
     }).success, true);
 });
 

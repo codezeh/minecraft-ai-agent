@@ -37,7 +37,7 @@ import {
 import {
     peopleFileOf, readPeopleStore, previewPeople, previewRecoveries, personForAvatar,
     mutatePeople, addRecoveryCode, revokeRecoveryCodes, makeRecoveryCode,
-    retireAvatar, linkAvatar, ensurePerson, recoverAvatar, DEFAULT_RECOVERY_TTL_MS, PERSON_STATE, AVATAR_STATE,
+    retireAvatar, linkAvatar, ensurePerson, findPerson, recoverAvatar, DEFAULT_RECOVERY_TTL_MS, PERSON_STATE, AVATAR_STATE,
 } from './people_store.js';
 // OPS-003（2026-11-06）：离线模式 + 监听所有网卡 ⇒ 名字可冒用为主人。启动时给出可见告警。
 import {
@@ -45,6 +45,7 @@ import {
     // ★ t27：online-mode 与 offline_owner_mode 合成策略的**唯一判据入口**
     readServerOnlineMode, resolveIdentityPolicy,
 } from './offline_identity_risk.js';
+import { resolveIdentityAuthority } from './identity_authority.js';
 import { readFileSync, existsSync, readdirSync, writeFileSync, fstatSync, unlinkSync } from 'fs';
 // ★ R6 #21：身份存储的写前 CAS 要算内容哈希（见 mutateStoreFile）
 // t20-C（R5-收口）：token 文件落盘后要收口 NTFS DACL。只用 execFile(argv)，**不用 shell**。
@@ -2046,6 +2047,7 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
             personForAvatar,
             mutatePeople,
             ensurePerson,
+            findPerson,
             linkAvatar,
             recoverAvatar,
             retireAvatar,
@@ -2054,6 +2056,7 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
             makeRecoveryCode,
             DEFAULT_RECOVERY_TTL_MS,
             PERSON_STATE,
+            resolveIdentityAuthority,
             readServerOnlineMode,
             resolveIdentityPolicy,
             rootSettings,

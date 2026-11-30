@@ -44,6 +44,7 @@ const check = (name, cond, detail = '') => {
 const { io } = await import('socket.io-client');
 const mindserver = await import('../src/mindcraft/mindserver.js');
 const store = await import('../src/mindcraft/identity_store.js');
+const peopleStore = await import('../src/mindcraft/people_store.js');
 const { TOKEN_COOKIE } = await import('../src/mindcraft/auth_gate.js');
 const { getCommand, identityContextOf } = await import('../src/agent/commands/index.js');
 const { resolveLevel, LEVEL } = await import('../src/agent/permissions.js');
@@ -135,6 +136,22 @@ try {
     check('①-f ★ 端到端闭环：面板发的码 ⇒ 游戏内 !claim ⇒ 等级 owner', level === LEVEL.OWNER, level);
     const stranger = resolveLevel({ author: 'Zeh', uuid: 'someone-else', permissions: { owner: 'Zeh' }, identity: ctx });
     check('①-g 同名但 uuid 不同的冒名者仍 guest（t13 的保护还在）', stranger === LEVEL.OTHER, stranger);
+
+    // ── ⑥ W3c：邀请/撤销的人表写入也走 agent RPC ───────────────────────
+    const invited = await emitAck(agentConn, 'identity-record-invite', {
+        playerName: 'FriendE2E', actorName: 'Zeh', uuid: PREMIUM_UUID,
+    });
+    const invitedPerson = peopleStore.readPeopleStore().store.people.find((p) => p.name === 'FriendE2E');
+    check('⑥ agent RPC 记录邀请：owner 校验通过并写入人表',
+        invited?.ok === true && invitedPerson?.state === 'active' && invitedPerson?.invited_by === 'Zeh',
+        JSON.stringify(invited));
+    const revoked = await emitAck(agentConn, 'identity-record-revoke', {
+        playerName: 'FriendE2E', actorName: 'Zeh', uuid: PREMIUM_UUID,
+    });
+    const revokedPerson = peopleStore.readPeopleStore().store.people.find((p) => p.name === 'FriendE2E');
+    check('⑦ agent RPC 记录撤销：人表保留但状态变 revoked',
+        revoked?.ok === true && revoked?.changed === true && revokedPerson?.state === 'revoked',
+        JSON.stringify(revoked));
 
     // ── ⑤ 反向：二次使用 ────────────────────────────────────────────────
     const reuse = await claimCmd.perform(fakeAgent, issued.code, agentRpc);

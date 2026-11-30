@@ -231,6 +231,33 @@ export const IdentityRpcFailure = z.strictObject({
 export const IdentityClaimResponse = z.union([IdentityClaimSuccess, IdentityRpcFailure]);
 export const IdentityRecoverResponse = z.union([IdentityRecoverSuccess, IdentityRpcFailure]);
 
+export const IdentityRecordInviteRequest = z.strictObject({
+    playerName: z.string().min(1).max(64),
+    actorName: z.string().min(1).max(64),
+    uuid: z.string().min(1).max(128).nullable(),
+});
+
+export const IdentityRecordRevokeRequest = z.strictObject({
+    playerName: z.string().min(1).max(64),
+    actorName: z.string().min(1).max(64),
+    uuid: z.string().min(1).max(128).nullable(),
+});
+
+export const IdentityRecordInviteSuccess = z.strictObject({
+    ok: z.literal(true),
+    player: IdentityRpcPerson,
+    created: z.boolean(),
+});
+
+export const IdentityRecordRevokeSuccess = z.strictObject({
+    ok: z.literal(true),
+    changed: z.boolean(),
+    person: IdentityRpcPerson.nullable(),
+});
+
+export const IdentityRecordInviteResponse = z.union([IdentityRecordInviteSuccess, IdentityRpcFailure]);
+export const IdentityRecordRevokeResponse = z.union([IdentityRecordRevokeSuccess, IdentityRpcFailure]);
+
 export default {
     IDENTITY_LEVELS,
     IdentityStatusRequest,
@@ -253,5 +280,9 @@ export default {
     IdentityClaimResponse,
     IdentityRecoverRequest,
     IdentityRecoverResponse,
+    IdentityRecordInviteRequest,
+    IdentityRecordInviteResponse,
+    IdentityRecordRevokeRequest,
+    IdentityRecordRevokeResponse,
     IdentityRpcFailure,
 };
