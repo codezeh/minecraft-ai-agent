@@ -112,6 +112,17 @@ export function attachPanelJobServer(io) {
   })
 }
 `
+const CONTROLLER_FIXTURES = {
+  'system_controller.js': "export function attach(socket) { socket.on('server-status', () => {}) }\n",
+  'identity_controller.js': "export function attach(socket) { socket.on('identity-status', () => {}) }\n",
+  'federation_controller.js': "export function attach(socket) { const fedOn = (event) => { void event }; fedOn('federation-status') }\n",
+  'server_controller.js': "export function attach() {}\n",
+  'agents_controller.js': "export function attach() {}\n",
+  'channel_controller.js': "export function attach() {}\n",
+  'messaging_controller.js': "export function attach() {}\n",
+  'relay_controller.js': "export function attach() {}\n",
+}
+
 const UI_MAIN = `// 单测夹具：模拟 web/src 里通过统一封装发事件的调用点
 export function boot(request: (e: string) => Promise<unknown>) {
   void request('get-settings')
@@ -148,6 +159,9 @@ function makeFixturePair(root) {
   writeFile(path.join(child, 'src', 'mindcraft', 'mindserver.js'), SERVER_MIND)
   writeFile(path.join(child, 'src', 'agent', 'library', 'board_server.js'), SERVER_BOARD)
   writeFile(path.join(child, 'src', 'agent', 'library', 'panel_job_server.js'), SERVER_PANEL_JOBS)
+  for (const [name, source] of Object.entries(CONTROLLER_FIXTURES)) {
+    writeFile(path.join(child, 'src', 'controller', name), source)
+  }
   gitMust(child, ['add', '-A'], '子仓 git add 失败')
   gitMust(child, ['commit', '--quiet', '-m', 'fixture: 子仓基线'], '子仓提交失败')
 
