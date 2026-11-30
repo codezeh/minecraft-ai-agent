@@ -10,7 +10,7 @@
 
 **Spec:** `docs/adr/ADR-0002-后端分层与service双形态.md`、`docs/arch/00-分层设计.md`；本文件 §0-2 是当前 mindcraft 代码盘点基线。
 
-> 状态：**只读盘点完成，计划待执行**  
+> 状态：**W5.0 基线冻结与 W5.1 task policy 已完成（2026-11-30）；W5.2+ 待执行**  
 > 基于：`E:\我的世界ai\mindcraft` 当前真实代码，而不是早期架构草图  
 > 约束：遵循 `docs/adr/ADR-0002-后端分层与service双形态.md`；本文件只定义迁移顺序，不修改业务代码  
 > 目标：把 `agent/library/skills.js` 的巨型实现按可回滚切片迁入 `logic/skills/**`、`logic/atoms/**`、`logic/tasks/**`，同时保留模型可调用的 skill catalog 和现有 `skills.*` API。
@@ -354,7 +354,14 @@ export async function skillName(bot, ...args) {
 每个阶段都必须独立可回滚。  
 **一个阶段只允许一个目的**：纯函数搬迁、adapter 搬迁、registry 搬迁、catalog 搬迁、真实动作迁移不能混在同一提交。
 
-### W5.0 冻结基线
+### W5.0 冻结基线（已完成）
+
+**完成证据（2026-11-30）**
+
+- `tools/skills_facade_fingerprint_unit.mjs`：100 个导出 / 99 函数 / 103 条文档，6/6
+- `tools/skills_import_graph_unit.mjs`：18 个 manifest、11 个 always-show、catalog hash，25/25
+- `tools/task_policy_unit.mjs`：37/37
+- 提交：`b9dde97`
 
 **目标**
 
@@ -412,7 +419,16 @@ node tools/warehouse_build_unit.mjs
 
 ---
 
-### W5.1 零依赖 task policy 先行
+### W5.1 零依赖 task policy 先行（已完成）
+
+**完成证据（2026-11-30）**
+
+- `logic/tasks/end_policy.js`：`decideTaskEnd` / `applyTaskEnd` / `teammateState`
+- `logic/tasks/wait_policy.js`：`waitForAgents` / `readEnvMs` / `describeWaitResult`
+- `logic/tasks/chat_policy.js`：注入 `slashVerdict` 的纯分类；bot.chat sink guard 仍在 agent adapter
+- 旧 `src/agent/tasks/{task_end_policy,wait_for_teammates,task_chat}.js` 保留兼容 re-export/adapter
+- `r6_task_end_unit` 25/25、`runtime_survival_unit` 64/64、`atom_input_unit` 23/23
+- 提交：`7384e39`、`09a816a`、`a71dcdb`
 
 **目标**
 

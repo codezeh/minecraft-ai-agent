@@ -415,7 +415,7 @@ Expected: 三者全绿。
 
 ## W5: Skills, Atoms, Tasks
 
-> **2026-11-30 状态：只读盘点完成，执行计划见 `docs/superpowers/plans/2026-11-30-w5-skills-atoms-tasks.md`；尚未改业务代码。**
+> **2026-11-30 状态：W5.0 基线冻结与 W5.1 task policy 已完成；执行计划见 `docs/superpowers/plans/2026-11-30-w5-skills-atoms-tasks.md`。W5.2+ 待执行。**
 
 **Target files:** `src/logic/skills/**`, `src/logic/tasks/**`, `src/logic/atoms/**`; `src/agent/library/skills.js` becomes façade.
 
