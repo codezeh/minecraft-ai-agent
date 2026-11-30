@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-11-30T11:12:52Z",
+  "verifiedAt": "2026-11-30T11:47:40Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "b4f63941554c3152f287deec8be2bb5aabeb098c",
-    "short": "b4f6394",
+    "commit": "f8232cd1d5040a55682fecec6a7564572ca77bac",
+    "short": "f8232cd",
     "branch": "codex/p1-board-contract",
-    "subject": "test(compat): cover controller protocol files in lock fixture",
+    "subject": "chore(w3b): lock identity rpc and readonly federation contracts",
     "dirty": true,
     "dirtyCount": 2,
     "dirtyFiles": [
@@ -18,14 +18,14 @@
     ],
     "untrackedCount": 0,
     "untrackedSample": [],
-    "uiSourceHash": "sha256:e119e640b3ae4a2473d947f6ff46d34b1757aa85bf4419f97d2dc223ca78e09c",
+    "uiSourceHash": "sha256:e663e172203ead8b4f8dfb2adbcfe0b6155ce354627f401ecb22669ccf217775",
     "uiSourceFiles": 50
   },
   "mindcraft": {
-    "commit": "180f583aebc5e4249d12daba77d4b190957bdf83",
-    "short": "180f583",
+    "commit": "206ecd86a05428d06f8b4041f0297172095292e1",
+    "short": "206ecd8",
     "branch": "codex/p1-board-contract",
-    "subject": "refactor(w3b): make identity writes single-writer and federation reads readonly",
+    "subject": "refactor(w3c): route invite and revoke people writes through service",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -117,7 +117,7 @@
       },
       {
         "path": "mindcraft/src/controller/identity_controller.js",
-        "sha256": "6334d2a1e6f1e40bd1cadc54f191502c603976adc42dd83886482075fabfd5d5"
+        "sha256": "b611c25ed63540657eb975c64e7ca7c97b93148354968a913166cfcf96e071c8"
       },
       {
         "path": "mindcraft/src/controller/messaging_controller.js",
@@ -137,7 +137,7 @@
       },
       {
         "path": "mindcraft/src/mindcraft/mindserver.js",
-        "sha256": "658485b4090272f63e99c1de652893c725b13117d3ea75bf6a16270f83cd163b"
+        "sha256": "f4845d8cb4b5de49be16326b772a3a4d97e12a5a1dd94256b81349e9a0057b06"
       },
       {
         "path": "web/src/App.vue",
@@ -169,7 +169,7 @@
       },
       {
         "path": "web/src/api/types.gen.ts",
-        "sha256": "400bf51e26feadb90bc6da9853f27eb779e55825937631f50494a5d9060fd8f2"
+        "sha256": "024cd9882c914d29169320af29ca331d411134dc803a9876815b2ad3e23bf084"
       },
       {
         "path": "web/src/api/types.ts",
@@ -550,7 +550,7 @@
     ],
     "counts": {
       "uiEvents": 21,
-      "serverEvents": 88,
+      "serverEvents": 90,
       "uiFiles": 44
     },
     "otherRegistrars": [

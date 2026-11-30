@@ -2,7 +2,7 @@
 //
 // 单一真源：src/api/agents.js、src/api/terrain.js、src/api/board.js、src/api/jobs.js、src/api/identity.js、src/api/federation.js、src/api/event-log.js、src/api/config.js、src/api/index.js
 // 生成方式：zod 4 的 `z.toJSONSchema({ target: 'draft-2020-12' })` → 本脚本的 TS 映射
-// 内容哈希（sha256 of 输入契约）：5e76a84fca279106fc4dc8ca559d2fdc302b561e6af8414a14db2b78ac68e7b4
+// 内容哈希（sha256 of 输入契约）：ad033bce0a173d38bd7e01a2b69eb4bfa64713f70d32cec715eb140b78a6f917
 //
 // 重新生成：node tools/gen_api_types.mjs
 // 漂移检查：node tools/gen_api_types.mjs --check   （不一致 exit 1，可用于门禁）
@@ -171,6 +171,18 @@ export type IdentityFailure = { ok: false; reason: string; };
 
 /** any */
 export type IdentityIssueCodeResponse = { ok: true; agent: string; code: string; expiresAt: number; ttlMs: number; } | { ok: false; reason: string; };
+
+/** object — closed */
+export type IdentityRecordInviteRequest = { playerName: string; actorName: string; uuid: string | null; };
+
+/** any */
+export type IdentityRecordInviteResponse = { ok: true; player: { id: string; name: string; }; created: boolean; } | ({ ok: false; reason: string; detail?: string; ownerName?: string | null; diagnostic?: string | null; consumed?: boolean; person?: { id: string; name: string; } | null; level?: string; retired?: number; });
+
+/** object — closed */
+export type IdentityRecordRevokeRequest = { playerName: string; actorName: string; uuid: string | null; };
+
+/** any */
+export type IdentityRecordRevokeResponse = ({ ok: true; changed: boolean; person: { id: string; name: string; } | null; }) | ({ ok: false; reason: string; detail?: string; ownerName?: string | null; diagnostic?: string | null; consumed?: boolean; person?: { id: string; name: string; } | null; level?: string; retired?: number; });
 
 /** object — closed */
 export type IdentityRecoverRequest = { code: string; playerName: string; uuid: string | null; };

@@ -381,7 +381,10 @@ Expected: 三者全绿。
 > agent 不再直接写身份/人表文件，只保留本进程内存态 `recordClaim` 以让离线 session 立即生效。
 > federation 的四个 reader 现在真正遵守 `readOnly:true`：缺库不建目录/数据库，查询用只读句柄并及时关闭。
 >
-> **仍需单列的边界**：`!invite` / `!revoke` 在改完白名单后仍由 agent 进程写 people 表。若要求“people 表所有写者也只允许 mindserver”，应另开 W3c，不要把它混报成 W3b 已完成。
+> **2026-11-30 状态：W3c 已完成**：`!invite` / `!revoke` 的白名单动作仍由 agent 的 RCON 出口执行，
+> 但白名单成功后的 people 写入已改为 `identity-record-invite` / `identity-record-revoke` RPC。
+> mindserver 会重新校验操作者是否是该 agent 的 owner，再执行唯一的 people 写路径；agent 命令层已不再 import 或调用
+> `mutatePeople` / `ensurePerson` / `findPerson`。至此 W3 的 people 文件写者也只允许 mindserver。
 
 **Target files:** `src/logic/identity/**`, `src/logic/config/**`, `src/logic/federation/**`, `src/dao/identity.js`, `src/dao/config.js`, controllers for identity/config/federation.
 
