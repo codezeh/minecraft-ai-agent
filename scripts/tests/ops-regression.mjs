@@ -464,13 +464,16 @@ check('R6#52 镜像非 root 运行', /^USER node$/m.test(dockerfileSrc))
   const probe = `param([string]$Lib, [string]$Root)
 $ErrorActionPreference = 'Stop'
 . $Lib
-$own = 'C:\\Java\\bin\\java.exe -Xmx2G -jar E:\\proj\\data\\server\\server.jar nogui'
+$serverJar = Join-Path $Root 'data\\server\\server.jar'
+$adjacentRoot = $Root + '2'
+$adjacentJar = Join-Path $adjacentRoot 'data\\server\\server.jar'
+$own = "C:\\Java\\bin\\java.exe -Xmx2G -jar $serverJar nogui"
 $other = 'C:\\Java\\bin\\java.exe -jar D:\\OtherMC\\server.jar nogui'
-$adjacent = 'C:\\Java\\bin\\java.exe -jar E:\\proj2\\data\\server\\server.jar nogui'
+$adjacent = "C:\\Java\\bin\\java.exe -jar $adjacentJar nogui"
 $plain = 'C:\\Java\\bin\\java.exe -jar C:\\tools\\desktop-app.jar'
 $nullCmd = $null
-$fwd = 'C:\\Java\\bin\\java.exe -jar E:/proj/data/server/server.jar nogui'
-$upper = 'C:\\Java\\bin\\java.exe -jar E:\\PROJ\\DATA\\SERVER\\SERVER.JAR nogui'
+$fwd = $own.Replace('\\', '/')
+$upper = $own.ToUpperInvariant()
 $tbl = @(
   [pscustomobject]@{ ProcessId = 100; CommandLine = $own },
   [pscustomobject]@{ ProcessId = 200; CommandLine = $other },
@@ -493,7 +496,7 @@ $r | ConvertTo-Json -Compress
   const tmp = path.join(os.tmpdir(), `srvproc-${process.pid}-${Date.now()}.ps1`)
   fs.writeFileSync(tmp, probe, 'utf8')
   const r = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', tmp,
-    path.join(ROOT, 'scripts/lib/server_proc.ps1'), 'E:\\proj'], { encoding: 'utf8', cwd: ROOT })
+    path.join(ROOT, 'scripts/lib/server_proc.ps1'), ROOT], { encoding: 'utf8', cwd: ROOT })
   fs.rmSync(tmp, { force: true })
   const out = (r.stdout || '').trim().split(/\r?\n/).pop() || ''
   let P = null
@@ -503,7 +506,7 @@ $r | ConvertTo-Json -Compress
   if (P) {
     check('P2-7 ① 本项目 server.jar 进程被识别', P.own === true, `→ ${P.own}`)
     check('P2-7 ② 其他目录的 server.jar 不被认', P.other === false, `→ ${P.other}`)
-    check('P2-7 ② 名字相近的旁路目录（E:\\proj2）也不被认', P.adjacent === false, `→ ${P.adjacent}`)
+    check('P2-7 ② 名字相近的旁路目录（Root 后加 2）也不被认', P.adjacent === false, `→ ${P.adjacent}`)
     check('P2-7 ③ 普通 java 进程（-jar 别的应用）不算本项目服务端', P.plain === false, `→ ${P.plain}`)
     check('P2-7 命令行读不到（null）时不误判', P.nullCmd === false, `→ ${P.nullCmd}`)
     check('P2-7 正斜杠命令行同样能认', P.fwd === true, `→ ${P.fwd}`)
