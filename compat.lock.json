@@ -1,32 +1,31 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-11-30T12:31:11Z",
+  "verifiedAt": "2026-11-30T13:06:15Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "2c771c5874628ebbe747dbc748a030bc84312b2a",
-    "short": "2c771c5",
+    "commit": "d6273ab7e097b5c6cb00a68a6e78ae5ed14773fb",
+    "short": "d6273ab",
     "branch": "codex/p1-board-contract",
-    "subject": "chore(w3c): lock invite revoke single-writer contracts",
+    "subject": "docs(w4): record terrain relay checkpoint",
     "dirty": true,
-    "dirtyCount": 1,
+    "dirtyCount": 2,
     "dirtyFiles": [
-      "M docs/superpowers/plans/2026-11-30-architecture-migration.md"
+      "M docs/superpowers/plans/2026-11-30-architecture-migration.md",
+      " M docs/superpowers/plans/2026-11-30-w4-terrain-navigation.md"
     ],
-    "untrackedCount": 1,
-    "untrackedSample": [
-      "docs/superpowers/plans/2026-11-30-w4-terrain-navigation.md"
-    ],
+    "untrackedCount": 0,
+    "untrackedSample": [],
     "uiSourceHash": "sha256:e663e172203ead8b4f8dfb2adbcfe0b6155ce354627f401ecb22669ccf217775",
     "uiSourceFiles": 50
   },
   "mindcraft": {
-    "commit": "ce0771f5337d74176dcf4dd97fa9d14ad73cdf35",
-    "short": "ce0771f",
+    "commit": "107450e4939eabf451a8a4dfa47a655d91f51e2b",
+    "short": "107450e",
     "branch": "codex/p1-board-contract",
-    "subject": "refactor(w4): route terrain relay through service and fix failure memory",
+    "subject": "refactor(w4): split terrain storage and navigation core",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],

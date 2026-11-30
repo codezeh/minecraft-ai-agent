@@ -14,21 +14,23 @@
 - [x] **W4c: failure-memory key fix**
   - `plan3D` 按全局 `x,y,z` 字符串查 `readFails`，失败记忆开始真实影响代价
   - 新增 `path3d_failmem_unit.mjs`，不再依赖真实地图
-- [ ] **W4d: terrain DAO / scan / read / fail**
+- [x] **W4d: terrain DAO / scan / read / fail**
   - 新建 `src/dao/terrain.js` 收口 schema、连接缓存、SQL、事务原语
   - `logic/terrain/{scan,read,fail}.js` 承接扫描事务、只读查询、fail TTL/缓存
   - `terrain3d.js` 保留兼容 re-export
-- [ ] **W4e: navigation pure core**
+- [x] **W4e: navigation pure core**
   - 迁出 cost、heap、key codec、heuristic、reconstruct、budget、describe
   - 新增 `buildPlanningSnapshot()` + `planVoxel()`；`plan3D()` 只做 DAO 快照 + 纯规划 adapter
   - 固定路径/动作/代价/节点/失败码指纹
-- [ ] **W4f: executor strategy**
+- [x] **W4f: executor strategy**
   - 只抽脚位/面位换算、到达判断、规划错误映射、停滞判断
   - `walkTo/execStep` 和所有 bot 动作继续留在 agent 层
 - [ ] **W4g: live gate**
-  - 真机 `request-terrain` base64 解码
-  - `test_real_terrain`、`test_path3d`、`test_nav_opt`
-  - 单 bot 行走、深水、隧道、爬升、超时/中断
+  - [x] 真实地形库 `test_nav_opt` / `test_path3d`
+  - [x] W4 离线门禁与导航指纹
+  - [ ] 真机 `request-terrain` base64 解码
+  - [ ] 真机 S2/S3（会通过 RCON clear/give/fill 改写真实世界，需所有者明确授权）
+  - [ ] 单 bot 行走、深水、隧道、爬升、超时/中断
 
 ## Non-negotiable invariants
 

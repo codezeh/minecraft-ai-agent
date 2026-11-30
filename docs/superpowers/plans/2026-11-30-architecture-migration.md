@@ -398,11 +398,11 @@ Expected: 三者全绿。
 
 ## W4: Terrain and Navigation
 
-> **2026-11-30 状态：W4a/W4b/W4c 已完成，W4d-W4g 待续。**
+> **2026-11-30 状态：W4a-W4f 已完成；W4g 的真机改写场景待授权。**
 > request-terrain 已走 controller -> terrain service -> runtime forwarding；agent get-terrain 的视图组装已下沉到
 > logic/terrain/agent.js；失败记忆的 key 不一致已修复并由合成地形单测锁定。
-> 地形 DAO/扫描/查询拆分与导航纯核心迁移仍按
-> docs/superpowers/plans/2026-11-30-w4-terrain-navigation.md 执行，不能把当前状态标成 W4 完成。
+> terrain DAO/scan/read/fail、navigation 纯核心和 executor 策略已落地并通过离线与真实地图指纹。
+> 真机 S2/S3 与 request-terrain 浏览器闭环仍待执行（会改写真实世界，需明确授权）。
 
 **Target files:** `src/logic/terrain/**`, `src/logic/navigation/**`, `src/dao/terrain.js`, `src/controller/relay_controller.js`.
 
