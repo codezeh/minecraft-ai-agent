@@ -4,6 +4,11 @@
 > 结论：**五道验收全过**（证据在文末「验证命令与结果」）。本轮是**补齐覆盖面 + 接线 + 门禁可用**，
 > 不是重建：`src/api/` 原有的 `board.js` / `connection.js` / `events.js` / `json_schema.js` 一行未动。
 
+> **2026-11-30 后续更新（W1）**：board 的 `list/get/set-state` 已完成契约登记并进入
+> `EVENT_SCHEMAS` / `SCHEMAS` 与生成类型；下文 §1.1 / §6.3 中“board 未进生成清单”“应答只登记地形”
+> 的描述是当时的执行记录，不代表当前状态。当前事实以 `src/api/index.js`、`web/src/api/types.gen.ts`
+> 和 `docs/arch/00-分层设计.md` 为准。
+
 ## 1. 补齐/新增的 schema 清单
 
 ### 1.1 已有、本轮**未重写**（登记清楚，便于判断"哪些是真做过")
