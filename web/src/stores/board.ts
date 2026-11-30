@@ -303,8 +303,8 @@ export async function refreshNightBoard(agentName?: string): Promise<void> {
   night.loading = true
   try {
     const [openRes, allRes] = await Promise.all([
-      request<{ ok: boolean; jobs?: Job[]; reason?: string }>('board:list', { scope: 'all', openOnly: true, limit: 500 }),
-      request<{ ok: boolean; jobs?: Job[]; reason?: string }>('board:list', { scope: 'all', openOnly: false, limit: 500 }),
+      request<BoardListResponse>('board:list', { scope: 'all', openOnly: true, limit: 500 }),
+      request<BoardListResponse>('board:list', { scope: 'all', openOnly: false, limit: 500 }),
     ])
     if (seq !== nightSeq) return
     const rows: Job[] = []
@@ -345,10 +345,10 @@ export async function refreshNight(agentName?: string): Promise<void> {
       request<{ ok: boolean; jobs?: PanelJob[]; code?: string; message?: string }>(
         'job:list', name, { limit: 50 },
       ),
-      request<{ ok: boolean; jobs?: Job[]; reason?: string }>(
+      request<BoardListResponse>(
         'board:list', { scope: 'all', openOnly: true, limit: 500 },
       ),
-      request<{ ok: boolean; jobs?: Job[]; reason?: string }>(
+      request<BoardListResponse>(
         'board:list', { scope: 'all', openOnly: false, limit: 500 },
       ),
     ])
