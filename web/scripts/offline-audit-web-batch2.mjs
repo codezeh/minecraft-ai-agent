@@ -166,7 +166,8 @@ const check = (name, cond, detail = '') => {
   const canvas = read('src/components/TerrainCanvas.vue')
   check('WEB-004 失败点写入前先确保容量（ensureCapacity）',
     /function ensureCapacity/.test(canvas) && /failMesh = ensureCapacity\(/.test(canvas))
-  check('WEB-004 容量不足时重建且显式记录 _cap', /_cap\s*=\s*Math\.max\(1, needed\)/.test(canvas))
+  check('WEB-004 容量不足时重建并把容量记录到 WeakMap',
+    /CAPACITY\.set\(next,\s*Math\.max\(1,\s*needed\)\)/.test(canvas) && /function capacityOf/.test(canvas))
   check('WEB-005 标记只建一次（markerBuilt 守卫）',
     /let markerBuilt = false/.test(canvas) && /if\s*\(!markerBuilt\)/.test(canvas))
   check('WEB-005 不再每次 clear() 重建标记', !/markerGroup\.clear\(\)\s*\n\s*const mk = props\.marker/.test(canvas))
@@ -175,7 +176,7 @@ const check = (name, cond, detail = '') => {
   check('WEB-010 矩阵/count 变更后重算包围球',
     /function refreshBounds/.test(canvas) && /computeBoundingSphere/.test(canvas))
   check('WEB-010 面实例与失败点都调用了 refreshBounds',
-    (canvas.match(/refreshBounds\(mesh\)/g) || []).length >= 2
+    (canvas.match(/refreshBounds\((?:target|mesh)\)/g) || []).length >= 2
     && (canvas.match(/refreshBounds\(failMesh\)/g) || []).length >= 2)
 }
 

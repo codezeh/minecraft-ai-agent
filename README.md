@@ -120,6 +120,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/e2e.ps1 -Scenario re
 运行目录）。它**复用** `data/server-test` 里的 `libraries/ versions/ cache/`（junction，只读）——
 干净检出里没有那三个目录时，体检会明确说出「从跑过的 `data/server` 复制过来」这条修法。
 
+## 统一测试入口（本地 / CI 同一套命令）
+
+```powershell
+# 只检查环境与命令顺序，不跑测试
+pwsh -NoProfile -File scripts/test-all.ps1 -DryRun
+
+# 完整跑：根仓回归 + 组合锁 + mindcraft 全量门禁 + web 单测
+pwsh -NoProfile -File scripts/test-all.ps1
+
+# 只跑前端离线单测
+node web/scripts/run-unit.mjs
+```
+
+`scripts/test-all.ps1` 是本地与 GitHub Actions 共用的唯一测试入口，避免 CI 和本地各维护一份命令清单。CI 的父仓/子仓组合以 `compat.lock.json` 为准，子仓提交必须已经推到远端，否则 Actions 会在检出子仓时直接失败。
+
+> `compat-lock.mjs --verify` 按设计拒绝脏工作树：本地有未提交改动时，第 3 步会红。这是发布门禁，不是测试脚本坏了；提交后或在干净检出/CI 中再跑完整入口。
+
 ## 备份与恢复（手动 / 自动 / 演练）
 
 备份是**冷备**：先优雅关服再备。运行期 Paper 独占 `world/session.lock` 并缓存 `region/*.mca`，

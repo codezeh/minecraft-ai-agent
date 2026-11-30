@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - panel-main
+      - 'codex/**'
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Windows / full local gate
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout parent
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # The repository stores parent and mindcraft on different branches.
+      # compat.lock.json is the single source of truth for the exact child commit.
+      - name: Resolve pinned mindcraft commit
+        id: child
+        shell: pwsh
+        run: |
+          $lock = Get-Content compat.lock.json -Raw | ConvertFrom-Json
+          if (-not $lock.mindcraft.commit) {
+            throw 'compat.lock.json has no mindcraft.commit'
+          }
+          "sha=$($lock.mindcraft.commit)" >> $env:GITHUB_OUTPUT
+
+      - name: Checkout mindcraft at pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ steps.child.outputs.sha }}
+          path: mindcraft
+          fetch-depth: 1
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            mindcraft/package-lock.json
+            web/package-lock.json
+
+      - name: Install mindcraft dependencies
+        working-directory: mindcraft
+        shell: pwsh
+        run: npm ci
+
+      - name: Install web dependencies
+        working-directory: web
+        shell: pwsh
+        run: npm ci
+
+      # Keep this aligned with the local entrypoint. CI must not maintain a
+      # second, drifting list of test commands.
+      - name: Run unified test gate
+        shell: pwsh
+        run: ./scripts/test-all.ps1
+
+

@@ -25,6 +25,11 @@ export const REPO_ROOT = path.resolve(WEB_ROOT, '..')
 /** 一次测试进程共用的临时目录。 */
 export const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'r8-p2-'))
 
+// 每个测试进程退出时清掉自己的系统临时目录（esbuild 产物与 stub）。
+process.once('exit', () => {
+  try { fs.rmSync(tmpRoot, { recursive: true, force: true }) } catch { /* Windows 上偶发占用时留给系统清理 */ }
+})
+
 /**
  * 删掉标记段（BEGIN…END 之间的行，含标记行本身）。
  * 找不到标记直接抛错 —— 否则"变异体没生效"会被误读成"断言确实绿"。
@@ -82,7 +87,11 @@ export async function loadVariant({ entry, tag, stripLabels = [], stubs = {}, tr
     platform: 'node',
     write: false,
     logLevel: 'silent',
-    define: { 'process.env.NODE_ENV': '"development"' },
+    define: {
+      'process.env.NODE_ENV': '"development"',
+      'import.meta.env.DEV': 'true',
+      'import.meta.env.PROD': 'false',
+    },
     plugins: [{
       name: 'r8-p2-fixture',
       setup(b) {

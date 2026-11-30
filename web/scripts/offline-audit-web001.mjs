@@ -11,7 +11,7 @@
  * 修复口径：
  *   1. 没连接 ⇒ `request()` 立即以 `OFFLINE` 拒绝，**不 emit**（因此进不了缓冲区）；
  *   2. 已发出但无回执 ⇒ 以 `UNKNOWN_RESULT` 拒绝，文案表达"结果未知"（不许当确定失败重试）；
- *   3. 有副作用的裸 emit（say / agentAction / act）改走 `emitControl()`，断线不发。
+ *   3. 有副作用的裸 emit（say / agentAction / act）改走 `emitControl()` / `emitControlWithId()`，断线不发。
  *
  * 怎么做到"跑真实代码"：用 esbuild（vite 自带，已在 devDependencies 里）把
  * `src/api/socket.ts` 打包成 ESM，并把 `socket.io-client` 换成**记录用假 socket**。
@@ -166,7 +166,8 @@ const agentsSrc = readSrc('src/stores/agents.ts')
 const setupSrc = readSrc('src/views/SetupView.vue')
 
 check('E agents.ts 的 say() 走 emitControl', /emitControl\('send-message'/.test(agentsSrc))
-check('E agents.ts 的 agentAction() 走 emitControl', /emitControl\(evt, a\.name\)/.test(agentsSrc))
+check('E agents.ts 的 agentAction() 走幂等控制发送（emitControlWithId）',
+  /emitControlWithId\(evt,\s*rid,\s*a\.name\)/.test(agentsSrc))
 check('E agents.ts 不再裸 socket.emit(\'send-message\')', !/socket\.emit\('send-message'/.test(agentsSrc))
 check('E SetupView 的 act() 走 emitControl', /emitControl\(evt, name\)/.test(setupSrc))
 check('E SetupView 不再在 act 里裸 socket.emit(evt', !/socket\.emit\(evt, name\)/.test(setupSrc))

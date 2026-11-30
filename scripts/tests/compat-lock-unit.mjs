@@ -101,6 +101,17 @@ export function attachBoard(socket) {
   socket.on('board:set-state', (state, ack) => ack?.({ ok: true }))
 }
 `
+
+const SERVER_PANEL_JOBS = `// 单测夹具：模拟 panel_job_server.js 的作业协议注册
+export function attachPanelJobServer(io) {
+  io.on('connection', (socket) => {
+    socket.on('job:list', (agentName, payload, ack) => ack?.({ ok: true, jobs: [] }))
+    socket.on('job:stop', (agentName, jobId, ack) => ack?.({ ok: true }))
+    socket.on('job:retry', (agentName, jobId, ack) => ack?.({ ok: true }))
+    socket.on('job:state', (agentName, view) => { void agentName; void view })
+  })
+}
+`
 const UI_MAIN = `// 单测夹具：模拟 web/src 里通过统一封装发事件的调用点
 export function boot(request: (e: string) => Promise<unknown>) {
   void request('get-settings')
@@ -136,6 +147,7 @@ function makeFixturePair(root) {
   gitMust(child, ['init', '--quiet'], '子仓 git init 失败')
   writeFile(path.join(child, 'src', 'mindcraft', 'mindserver.js'), SERVER_MIND)
   writeFile(path.join(child, 'src', 'agent', 'library', 'board_server.js'), SERVER_BOARD)
+  writeFile(path.join(child, 'src', 'agent', 'library', 'panel_job_server.js'), SERVER_PANEL_JOBS)
   gitMust(child, ['add', '-A'], '子仓 git add 失败')
   gitMust(child, ['commit', '--quiet', '-m', 'fixture: 子仓基线'], '子仓提交失败')
 
