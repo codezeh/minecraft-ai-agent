@@ -10,6 +10,14 @@ import {
   FIRST_NIGHT_COMMAND as firstNightCommand,
   type StopAck,
 } from '../api/first-night-core'
+import type {
+  BoardJobView,
+  BoardListRequest,
+  BoardListResponse,
+  BoardScope,
+  BoardSetStateRequest,
+  BoardSetStateResponse,
+} from '../api/types'
 
 /**
  * #68：任务板最小入口（后端 board:* 早就有，前端一直零入口）。
@@ -22,27 +30,8 @@ import {
  * 契约（board_server.js）：`board:list {scope:'all',openOnly,limit}` → `{ok,jobs}`；
  * `board:set-state {id,state}` → `{ok,job}`；面板连接（role=panel）允许改任意单。
  */
-export interface Job {
-  id: string
-  kind?: string
-  title?: string | null
-  skill?: string
-  args?: any
-  priority?: number
-  assignee?: string | null
-  state: string
-  attempts?: number
-  lease?: { owner: string | null; until: number | null }
-  progress?: any
-  result?: any
-  interrupted?: any
-  createdAt?: number
-  updatedAt?: number
-  /** 子单指回父单（`strat_first_night` 用它把六步挂在一张父单下）。 */
-  parentId?: string | null
-  /** 这一步"为什么要做"（`board_store` 的 `why`，06 §4）。 */
-  why?: string | null
-}
+/** 任务板条目：以生成契约为唯一来源；外部继续从本模块导入 `Job`。 */
+export type Job = BoardJobView
 
 const TERMINAL = new Set(['done', 'failed', 'cancelled'])
 /** 允许"重试"（回到 ready）的源状态 —— 与 board_store 的 TRANSITIONS 对齐。 */
@@ -120,13 +109,18 @@ export async function refreshBoard(): Promise<void> {
   board.loading = true
   board.error = ''
   try {
-    const r = await request<{ ok: boolean; jobs?: Job[]; reason?: string }>('board:list', {
-      scope: 'all',
+    const scope: BoardScope = 'all'
+    const req: BoardListRequest = {
+      scope,
       openOnly: board.openOnly,
       limit: 200,
-    })
+    }
+    const r = await request<BoardListResponse>('board:list', req)
     if (seq !== boardSeq) return // RACE-GUARD board：旧回执到达 ⇒ 丢弃（不覆盖新列表）
-    if (!r?.ok) { board.error = r?.reason || '读取任务板失败'; return }
+    if (!r.ok) {
+      board.error = r.reason || r.code || '读取任务板失败'
+      return
+    }
     board.jobs = Array.isArray(r.jobs) ? r.jobs : []
   } catch (e: any) {
     if (seq !== boardSeq) return
@@ -153,17 +147,20 @@ export async function retryJob(j: Job): Promise<boolean> {
 
 function jobKey(j: Job): string { return String(j.id) }
 
-async function setState(id: string, state: string, okText: string): Promise<boolean> {
+async function setState(
+  id: string,
+  state: BoardSetStateRequest['state'],
+  okText: string,
+): Promise<boolean> {
   if (board.busy[id]) return false
   board.busy[id] = true
   board.error = ''
   board.notice = ''
   try {
-    const r = await request<{ ok: boolean; job?: Job; reason?: string; code?: string }>(
-      'board:set-state', { id, state },
-    )
-    if (!r?.ok) { board.error = describe(r); return false }
-    board.notice = `${id} ${okText}`
+    const req: BoardSetStateRequest = { id, state }
+    const r = await request<BoardSetStateResponse>('board:set-state', req)
+    if (!r.ok) { board.error = describe(r); return false }
+    board.notice = `${r.job.id} ${okText}`
     await refreshBoard()
     return true
   } catch (e: any) {
