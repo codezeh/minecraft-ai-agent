@@ -59,6 +59,7 @@ import { describeRegistry, registerService, __unregisterForTests as unregisterFo
 import { board } from '../service/board.js';
 import { terrain } from '../service/terrain.js';
 import { connection } from '../service/connection.js';
+import { job } from '../service/job.js';
 import { DEPLOYMENT_MODES, describeDeploymentModes, isDeploymentMode, inspectDeploymentDeclaration, DEPLOYMENT_DECLARATION } from '../service/deployment.js';
 
 import { createLocalBoardImpl } from './board/local.js';
@@ -67,6 +68,8 @@ import { createLocalTerrainImpl } from './terrain/local.js';
 import { createRemoteTerrainImpl } from './terrain/remote.js';
 import { createLocalConnectionImpl } from './connection/local.js';
 import { createRemoteConnectionImpl } from './connection/remote.js';
+import { createLocalJobImpl } from './job/local.js';
+import { createRemoteJobImpl } from './job/remote.js';
 
 /**
  * 部署形态常量（**单一真源在 `service/deployment.js`**，这里只做本模块的入口再导出，
@@ -314,6 +317,7 @@ export function assemble(options = {}) {
         { domain: 'board', facade: board, factory: isRemote ? createRemoteBoardImpl : createLocalBoardImpl },
         { domain: 'terrain', facade: terrain, factory: isRemote ? createRemoteTerrainImpl : createLocalTerrainImpl },
         { domain: 'connection', facade: connection, factory: isRemote ? createRemoteConnectionImpl : createLocalConnectionImpl },
+        { domain: 'job', facade: job, factory: isRemote ? createRemoteJobImpl : createLocalJobImpl },
     ];
     const services = options.services || defaultServices;
 
@@ -420,7 +424,7 @@ export function currentDeployment() {
  * @param {Array<object>} [facades] 要撤销的门面；默认三个默认域
  * @returns {string[]} 实际被撤销的服务名（便于自测断言）
  */
-export function __resetAssemblyForTests(facades = [board, terrain, connection]) {
+export function __resetAssemblyForTests(facades = [board, terrain, connection, job]) {
     startupResult = null;
     const cleared = [];
     for (const facade of facades) {

@@ -57,30 +57,12 @@ const RATE = Object.freeze({ list: [60, 60_000], control: [30, 60_000] });
  *   顺序与 `panel_jobs.snapshot()` 保持一致（本文件的字段序是快照的子序列），
  *   这样两份清单可以逐项对照，将来漏字段一眼能看出来。
  */
-const WIRE_FIELDS = Object.freeze([
-    'id', 'agent', 'command', 'message', 'state', 'attempt', 'retryOf', 'previousFailure',
-    'progress', 'reason', 'detail', 'settledBy',
-    'executed', 'executedAt', 'executedLabel',
-    'createdAt', 'updatedAt', 'startedAt', 'endedAt', 'why',
-]);
+import { jobWireFrame } from '../../logic/job/wire.js';
+
+export { jobWireFrame };
 
 const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 
-/** 把 agent 推上来的作业快照压成白名单对象（不认识的字段一律丢掉）。 */
-export function jobWireFrame(view) {
-    if (!view || typeof view !== 'object') return null;
-    const out = {};
-    for (const k of WIRE_FIELDS) {
-        if (Object.prototype.hasOwnProperty.call(view, k)) out[k] = view[k];
-    }
-    if (!str(out.id, 64)) return null;
-    return out;
-}
-
-/**
- * 把面板发来的一串参数解析成 `{args, ack}`：最后一个函数参数是 ack。
- * @param {any[]} rawArgs
- */
 function splitAck(rawArgs) {
     const list = Array.isArray(rawArgs) ? [...rawArgs] : [];
     let ack = () => {};
