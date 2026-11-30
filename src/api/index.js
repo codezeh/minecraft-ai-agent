@@ -78,6 +78,13 @@ export const EVENT_SCHEMAS = new Map([
         summary: '取消/暂停/恢复任务单（state 使用完整 JOB_STATE 枚举）',
         source: "board_server.js socket.on('board:set-state', (payload, cb)) → ack({ok:true,job})",
     }],
+    ['board:add', {
+        schema: boardApi.BoardAddRequest,
+        response: boardApi.BoardAddResponse,
+        direction: 'in',
+        summary: '新增任务单；adapter 还负责技能/参数、身份、限流与未终结单上限',
+        source: "board_server.js socket.on('board:add', (job, cb)) → controller → service",
+    }],
     ['start-agent', {
         schema: agentsApi.AgentControlArgs,
         direction: 'in',
@@ -130,6 +137,8 @@ export const SCHEMAS = Object.freeze({
     BoardState: boardApi.BoardState,
     BoardScope: boardApi.BoardScope,
     BoardJobView: boardApi.BoardJobView,
+    BoardAddRequest: boardApi.BoardAddRequest,
+    BoardAddResponse: boardApi.BoardAddResponse,
     BoardListRequest: boardApi.BoardListRequest,
     BoardListResponse: boardApi.BoardListResponse,
     BoardGetRequest: boardApi.BoardGetRequest,

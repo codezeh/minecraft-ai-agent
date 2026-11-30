@@ -19,6 +19,7 @@ const spyJob = { id: 'j-spy', state: 'paused', priority: 5 };
 const spy = {
     listJobs() { return { jobs: [], scope: 'all' }; },
     getJob() { return null; },
+    addJob() { throw new Error('not used'); },
     countJobs() { return {}; },
     setState(input, context) {
         calls.push({ input, context });

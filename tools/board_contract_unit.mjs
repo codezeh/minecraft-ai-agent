@@ -236,6 +236,32 @@ check('board:set-state failure response passes', () => {
     parseEventResponseOk('board:set-state', { ok: false, code: 'LEASE_STALE', reason: 'stale attempt' });
 });
 
+check('BoardAddRequest accepts a valid add payload and rejects missing skill/priority', () => {
+    const parsed = parseEventOk('board:add', {
+        skill: 'collect',
+        args: { block: 'oak_log' },
+        state: 'ready',
+        priority: 5,
+        maxAttempts: 3,
+        futureClientHint: true,
+    });
+    assert.equal(parsed.skill, 'collect');
+    assert.equal(parsed.priority, 5);
+
+    const missing = parseEvent('board:add', { args: {} });
+    assert.equal(missing.ok, false);
+    assert.ok(missing.reason.includes('skill'), missing.reason);
+
+    const high = parseEvent('board:add', { skill: 'collect', priority: 99 });
+    assert.equal(high.ok, false);
+    assert.ok(high.reason.includes('priority'), high.reason);
+});
+
+check('board:add success/failure responses pass contract', () => {
+    parseEventResponseOk('board:add', { ok: true, id: validJob().id, job: validJob() });
+    parseEventResponseOk('board:add', { ok: false, code: 'NO_TARGET', reason: 'parent missing' });
+});
+
 check('board:list response rejects a job missing id and names jobs.0.id', () => {
     const job = validJob();
     delete job.id;
@@ -244,16 +270,17 @@ check('board:list response rejects a job missing id and names jobs.0.id', () => 
     assert.ok(r.reason.includes('jobs.0.id'), r.reason);
 });
 
-check('all three board socket events are registered', () => {
+check('all four board socket events are registered', () => {
     const events = new Set(listEventSchemas());
-    for (const evt of ['board:list', 'board:get', 'board:set-state']) {
+    for (const evt of ['board:add', 'board:list', 'board:get', 'board:set-state']) {
         assert.ok(events.has(evt), `${evt} is not registered`);
     }
 });
 
 check('SCHEMAS contains every generated board contract type', () => {
     for (const name of [
-        'BoardJobView', 'BoardListRequest', 'BoardListResponse',
+        'BoardJobView', 'BoardAddRequest', 'BoardAddResponse',
+        'BoardListRequest', 'BoardListResponse',
         'BoardGetRequest', 'BoardGetResponse',
         'BoardSetStateRequest', 'BoardSetStateResponse', 'BoardScope',
     ]) {

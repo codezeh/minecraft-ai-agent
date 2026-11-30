@@ -42,6 +42,7 @@ import { JOB_STATE, ALL_STATES, isTerminal, canTransition } from '../../logic/bo
 import { BOARD_RESULT_CODES } from '../../model/entity/board_job.js';
 export { JOB_STATE, ALL_STATES, isTerminal, canTransition, BOARD_RESULT_CODES };
 import { applyBoardSetState } from '../../logic/board/set_state.js';
+import { applyBoardAdd } from '../../logic/board/add.js';
 export { rowToJob };
 
 // 状态集合、终态判断与合法转移已收口到 logic/board/state.js；
@@ -486,79 +487,11 @@ function mergeProgress(oldP, newP) {
 // ───────────────────────────────────────────────────────────────────────────
 
 /**
- * 生成 id：`j_<yyyyMMdd>_<seq>_<rand>`（保留 06 §4 示例的可读形状）。
- *
- * ★ 2026-11-02 真机验收抓到的 bug：原来只用进程内计数器 `j_<日期>_<0001>`。
- *   计数器**每个进程都从 0 开始**，所以 mindserver 一重启就会生成和库里已有单
- *   **完全相同的 id** → `UNIQUE constraint failed: jobs.id` → 加单直接失败。
- *   而"重启"恰恰是 B1 要支撑的核心场景 —— 这个 id 方案从根上是错的。
- *
- *   修法：日期 + 计数器（可读）+ **进程级随机段**（防跨进程撞号），
- *   并由 `addJob` 在真撞号时重试（极小概率，仍要兜住）。
- */
-let seqCounter = 0;
-const ID_SALT = Math.floor(Math.random() * 0x10000).toString(36).padStart(3, '0');
-
-function newId(now = Date.now()) {
-    const d = new Date(now);
-    const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
-    seqCounter = (seqCounter + 1) % 10000;
-    return `j_${ymd}_${String(seqCounter).padStart(4, '0')}_${ID_SALT}`;
-}
-
-/**
- * 加一张单。
- *
- * @param {object} db
- * @param {object} job 不含 id/state 也可（会补）
- * @param {object} [opts] { now }
- * @returns {object} 落库后的任务单
+ * 兼容 facade：旧调用方仍可用 addJob(db, job, opts)。
+ * 真正的默认值、id 生成与 INSERT 已迁入 logic/board/add.js。
  */
 export function addJob(db, job, opts = {}) {
-    const now = opts.now ?? Date.now();
-    const state = job.state ?? JOB_STATE.READY;      // 个人单加进来就是 ready（B1 不做 dependsOn 门）
-    if (!ALL_STATES.has(state)) throw new Error(`addJob: 非法状态 ${state}`);
-
-    const insertId = job.id ?? newId(now);
-    try {
-        return insertJobRow(db, job, insertId, state, now);
-    } catch (e) {
-        // 万一还是撞号（多进程同 salt / 外部指定了重复 id）：换个 id 再试一次，
-        // **不要**把 `UNIQUE constraint failed` 这种底层错误抛给调用方。
-        if (job.id || !/UNIQUE constraint failed: jobs\.id/.test(String(e?.message ?? ''))) throw e;
-        return insertJobRow(db, job, newId(now + 1), state, now);
-    }
-}
-
-/** 真正执行 INSERT 的那一步（addJob 里唯一会因撞号失败的地方）。 */
-function insertJobRow(db, job, id, state, now) {
-    boardDao.insertJobRow(db, [
-        id,
-        job.kind ?? 'personal',
-        job.parentId ?? null,
-        job.title ?? null,
-        job.skill ?? null,
-        j(job.args ?? {}),
-        job.why ?? null,
-        Number.isFinite(job.priority) ? job.priority : 5,
-        job.source ?? null,
-        job.assignee ?? null,
-        j(job.requires ?? null),
-        j(job.claims ?? null),
-        state,
-        0,
-        Number.isFinite(job.maxAttempts) ? job.maxAttempts : DEFAULT_MAX_ATTEMPTS,
-        null, null,
-        j(job.progress ?? null),
-        j(job.checkpoint ?? null),
-        j(job.result ?? null),
-        j(job.interrupted ?? null),
-        job.notBefore ?? null,
-        job.repeat?.everyMs ?? null,
-        j(job.dependsOn ?? null),
-        now, now,
-    ]);
-    return getJob(db, id);
+    return applyBoardAdd({ db }, job, opts);
 }
 
 /** 读一张单。 */

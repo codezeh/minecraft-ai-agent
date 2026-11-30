@@ -62,7 +62,7 @@
 | `assemble.js` | **已实现**：形态解析 + 注册 + 自描述；重复装配会抛错；`assembleAtStartup()` 记忆化、不抛（启动路径用） |
 | `connection/local.js` | `describeDeployment()` **已实现**；`connect`/`disconnect` 占位 |
 | `connection/remote.js` | 全部占位（含 `describeDeployment`，它会返回"我是占位"的 warning） |
-| `board/{local,remote}.js` | `local` 的 `list/get/setState/count` 已接入；`remote` 仍是显式未实现骨架（`setState` 也会抛 `NotImplementedError`，并带同一份缺失协议清单） |
+| `board/{local,remote}.js` | `local` 的 `list/get/addJob/setState/count` 已接入；`remote` 仍是显式未实现骨架（写方法会抛 `NotImplementedError`，并带同一份缺失协议清单） |
 | `terrain/{local,remote}.js` | 占位，消息里写明迁移前置（先把 terrain3d 的 SQL 抽到 dao） |
 
 **P3（2026-11-16）落地的是"选择器"而不是"远程实现"**：`mindcraft.js` 的 `init()` 启动时调

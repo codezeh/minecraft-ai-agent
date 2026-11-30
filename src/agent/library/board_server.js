@@ -49,7 +49,7 @@ import { normalizeReportedItems, normalizeClaimKeys } from './board_claims.js';
 //   `recordEvent` 是全仓唯一事件写入口（global_store.js 是表结构的唯一拥有者），这里只转调。
 //   ⚠ 静态 import 是安全的：`openGlobalDb()` 是惰性的，没有业务动作就不会建库/写盘。
 import { recordEvent } from '../../mindcraft/global_store.js';
-import { handleListJobs, handleGetJob, handleSetState } from '../../controller/board_controller.js';
+import { handleAddJob, handleListJobs, handleGetJob, handleSetState } from '../../controller/board_controller.js';
 import { bindBoardHandle, getBoardHandle, isBoardHandleBound, unbindBoardHandle } from '../../logic/board/runtime.js';
 import { board } from '../../service/board.js';
 import { isRegistered, registerService } from '../../service/registry.js';
@@ -621,7 +621,7 @@ export function attachBoardServer(deps = {}) {
         });
 
         // ── add：校验 → 入库 → 推 changed（R6 #16：限流 + 未终结单上限）────
-        socket.on('board:add', (job, cb) => {
+        socket.on('board:add', async (job, cb) => {
             try {
                 // ① 先问"这个技能在注册表里存在吗"（全局第一道）
                 const v = validateIncomingJob(job, { registry, validateArgs });
@@ -689,9 +689,18 @@ export function attachBoardServer(deps = {}) {
                     });
                 }
 
-                const created = addJob(db, v.job, { now: now() });
-                changed(created, 'added');
-                ack(cb, { ok: true, id: created.id, job: created });
+                const result = await handleAddJob(v.job, { now: now() });
+                if (!result.ok) {
+                    const failure = {
+                        ok: false,
+                        code: result.code ?? BAD_REQUEST,
+                        reason: result.detail ?? '新增任务失败',
+                    };
+                    if (result.issues) failure.issues = result.issues;
+                    return ack(cb, failure);
+                }
+                changed(result.job, 'added');
+                ack(cb, result);
             } catch (e) {
                 ack(cb, { ok: false, reason: String(e?.message ?? e) });
             }

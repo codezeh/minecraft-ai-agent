@@ -15,6 +15,7 @@ import {
 } from '../../dao/board.js';
 import { LayerError } from '../../model/errors.js';
 import { mapBoardRow } from './mapper.js';
+import { applyBoardAdd } from './add.js';
 import { applyBoardSetState } from './set_state.js';
 import { getBoardHandle } from './runtime.js';
 
@@ -64,7 +65,7 @@ function readJob(handle, id) {
 
 /**
  * @param {{mode: 'local'|'remote', source: string, reason: string, networkConfig: object|null}} deps
- * @returns {{listJobs: Function, getJob: Function, setState: Function, countJobs: Function}}
+ * @returns {{listJobs: Function, getJob: Function, addJob: Function, setState: Function, countJobs: Function}}
  */
 export function createLocalBoardImpl(deps) {
     void deps;
@@ -88,6 +89,16 @@ export function createLocalBoardImpl(deps) {
          */
         getJob(id) {
             return readJob(getBoardHandle(), id);
+        },
+
+        /**
+         * 落一张已校验的任务。
+         * @param {object} input
+         * @param {{now?: number}} [context]
+         * @returns {import('../../model/dto/board_dto.js').BoardJobView}
+         */
+        addJob(input, context = {}) {
+            return applyBoardAdd(getBoardHandle(), input, { now: context?.now });
         },
 
         /**

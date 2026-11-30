@@ -200,6 +200,7 @@ const statesOf = (db, ids) => ids.map((id) => getJob(db, id)?.state);
         const mapperUrl = pathToFileURL(join(process.cwd(), 'src', 'logic', 'board', 'mapper.js')).href;
         const stateUrl = pathToFileURL(join(process.cwd(), 'src', 'logic', 'board', 'state.js')).href;
         const setStateUrl = pathToFileURL(join(process.cwd(), 'src', 'logic', 'board', 'set_state.js')).href;
+        const addUrl = pathToFileURL(join(process.cwd(), 'src', 'logic', 'board', 'add.js')).href;
         const entityUrl = pathToFileURL(join(process.cwd(), 'src', 'model', 'entity', 'board_job.js')).href;
         writeFileSync(f, src
             .replace(/from '\.\/bot_paths\.js'/g, `from '${libDir}/bot_paths.js'`)
@@ -208,6 +209,7 @@ const statesOf = (db, ids) => ids.map((id) => getJob(db, id)?.state);
             .replace(/from '\.\.\/\.\.\/logic\/board\/mapper\.js'/g, `from '${mapperUrl}'`)
             .replace(/from '\.\.\/\.\.\/logic\/board\/state\.js'/g, `from '${stateUrl}'`)
             .replace(/from '\.\.\/\.\.\/logic\/board\/set_state\.js'/g, `from '${setStateUrl}'`)
+            .replace(/from '\.\.\/\.\.\/logic\/board\/add\.js'/g, `from '${addUrl}'`)
             .replace(/from '\.\.\/\.\.\/model\/entity\/board_job\.js'/g, `from '${entityUrl}'`), 'utf8');
         // ★ 动态 import 的相对路径是**相对本模块文件**（tools/），不是 cwd →
         //   必须用 `pathToFileURL` 转绝对 URL，否则会去找 tools/tmp/...

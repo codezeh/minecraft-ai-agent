@@ -9,6 +9,7 @@ import { BAD_REQUEST } from '../src/api/protocol_codes.js';
 import { board } from '../src/service/board.js';
 import { registerService, __unregisterForTests } from '../src/service/registry.js';
 import {
+    handleAddJob,
     handleListJobs,
     handleGetJob,
     handleCountJobs,
@@ -36,6 +37,11 @@ const fakeImpl = {
     getJob(id) {
         calls.push({ method: 'getJob', id });
         return id === 'missing' ? null : { ...sampleJob, id };
+    },
+    addJob(input, context) {
+        calls.push({ method: 'addJob', input, context });
+        if (input.skill === 'missing') throw new Error('insert failed');
+        return { ...sampleJob, id: 'job-added', ...input };
     },
     setState(input, context) {
         calls.push({ method: 'setState', input, context });
@@ -109,6 +115,33 @@ try {
             assert.ok(result.issues.length > 0);
             assert.equal(calls.length, 0);
         }
+    });
+
+    await runCase('handleAddJob 校验传输形状并把可信时钟传给 service', async () => {
+        calls.length = 0;
+        const result = await handleAddJob({
+            skill: 'collect',
+            args: { block: 'oak_log' },
+            priority: 4,
+            ignoredByContract: 'kept',
+        }, { now: 4321 });
+        assert.equal(result.ok, true);
+        assert.equal(result.id, 'job-added');
+        assert.equal(result.job.skill, 'collect');
+        assert.equal(calls[0].method, 'addJob');
+        assert.equal(calls[0].context.now, 4321);
+    });
+
+    await runCase('handleAddJob 非法形状返回 BAD_REQUEST，内部异常映射 INTERNAL_ERROR', async () => {
+        calls.length = 0;
+        const bad = await handleAddJob({ args: {} });
+        assert.equal(bad.ok, false);
+        assert.equal(bad.code, BAD_REQUEST);
+        assert.equal(calls.length, 0);
+
+        const internal = await handleAddJob({ skill: 'missing' });
+        assert.equal(internal.ok, false);
+        assert.equal(internal.code, 'INTERNAL_ERROR');
     });
 
     await runCase('handleGetJob 支持裸 string 与 {id} 两种合法形状', async () => {

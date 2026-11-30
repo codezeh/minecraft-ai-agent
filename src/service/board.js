@@ -14,6 +14,8 @@ import { defineService } from './registry.js';
  *   列出任务。返回 `{jobs, scope}`，过滤语义由具体实现保持。
  * @property {(id: string) => import('../model/dto/board_dto.js').BoardJobView|null} getJob
  *   按 id 读取一张任务；不存在返回 null（不是异常）。
+ * @property {(input: object, context?: {now?: number}) => import('../model/dto/board_dto.js').BoardJobView} addJob
+ *   把已通过 adapter 校验的任务落库，返回 ID 已补齐的视图。
  * @property {(input: {id: string, state: string, reason?: string, attemptSeq?: number|null}, context?: {now?: number}) =>
  *   {ok: true, job: import('../model/dto/board_dto.js').BoardJobView}
  *   | {ok: false, code: string, message?: string}} setState
@@ -26,7 +28,7 @@ import { defineService } from './registry.js';
  * 方法名清单 = 契约。改动时必须同步 api、local/remote 实现与装配期检查。
  * @type {readonly string[]}
  */
-export const BOARD_METHODS = Object.freeze(['listJobs', 'getJob', 'setState', 'countJobs']);
+export const BOARD_METHODS = Object.freeze(['listJobs', 'getJob', 'addJob', 'setState', 'countJobs']);
 
 /** @type {BoardServiceContract} */
 export const board = defineService('board', BOARD_METHODS);

@@ -74,9 +74,9 @@ registerService(board, createLocalBoardImpl({ mode: 'local', source: 'unit', rea
 });
 
 try {
-    runCase('service 方法清单精确为 listJobs/getJob/setState/countJobs', () => {
-        assert.deepStrictEqual([...BOARD_METHODS], ['listJobs', 'getJob', 'setState', 'countJobs']);
-        assert.deepStrictEqual(Object.keys(board), ['listJobs', 'getJob', 'setState', 'countJobs']);
+    runCase('service 方法清单精确为 listJobs/getJob/addJob/setState/countJobs', () => {
+        assert.deepStrictEqual([...BOARD_METHODS], ['listJobs', 'getJob', 'addJob', 'setState', 'countJobs']);
+        assert.deepStrictEqual(Object.keys(board), ['listJobs', 'getJob', 'addJob', 'setState', 'countJobs']);
     });
 
     runCase('listJobs 默认 scope=mine，只返回 assignee 为 mine 的单', () => {
@@ -156,6 +156,15 @@ try {
         assert.deepStrictEqual(Object.keys(counts), [...BOARD_STATES]);
         assert.equal(Object.values(counts).every((n) => typeof n === 'number'), true);
     });
+    runCase('addJob 补 id/默认状态/默认尝试次数并返回 mapper DTO', () => {
+        const job = board.addJob({ skill: 'mine', args: { block: 'stone' }, priority: 4 });
+        assert.match(job.id, /^j_\d{8}_\d{4}_[a-z0-9]{3,4}$/);
+        assert.equal(job.state, 'ready');
+        assert.equal(job.maxAttempts, 3);
+        assert.deepStrictEqual(job.args, { block: 'stone' });
+        assert.equal(job.createdAt, job.updatedAt);
+    });
+
     runCase('setState 合法转移返回更新后的 job，并清掉租约', () => {
         db.prepare("UPDATE jobs SET lease_owner='alice', lease_until=? WHERE id='mine-blocked'").run(Date.now() + 60000);
         const result = board.setState({ id: 'mine-blocked', state: 'ready' });

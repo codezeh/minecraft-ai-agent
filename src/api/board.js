@@ -35,6 +35,33 @@ export const BoardState = z.enum(BOARD_STATES);
 export const BoardScope = z.enum(['mine', 'claimable', 'all']);
 
 /**
+ * `board:add` 请求。适配器还会按技能注册表、manifest 参数和 service 规则继续校验；
+ * 这里锁的是传输字段形状与范围，不代表技能一定存在。
+ */
+export const BoardAddRequest = z.looseObject({
+    skill: z.string().min(1),
+    args: z.unknown().optional(),
+    kind: z.string().min(1).optional(),
+    parentId: z.string().min(1).nullable().optional(),
+    title: z.string().nullable().optional(),
+    why: z.string().nullable().optional(),
+    priority: z.number().int().min(0).max(9).optional(),
+    source: z.string().nullable().optional(),
+    assignee: z.string().min(1).nullable().optional(),
+    requires: z.unknown().optional(),
+    claims: z.unknown().optional(),
+    state: BoardState.optional(),
+    maxAttempts: z.number().int().min(1).max(10).optional(),
+    notBefore: z.number().int().nullable().optional(),
+    repeat: z.object({ everyMs: z.number().int() }).nullable().optional(),
+    dependsOn: z.unknown().optional(),
+    progress: z.unknown().optional(),
+    checkpoint: z.unknown().optional(),
+    result: z.unknown().optional(),
+    interrupted: z.unknown().optional(),
+});
+
+/**
  * `board:list` 请求。
  *
  * 兼容真实客户端的 `states: null`（`board_client.refresh()` 会把缺省数组序列化为 null），
@@ -111,6 +138,16 @@ const BoardFailure = z.looseObject({
     reason: z.string().min(1),
 });
 
+/** `board:add` 成功应答：`{ok:true,id,job}`。 */
+export const BoardAddSuccess = z.looseObject({
+    ok: z.literal(true),
+    id: z.string().min(1),
+    job: BoardJobView,
+});
+
+/** `board:add` 完整应答。 */
+export const BoardAddResponse = z.union([BoardAddSuccess, BoardFailure]);
+
 /** `board:list` 的成功应答：真实服务端返回 `{ok:true,jobs,scope}`。 */
 export const BoardListSuccess = z.looseObject({
     ok: z.literal(true),
@@ -160,8 +197,11 @@ export default {
     BOARD_STATES,
     BoardState,
     BoardScope,
+    BoardAddRequest,
     BoardListRequest,
     BoardJobView,
+    BoardAddSuccess,
+    BoardAddResponse,
     BoardListSuccess,
     BoardListResponse,
     BoardGetRequest,

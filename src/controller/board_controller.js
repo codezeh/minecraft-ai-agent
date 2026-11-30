@@ -5,7 +5,7 @@
  * 不直接 import dao/logic，也不在 controller 内复制 board 业务规则。
  */
 
-import { BoardGetRequest, BoardListRequest, BoardSetStateRequest } from '../api/board.js';
+import { BoardAddRequest, BoardGetRequest, BoardListRequest, BoardSetStateRequest } from '../api/board.js';
 import { BAD_REQUEST, INTERNAL_ERROR } from '../api/protocol_codes.js';
 import { board } from '../service/board.js';
 import { LayerError } from '../model/errors.js';
@@ -35,6 +35,29 @@ function validationFailure(parsed) {
         detail: `入参不符合契约：${issues.map((i) => `${i.path}: ${i.message}`).join('；')}`,
         issues,
     };
+}
+
+/**
+ * 处理「新增任务」。
+ *
+ * adapter 已完成技能/参数/身份/限流等前置校验；这里再锁传输形状，
+ * 然后调用 service 落库。时钟只从可信 context 进入，不能来自 payload。
+ *
+ * @param {unknown} raw
+ * @param {{now?: number}} [context]
+ * @returns {Promise<{ok: true, id: string, job: import('../model/dto/board_dto.js').BoardJobView}
+ *                 | {ok: false, code: string, detail: string, issues?: {path: string, message: string}[]}>}
+ */
+export async function handleAddJob(raw, context = {}) {
+    const parsed = BoardAddRequest.safeParse(raw);
+    if (!parsed.success) return validationFailure(parsed);
+
+    try {
+        const job = await board.addJob(parsed.data, context);
+        return { ok: true, id: job.id, job };
+    } catch (err) {
+        return toErrorResult(err);
+    }
 }
 
 /**
