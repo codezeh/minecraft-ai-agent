@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-11-30T08:11:24Z",
+  "verifiedAt": "2026-11-30T08:17:14Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "ba28c732838c16604bdf6a2bbc88e10d83ec5ef2",
-    "short": "ba28c73",
+    "commit": "42f7128d844dda99b13686d55e4090d054d92840",
+    "short": "42f7128",
     "branch": "codex/p1-board-contract",
-    "subject": "chore(api): regenerate board add contract types",
+    "subject": "chore(compat): stamp board add migration",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -19,10 +19,10 @@
     "uiSourceFiles": 50
   },
   "mindcraft": {
-    "commit": "1836ea5e92076cd96eba0332954bbf47a3cf15d9",
-    "short": "1836ea5",
+    "commit": "627ce00ff712c17b12a928cc8a3c732ffe521333",
+    "short": "627ce00",
     "branch": "codex/p1-board-contract",
-    "subject": "chore(web-dist): refresh board add contract build",
+    "subject": "test(board): isolate runtime handle between reserve fixtures",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
