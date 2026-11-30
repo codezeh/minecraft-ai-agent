@@ -1,28 +1,28 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-11-30T05:32:48Z",
+  "verifiedAt": "2026-11-30T06:51:37Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "1e849469a2c141d3b0389af5fffcfb6ac98a3941",
-    "short": "1e84946",
+    "commit": "94df847040a3a31fadb35ee36e652b6730d0e48f",
+    "short": "94df847",
     "branch": "codex/p1-board-contract",
-    "subject": "feat(web): consume generated board contracts",
+    "subject": "test(ops): make server process fixture drive-agnostic",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
     "untrackedCount": 0,
     "untrackedSample": [],
-    "uiSourceHash": "sha256:0c5305298f4a66269679db06c6d0b6e34cf9a0d828ab240607e9bdfeb62f5f87",
+    "uiSourceHash": "sha256:4f0d4ca9ecafa3f13838bdab2398544132609f67fb34b990d074dc5db9d92a51",
     "uiSourceFiles": 50
   },
   "mindcraft": {
-    "commit": "c07154f509ce77182d15f638b9379f99156f3b96",
-    "short": "c07154f",
+    "commit": "abb06f3284a0f1f0349ee3cdc14d49dcd4c6af67",
+    "short": "abb06f3",
     "branch": "codex/p1-board-contract",
-    "subject": "chore(web-dist): rebuild after board contract types",
+    "subject": "refactor(board): route read path through service and controller",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -80,7 +80,7 @@
     "sources": [
       {
         "path": "mindcraft/src/agent/library/board_server.js",
-        "sha256": "914312935444f336669108ab44d0b89f3ec452512aba81cb9ccbd65634c5e21b"
+        "sha256": "ca2d488b8ccb95a81abedb5ba43b403ce91dec7825f0d890c4f9d632e7e58e82"
       },
       {
         "path": "mindcraft/src/agent/library/panel_job_server.js",
@@ -88,7 +88,7 @@
       },
       {
         "path": "mindcraft/src/mindcraft/mindserver.js",
-        "sha256": "296b9611c26ba417ca3bfa8c28c973fbf77c01df320c76e554cc62f3043e54c0"
+        "sha256": "6de89fdbd96a87e6fee8dc9733c3cb716402a5a93a54665d8b4d07c6cd3fae76"
       },
       {
         "path": "web/src/App.vue",
@@ -100,7 +100,7 @@
       },
       {
         "path": "web/src/api/first-night-core.ts",
-        "sha256": "0c6878206be43ee1750f3534241368b13b20cb995884e98530642b437677369d"
+        "sha256": "d0d739467c47d358f1954f44807f0edf1784ebffb663eedbec5b62773598351f"
       },
       {
         "path": "web/src/api/humanize.ts",
@@ -136,7 +136,7 @@
       },
       {
         "path": "web/src/components/FirstNightCard.vue",
-        "sha256": "741b3ca00bade17c8b9fda0313143a4899277d3168cb45c23fbcba024a6542b6"
+        "sha256": "f75960d5f6ce524a9f309ed862c56ddb894f6a1998ae29c275079afd2bbf8615"
       },
       {
         "path": "web/src/components/IdentityPanel.vue",
@@ -192,7 +192,7 @@
       },
       {
         "path": "web/src/stores/board.ts",
-        "sha256": "a8876de57c14029bc8eb67682c2abba0222cb4bea260b7b5fcf864267d2dd8a9"
+        "sha256": "e7760ec552184c547e7ab6d99c62c3189435c6b17d34e48f2bb0816b2f543c42"
       },
       {
         "path": "web/src/stores/clock.ts",
@@ -278,7 +278,7 @@
           "web/src/stores/board.ts:348",
           "web/src/stores/board.ts:351"
         ],
-        "serverHandler": "mindcraft/src/agent/library/board_server.js:664",
+        "serverHandler": "mindcraft/src/agent/library/board_server.js:681",
         "serverHandlerCount": 1
       },
       {
@@ -287,7 +287,7 @@
         "uiSites": [
           "web/src/stores/board.ts:161"
         ],
-        "serverHandler": "mindcraft/src/agent/library/board_server.js:850",
+        "serverHandler": "mindcraft/src/agent/library/board_server.js:842",
         "serverHandlerCount": 1
       },
       {
