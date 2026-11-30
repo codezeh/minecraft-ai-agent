@@ -120,19 +120,20 @@ function makeBacklog(db) {
 }
 
 // ══════════════════════════════════════════════════════════════════════════
-// ⑤ 接线：两处必须真的把 openOnly 传下去（否则"挂在参数上但没人用"）
+// ══════════════════════════════════════════════════════════════════════════
+// ⑤ 接线：client 必须带 openOnly，logic/local 必须把它并进 DAO 查询
 //    ★ 与 ⑩/⑰ 同一手法：读源码断言 + 内存里摘掉反证守卫有敏感性。
 // ══════════════════════════════════════════════════════════════════════════
 {
     const client = readFileSync('src/agent/library/board_client.js', 'utf8');
-    const server = readFileSync('src/agent/library/board_server.js', 'utf8');
+    const local = readFileSync('src/logic/board/local.js', 'utf8');
 
     const clientWired = client.includes("if (scope === 'claimable')")
         && client.includes('payload.openOnly = true');
-    const serverWired = server.includes("openOnly: f.openOnly === true || scope === 'claimable'");
+    const serverWired = local.includes("openOnly: input.openOnly === true || scope === 'claimable'");
     if (clientWired && serverWired) {
-        okCase('⑤ 接线：client 的 refresh(claimable) 必带 openOnly，server 侧也把它并进 listJobs',
-            'client=1 server=1');
+        okCase('⑤ 接线：client 的 refresh(claimable) 必带 openOnly，logic/local 也把它并进 DAO 查询',
+            'client=1 local=1');
     } else {
         badCase('⑤ 接线缺失（参数传不上去等于没修）', { clientWired, serverWired });
     }

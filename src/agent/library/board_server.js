@@ -49,6 +49,11 @@ import { normalizeReportedItems, normalizeClaimKeys } from './board_claims.js';
 //   `recordEvent` 是全仓唯一事件写入口（global_store.js 是表结构的唯一拥有者），这里只转调。
 //   ⚠ 静态 import 是安全的：`openGlobalDb()` 是惰性的，没有业务动作就不会建库/写盘。
 import { recordEvent } from '../../mindcraft/global_store.js';
+import { handleListJobs, handleGetJob } from '../../controller/board_controller.js';
+import { bindBoardHandle, isBoardHandleBound, unbindBoardHandle } from '../../logic/board/runtime.js';
+import { board } from '../../service/board.js';
+import { isRegistered, registerService } from '../../service/registry.js';
+import { createLocalBoardImpl } from '../../logic/board/local.js';
 import { parseEvent } from '../../api/index.js';
 import { BAD_REQUEST } from '../../api/protocol_codes.js';
 
@@ -228,6 +233,18 @@ export function attachBoardServer(deps = {}) {
     } = deps;
 
     if (!io || !db) throw new Error('attachBoardServer 需要 io 和 db');
+
+    // 独立测试/工具可能只传 db；生产 mindserver 已绑定完整 handle，不覆盖它。
+    const ownsRuntimeHandle = !isBoardHandleBound();
+    if (ownsRuntimeHandle) bindBoardHandle({ db });
+
+    // 直连 board_server 的测试/工具没有走 assembleAtStartup：补一个 local fallback。
+    // 生产启动已装配 local/remote 时 isRegistered(board) 为 true，不会覆盖。
+    if (!isRegistered(board)) {
+        registerService(board, createLocalBoardImpl({
+            mode: 'local', source: 'legacy-board-server', reason: '直接调用 attachBoardServer，未经过启动装配', networkConfig: null,
+        }), { implName: 'board/local-legacy' });
+    }
 
     /**
      * 这块板库属于哪个存档（ADR D6）：反解实现**只在 world_store 一处**，这里只转调。
@@ -660,56 +677,22 @@ export function attachBoardServer(deps = {}) {
             }
         });
 
-        // ── list ────────────────────────────────────────────────────────
-        socket.on('board:list', (filter, cb) => {
+        // ── list（协议 → controller → service → dao）──────────────────────
+        socket.on('board:list', async (filter, cb) => {
             try {
-                const f = parseInbound('board:list', filter, cb);
-                if (f == null) return;
-                const states = f.state ? [f.state] : (Array.isArray(f.states) ? f.states : null);
-
-                // ★ 2026-11-02（t23，captain 拍板）：`scope` 是**显式契约**，不许靠隐式过滤穿透。
-                //
-                //   为什么要有它：客户端原来只会发 `{mine: 自己}`，服务端 `assignee = 自己` 一过滤，
-                //   **共享单（assignee=null）与别的 bot 的单永远拿不到** → 抢占/残局回收对
-                //   真实场景（别人挂的 9 级单）完全不生效，而且**不报错**。
-                //   （"验证场景选错 → 缺陷被绿灯放过"：它只验了"我自己的两张单"。）
-                //
-                //   语义（三档，**未知 scope 必须报错**，不许默默当成 mine 或 all）：
-                //     mine      —— 只看指派给我的（默认，保持旧语义）
-                //     claimable —— 可领的：**共享单（assignee 为空）+ 指派给我的**（与 claimFor 候选一致）
-                //     all       —— 全部（仅面板/调试用）
-                const scope = f.scope ?? 'mine';
-                let listFilter;
-                if (scope === 'mine') {
-                    listFilter = { assignee: f.mine ?? null };
-                } else if (scope === 'claimable') {
-                    listFilter = { claimableFor: f.mine ?? null };
-                    if (!listFilter.claimableFor) return ack(cb, { ok: false, reason: "scope='claimable' 需要 mine（bot 名）" });
-                } else if (scope === 'all') {
-                    listFilter = {};
-                } else {
-                    return ack(cb, { ok: false, reason: `未知 scope「${scope}」（只能是 mine / claimable / all）` });
+                const result = await handleListJobs(filter);
+                if (!result.ok) {
+                    const failure = {
+                        ok: false,
+                        code: result.code ?? BAD_REQUEST,
+                        reason: result.detail ?? '读取任务板失败',
+                    };
+                    if (result.issues) failure.issues = result.issues;
+                    return ack(cb, failure);
                 }
-
-                // ★★★ T30 第14条：**`openOnly` 必须在 SQL 里过滤**。
-                //   `scope='claimable'` 的用途是"抢占判定 / 残局回收"，它绝不能
-                //   被 200 张已完成的历史单挤出窗口（`jobs` 表从不删除，
-                //   `LIMIT 200` + "同级取最老" ⇒ 新单永远进不了视野，且不报错）。
-                // ★ R6 #16：`limit` 先**校验**（负数/超大/非数字一律拒，不静默夹成无上限）。
-                //   以前 `limit: f.limit` 直通 store，而 store 里 `Number.isFinite(-1) === true`
-                //   ⇒ `LIMIT -1` = **无上限**：一次 list 就能把整张历史表灌进 socket。
-                const lim = checkListLimit(f.limit);
-                if (!lim.ok) return ack(cb, { ok: false, code: lim.code, reason: lim.reason });
-                const jobs = listJobs(db, {
-                    states,
-                    ...listFilter,
-                    skill: f.skill ?? null,
-                    openOnly: f.openOnly === true || scope === 'claimable',
-                    limit: lim.limit,
-                });
-                ack(cb, { ok: true, jobs, scope });
+                ack(cb, result);
             } catch (e) {
-                ack(cb, { ok: false, reason: String(e?.message ?? e) });
+                ack(cb, { ok: false, code: BAD_REQUEST, reason: String(e?.message ?? e) });
             }
         });
 
@@ -721,13 +704,22 @@ export function attachBoardServer(deps = {}) {
         //   症状很隐蔽：`board.get()` 永远拿到 null，控制层的 `resolveJob` 就恒走降级 ——
         //   与"没有板"看起来一模一样，但板是好的。
         //   现在两种形状都认（裸 id 也兼容），免得以后有人按旧形状调用。
-        socket.on('board:get', (payload, cb) => {
+        socket.on('board:get', async (payload, cb) => {
             try {
-                const req = parseInbound('board:get', payload, cb);
-                if (req == null) return;
-                const id = typeof req === 'string' ? req : req.id;
-                ack(cb, { ok: true, job: getJob(db, id) });
-            } catch (e) { ack(cb, { ok: false, reason: String(e?.message ?? e) }); }
+                const result = await handleGetJob(payload);
+                if (!result.ok) {
+                    const failure = {
+                        ok: false,
+                        code: result.code ?? BAD_REQUEST,
+                        reason: result.detail ?? '读取任务失败',
+                    };
+                    if (result.issues) failure.issues = result.issues;
+                    return ack(cb, failure);
+                }
+                ack(cb, result);
+            } catch (e) {
+                ack(cb, { ok: false, code: BAD_REQUEST, reason: String(e?.message ?? e) });
+            }
         });
 
         // ── claim：原子领单 ─────────────────────────────────────────────
@@ -1482,7 +1474,10 @@ export function attachBoardServer(deps = {}) {
     try { scanTimer.unref?.(); } catch { /* 不让定时器阻止进程退出 */ }
 
     return {
-        stop() { try { clearInterval(scanTimer); } catch { /* ignore */ } },
+        stop() {
+            try { clearInterval(scanTimer); } catch { /* ignore */ }
+            if (ownsRuntimeHandle) unbindBoardHandle();
+        },
         /** 诊断：谁上报了什么能力。 */
         registrySnapshot() { return new Map(botRegistry); },
     };

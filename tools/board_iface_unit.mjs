@@ -18,6 +18,14 @@ import { ok, isResult, CODES } from '../src/agent/library/contract.js';
 import { openBoard, addJob, getJob, listJobs, JOB_STATE } from '../src/agent/library/board_store.js';
 import { attachBoardServer, validateIncomingJob } from '../src/agent/library/board_server.js';
 import { BoardClient, makeNullBoard, ACK_TIMEOUT_MS } from '../src/agent/library/board_client.js';
+import { unbindBoardHandle } from '../src/logic/board/runtime.js';
+
+/** 每个独立临时板开始前清掉上一块板的 runtime 绑定。 */
+function attachTestServer(opts) {
+    unbindBoardHandle();
+    return attachBoardServer(opts);
+}
+
 
 let pass = 0, fails = 0;
 const okCase = (name, evidence = '') => { pass++; console.log(`PASS ${name} ${evidence}`); };
@@ -166,7 +174,7 @@ function makeFakePair() {
     const { db } = openBoard(dir);
     const { io, clientSocket } = makeFakePair();
     const registry = new Map([['collect', { name: 'collect' }]]);
-    attachBoardServer({
+    attachTestServer({
         io, db, registry,
         validateArgs: (skill, args) => ({ ok: true, args: args ?? {} }),
     });
@@ -200,7 +208,7 @@ function makeFakePair() {
     const dir = join(DIR, 'getbyid');
     const { db } = openBoard(dir);
     const { io, clientSocket } = makeFakePair();
-    attachBoardServer({ io, db, registry: new Map([['collect', {}]]), validateArgs: () => ({ ok: true, args: {} }) });
+    attachTestServer({ io, db, registry: new Map([['collect', {}]]), validateArgs: () => ({ ok: true, args: {} }) });
     const c = new BoardClient({ socket: clientSocket, name: 'alpha', skills: ['collect'], timeoutMs: 500 });
     await c.hello();
     const add = await c.add({ skill: 'collect', args: { count: 2 }, assignee: 'alpha' });
@@ -220,7 +228,7 @@ function makeFakePair() {
 {
     const { db } = openBoard(join(DIR, 'sec1'));
     const { io, clientSocket } = makeFakePair();
-    attachBoardServer({ io, db, registry: new Map([['collect', {}]]), validateArgs: () => ({ ok: true, args: {} }) });
+    attachTestServer({ io, db, registry: new Map([['collect', {}]]), validateArgs: () => ({ ok: true, args: {} }) });
     // 注意：① 和 ①b 是**两条独立防线**，要分别测：
     //   · ①b 管"这只 bot 有没有上报过这个技能"（client 构造时传 skills）
     //   · ①  管"整个注册表里有没有这个技能"
@@ -237,7 +245,7 @@ function makeFakePair() {
 {
     const { db } = openBoard(join(DIR, 'sec1b'));
     const { io, clientSocket } = makeFakePair();
-    attachBoardServer({ io, db, registry: new Map([['collect', {}], ['build', {}]]), validateArgs: () => ({ ok: true, args: {} }) });
+    attachTestServer({ io, db, registry: new Map([['collect', {}], ['build', {}]]), validateArgs: () => ({ ok: true, args: {} }) });
     const c = new BoardClient({ socket: clientSocket, name: 'alpha', skills: ['collect'], timeoutMs: 500 });
     await c.hello();                                     // 只上报了 collect
     const r = await c.add({ skill: 'build', args: {}, assignee: 'alpha' });
@@ -251,7 +259,7 @@ function makeFakePair() {
     const dir = join(DIR, 'sec2');
     const { db } = openBoard(dir);
     const { io, clientSocket } = makeFakePair();
-    attachBoardServer({
+    attachTestServer({
         io, db, registry: new Map([['collect', {}]]),
         validateArgs: (skill, args) => (args?.count > 64
             ? { ok: false, error: 'count 要 1..64' }
@@ -269,7 +277,7 @@ function makeFakePair() {
 {
     const { db } = openBoard(join(DIR, 'sec3'));
     const { io, clientSocket } = makeFakePair();
-    attachBoardServer({ io, db, registry: new Map([['collect', {}]]), validateArgs: () => ({ ok: true, args: {} }) });
+    attachTestServer({ io, db, registry: new Map([['collect', {}]]), validateArgs: () => ({ ok: true, args: {} }) });
     const c = new BoardClient({ socket: clientSocket, name: 'alpha', timeoutMs: 500 });
     const r = await c.add({ skill: 'collect', args: {}, priority: 999, assignee: 'alpha' });
     if (isResult(r) && !r.ok && /priority/.test(r.message)) {
@@ -281,7 +289,7 @@ function makeFakePair() {
 {
     const { db } = openBoard(join(DIR, 'lease'));
     const { io, clientSocket } = makeFakePair();
-    attachBoardServer({ io, db, registry: new Map([['collect', {}]]), validateArgs: () => ({ ok: true, args: {} }) });
+    attachTestServer({ io, db, registry: new Map([['collect', {}]]), validateArgs: () => ({ ok: true, args: {} }) });
     const c1 = new BoardClient({ socket: clientSocket, name: 'alpha', timeoutMs: 500 });
     const c2 = new BoardClient({ socket: clientSocket, name: 'beta', timeoutMs: 500 });
     const add = await c1.add({ skill: 'collect', args: {}, assignee: null });
@@ -322,7 +330,7 @@ function makeFakePair() {
 {
     const { db } = openBoard(join(DIR, 'results'));
     const { io, clientSocket } = makeFakePair();
-    attachBoardServer({ io, db, registry: new Map([['collect', {}]]), validateArgs: () => ({ ok: true, args: {} }) });
+    attachTestServer({ io, db, registry: new Map([['collect', {}]]), validateArgs: () => ({ ok: true, args: {} }) });
     const c = new BoardClient({ socket: clientSocket, name: 'alpha', timeoutMs: 500 });
     const add = await c.add({ skill: 'collect', args: {}, assignee: 'alpha' });
     const results = await Promise.all([

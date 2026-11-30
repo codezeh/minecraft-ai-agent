@@ -9,7 +9,7 @@
  *      「写错」（mode:"xxx" / mode 为空串 / 坏 JSON）⇒ **恰好一行**警告；
  *   ④ 启动日志打印「当前形态：local/remote」，且形态**决定一次**（重复调用不重装配、不换形态）；
  *   ⑤ remote 调用即抛 `NotImplementedError`，消息含**缺失协议清单**；**不许**静默返回空对象；
- *   ⑥ local 路径行为零变化（board 仍是骨架期占位：抛 NotImplemented；connection 自描述可用）。
+ *   ⑥ local 路径可用：board 读路径走已绑定的临时 handle；connection 自描述可用。
  *
  * 不连网络、不起面板、不读仓库真实 config/network.json（全部用临时夹具）。
  *
@@ -36,6 +36,8 @@ import { terrain } from '../src/service/terrain.js';
 import { connection } from '../src/service/connection.js';
 import { DEPLOYMENT_MODES, DEPLOYMENT_MODE_VALUES, isDeploymentMode } from '../src/service/deployment.js';
 import { MISSING_PROTOCOL } from '../src/logic/board/remote.js';
+import { openBoard } from '../src/agent/library/board_store.js';
+import { bindBoardHandle, unbindBoardHandle } from '../src/logic/board/runtime.js';
 
 let pass = 0, fails = 0;
 const okCase = (name, evidence = '') => { pass++; console.log(`PASS ${name} ${evidence}`); };
@@ -308,11 +310,26 @@ const implsOf = (registry) => registry.map((r) => r.impl).join(', ');
     reset();
     assemble({ networkConfigUrl: fixture('local-behavior.json', { deployment: { mode: 'local' } }), env: {} });
 
-    // 6a. board local 仍是骨架期占位（迁移未在本轮发生 —— 不该被本单"顺手实现"）
+    // 6a. board local 已进入读路径实现：绑定临时 handle 后应返回空列表/空计数。
+    const boardDir = join(DIR, 'board-local');
+    mkdirSync(boardDir, { recursive: true });
+    const boardHandle = openBoard(boardDir);
+    bindBoardHandle(boardHandle);
+    let listOut = null;
+    let countsOut = null;
     let boardErr = null;
-    try { board.listJobs({}); } catch (e) { boardErr = e; }
-    const boardUnchanged = boardErr && boardErr.code === 'NOT_IMPLEMENTED'
-        && boardErr.message.includes('board/local.listJobs')
+    try {
+        listOut = board.listJobs({ scope: 'all' });
+        countsOut = board.countJobs();
+    } catch (e) {
+        boardErr = e;
+    } finally {
+        unbindBoardHandle();
+        try { boardHandle.db.close?.(); } catch { /* ignore */ }
+    }
+    const boardWorks = !boardErr
+        && Array.isArray(listOut?.jobs) && listOut.jobs.length === 0 && listOut.scope === 'all'
+        && countsOut && countsOut.pending === 0 && countsOut.done === 0
         && implOf(describeRegistrySnapshot(), 'board') === 'board/local';
 
     // 6b. connection local 的 describeDeployment 本来就是已实现的：本地形态必须仍能自描述
@@ -320,11 +337,11 @@ const implsOf = (registry) => registry.map((r) => r.impl).join(', ');
     const connWorks = info && info.mode === 'local' && info.impl === 'connection/local'
         && Array.isArray(info.warnings) && typeof info.reason === 'string';
 
-    if (boardUnchanged && connWorks) {
-        okCase('⑥ local 行为零变化：board 仍抛占位错、connection 自描述仍可用',
-            `boardErr=${boardErr.code} deployment=${info.mode}/${info.impl}`);
+    if (boardWorks && connWorks) {
+        okCase('⑥ local 行为可用：board 读路径返回空板、connection 自描述仍可用',
+            `board=${listOut.scope}/${listOut.jobs.length} deployment=${info.mode}/${info.impl}`);
     } else {
-        badCase('⑥ local 行为不变', { boardErr: boardErr && boardErr.message, info });
+        badCase('⑥ local 行为', { boardErr: boardErr && boardErr.message, listOut, countsOut, info });
     }
 }
 

@@ -102,7 +102,7 @@ function whyNotImplemented(method, args, modeNote = '') {
  * @param {{mode: 'local'|'remote', source: string, reason: string, networkConfig: object|null}} deps
  *        装配期注入的依赖（形态信息）。远程实现真正落地时需要从 `deps.networkConfig`
  *        取对端地址/凭据 —— 那些字段**现在还不存在**，也正是本文件缺协议的一部分。
- * @returns {{listJobs: Function, countJobs: Function}} 实现对象（方法清单由 service/board.js 约束）
+ * @returns {{listJobs: Function, getJob: Function, countJobs: Function}} 实现对象（方法清单由 service/board.js 约束）
  */
 export function createRemoteBoardImpl(deps) {
     const modeNote = deps && deps.mode ? `（本次形态：${deps.mode}）` : '';
@@ -110,7 +110,7 @@ export function createRemoteBoardImpl(deps) {
     return {
         /**
          * 列出任务。
-         * @param {import('../../api/board.js').ListJobsQuery} [q]
+         * @param {import('../../api/board.js').BoardListRequest} [q]
          * @returns {Promise<import('../../model/dto/board_dto.js').BoardListResultDto>} **不会正常返回**
          * @throws {NotImplementedError} 恒抛（含缺失协议清单）
          */
@@ -120,12 +120,22 @@ export function createRemoteBoardImpl(deps) {
 
         /**
          * 各状态任务计数。
-         * @param {import('../../api/board.js').CountJobsQuery} [q]
+         * @param {object} [q]
          * @returns {Promise<import('../../model/dto/board_dto.js').BoardCountsDto>} **不会正常返回**
          * @throws {NotImplementedError} 恒抛（含缺失协议清单）
          */
         countJobs(q) {
             throw new NotImplementedError('board/remote.countJobs', whyNotImplemented('countJobs', q, modeNote));
+        },
+
+        /**
+         * 读取一张任务单。
+         * @param {string} id
+         * @returns {Promise<import('../../model/dto/board_dto.js').BoardJobView|null>} **不会正常返回**
+         * @throws {NotImplementedError} 恒抛（含缺失协议清单）
+         */
+        getJob(id) {
+            throw new NotImplementedError('board/remote.getJob', whyNotImplemented('getJob', id, modeNote));
         },
     };
 }
