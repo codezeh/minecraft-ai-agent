@@ -29,6 +29,7 @@ import { attachBoardServer } from '../src/agent/library/board_server.js';
 import { BoardClient } from '../src/agent/library/board_client.js';
 import { refreshContainerCache } from '../src/agent/library/board_inventory.js';
 import { store, fetch as fetchFlow } from '../src/agent/library/flow_store.js';
+import { unbindBoardHandle } from '../src/logic/board/runtime.js';
 
 let pass = 0;
 let fails = 0;
@@ -75,6 +76,8 @@ function makeIo() {
 
 /** 一整套真链路：真库 + 真服务端 + 真客户端（名字 = `name` 的 bot）。 */
 async function makeStack({ name = 'alpha', worldId = 'w1', visitor = false } = {}) {
+    // 每个用例一套独立临时库；先解绑上一轮的 runtime handle。
+    unbindBoardHandle();
     const { db } = openBoard(join(DIR, `db${++seq}`));
     const io = makeIo();
     const server = attachBoardServer({
