@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-11-30T07:21:21Z",
+  "verifiedAt": "2026-11-30T07:21:38Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "546d76e8fcb734d491dad8e1f49371adc4a45dd0",
-    "short": "546d76e",
+    "commit": "367862b97d52e04955f07b49e89277302c1017b9",
+    "short": "367862b",
     "branch": "codex/p1-board-contract",
-    "subject": "chore(compat): stamp normalized child tree",
+    "subject": "chore(compat): stamp CI-stable test fixtures",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -19,16 +19,13 @@
     "uiSourceFiles": 50
   },
   "mindcraft": {
-    "commit": "eaddc332e7b0a35c2a4fbaae1d7d85653de28712",
-    "short": "eaddc33",
+    "commit": "def31ef14f4d122610216ae6092cf305dddac627",
+    "short": "def31ef",
     "branch": "codex/p1-board-contract",
-    "subject": "chore(git): normalize remaining JS line endings",
-    "dirty": true,
-    "dirtyCount": 2,
-    "dirtyFiles": [
-      "M tools/identity_binding_unit.mjs",
-      " M tools/opts_cancel_unit.mjs"
-    ],
+    "subject": "test(ci): remove local-machine prerequisites",
+    "dirty": false,
+    "dirtyCount": 0,
+    "dirtyFiles": [],
     "untrackedCount": 0,
     "untrackedSample": []
   },
