@@ -376,8 +376,12 @@ Expected: 三者全绿。
 > **2026-11-30 状态：W3a 已完成**：面板 identity 的 7 条事件、config 的 HTTP GET/PUT、federation 的 10 条 socket 事件均已走
 > `controller → service → logic`；契约已登记，federation 写路径只是 service 对旧密码学/SQL/TOFU 的行为等价委托。
 >
-> **仍属 W3b（未完成，不能误报）**：agent 进程内的 `!claim` / `!recover` 仍直接写身份文件，真正的单一写者需要 agent → mindserver RPC；
-> federation 的旧 reader 对 `readOnly:true` 仍只是接收但尚未全部改成只读 SQLite 句柄。此两项单独做，避免与本轮行为等价迁移混在一起。
+> **2026-11-30 状态：W3b 已完成**：agent 的 `!claim` / `!recover` 已改为
+> `identity-claim` / `identity-recover` RPC；mindserver 只从已认证 agent 凭据 + 当前通道推导 agentName，
+> agent 不再直接写身份/人表文件，只保留本进程内存态 `recordClaim` 以让离线 session 立即生效。
+> federation 的四个 reader 现在真正遵守 `readOnly:true`：缺库不建目录/数据库，查询用只读句柄并及时关闭。
+>
+> **仍需单列的边界**：`!invite` / `!revoke` 在改完白名单后仍由 agent 进程写 people 表。若要求“people 表所有写者也只允许 mindserver”，应另开 W3c，不要把它混报成 W3b 已完成。
 
 **Target files:** `src/logic/identity/**`, `src/logic/config/**`, `src/logic/federation/**`, `src/dao/identity.js`, `src/dao/config.js`, controllers for identity/config/federation.
 

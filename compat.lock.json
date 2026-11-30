@@ -1,32 +1,31 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-11-30T10:27:25Z",
+  "verifiedAt": "2026-11-30T11:12:52Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "c6e5db59f40cf5d30da209260d5bc3d5a3d40ef6",
-    "short": "c6e5db5",
+    "commit": "b4f63941554c3152f287deec8be2bb5aabeb098c",
+    "short": "b4f6394",
     "branch": "codex/p1-board-contract",
-    "subject": "docs(plan): mark W2 control plane complete",
+    "subject": "test(compat): cover controller protocol files in lock fixture",
     "dirty": true,
-    "dirtyCount": 3,
+    "dirtyCount": 2,
     "dirtyFiles": [
       "M docs/superpowers/plans/2026-11-30-architecture-migration.md",
-      " M scripts/compat-lock.mjs",
       " M web/src/api/types.gen.ts"
     ],
     "untrackedCount": 0,
     "untrackedSample": [],
-    "uiSourceHash": "sha256:14c9bcab51f82045f65ba749453138c169ad60eb0477601f7cddefe8247c2f8c",
+    "uiSourceHash": "sha256:e119e640b3ae4a2473d947f6ff46d34b1757aa85bf4419f97d2dc223ca78e09c",
     "uiSourceFiles": 50
   },
   "mindcraft": {
-    "commit": "5cdc21b6b98e7fd717b3d0f447e5d3cfa7246f09",
-    "short": "5cdc21b",
+    "commit": "180f583aebc5e4249d12daba77d4b190957bdf83",
+    "short": "180f583",
     "branch": "codex/p1-board-contract",
-    "subject": "refactor(w3): migrate identity config and federation behind services",
+    "subject": "refactor(w3b): make identity writes single-writer and federation reads readonly",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -118,7 +117,7 @@
       },
       {
         "path": "mindcraft/src/controller/identity_controller.js",
-        "sha256": "e0f2456badf87c6870e2ec256f4d73eecf289ec21ad67c5af31bbb4204fd2819"
+        "sha256": "6334d2a1e6f1e40bd1cadc54f191502c603976adc42dd83886482075fabfd5d5"
       },
       {
         "path": "mindcraft/src/controller/messaging_controller.js",
@@ -138,7 +137,7 @@
       },
       {
         "path": "mindcraft/src/mindcraft/mindserver.js",
-        "sha256": "3770918604380fa71679bb4d06a30db7f33fe925978effb6bd0592443787fdcd"
+        "sha256": "658485b4090272f63e99c1de652893c725b13117d3ea75bf6a16270f83cd163b"
       },
       {
         "path": "web/src/App.vue",
@@ -170,7 +169,7 @@
       },
       {
         "path": "web/src/api/types.gen.ts",
-        "sha256": "103755e6dec5a7a3f492529264b95d0399aeb6b41598f500dde1a8ba9a2a4e85"
+        "sha256": "400bf51e26feadb90bc6da9853f27eb779e55825937631f50494a5d9060fd8f2"
       },
       {
         "path": "web/src/api/types.ts",
@@ -382,7 +381,7 @@
         "uiSites": [
           "web/src/stores/agents.ts:743"
         ],
-        "serverHandler": "mindcraft/src/controller/identity_controller.js:122",
+        "serverHandler": "mindcraft/src/controller/identity_controller.js:125",
         "serverHandlerCount": 1
       },
       {
@@ -391,7 +390,7 @@
         "uiSites": [
           "web/src/stores/agents.ts:705"
         ],
-        "serverHandler": "mindcraft/src/controller/identity_controller.js:51",
+        "serverHandler": "mindcraft/src/controller/identity_controller.js:54",
         "serverHandlerCount": 1
       },
       {
@@ -400,7 +399,7 @@
         "uiSites": [
           "web/src/stores/agents.ts:687"
         ],
-        "serverHandler": "mindcraft/src/controller/identity_controller.js:32",
+        "serverHandler": "mindcraft/src/controller/identity_controller.js:35",
         "serverHandlerCount": 1
       },
       {
@@ -409,7 +408,7 @@
         "uiSites": [
           "web/src/stores/agents.ts:727"
         ],
-        "serverHandler": "mindcraft/src/controller/identity_controller.js:94",
+        "serverHandler": "mindcraft/src/controller/identity_controller.js:97",
         "serverHandlerCount": 1
       },
       {
@@ -418,7 +417,7 @@
         "uiSites": [
           "web/src/stores/agents.ts:733"
         ],
-        "serverHandler": "mindcraft/src/controller/identity_controller.js:108",
+        "serverHandler": "mindcraft/src/controller/identity_controller.js:111",
         "serverHandlerCount": 1
       },
       {
@@ -427,7 +426,7 @@
         "uiSites": [
           "web/src/stores/agents.ts:711"
         ],
-        "serverHandler": "mindcraft/src/controller/identity_controller.js:16",
+        "serverHandler": "mindcraft/src/controller/identity_controller.js:19",
         "serverHandlerCount": 1
       },
       {
@@ -436,7 +435,7 @@
         "uiSites": [
           "web/src/stores/agents.ts:721"
         ],
-        "serverHandler": "mindcraft/src/controller/identity_controller.js:73",
+        "serverHandler": "mindcraft/src/controller/identity_controller.js:76",
         "serverHandlerCount": 1
       },
       {
@@ -551,7 +550,7 @@
     ],
     "counts": {
       "uiEvents": 21,
-      "serverEvents": 86,
+      "serverEvents": 88,
       "uiFiles": 44
     },
     "otherRegistrars": [
