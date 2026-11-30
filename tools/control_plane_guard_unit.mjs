@@ -383,6 +383,7 @@ function makeFakeSocket(id) {
     //   的抽查对象跟着搬到**该事件所属的域文件**；断言本身一个字没改（同样的正则、同样的语义）。
     //   「注册在 io.on('connection') 之后 = 在握手门后」这条则仍然对装配点断言（见 D3/E15）。
     const agSrc = read('../src/controller/agents_controller.js');      // start/stop/restart/destroy/create/listen
+    const lifecycleSrc = read('../src/logic/agent_control/local.js'); // supervisor lifecycle implementation
     const chSrc = read('../src/controller/channel_controller.js');     // connect/login/disconnect/chat-message
     const sysSrc = read('../src/controller/system_controller.js');     // get-profiles / get-profile
     const relaySrc = read('../src/controller/relay_controller.js');    // request-map / request-terrain / 诊断
@@ -398,11 +399,13 @@ function makeFakeSocket(id) {
     const startBlock = block(agSrc, "socket.on('start-agent'", 1200);
     check('E1 start-agent 有来源限流（原来完全无限流，而它每次都可能 spawn 一个进程）',
         /takeToken\(socket, 'start-agent'/.test(startBlock));
-    check('E1b start-agent 等 forceRestart 的结果并检查"没起来"',
-        /await mindcraft\.startAgent\(/.test(startBlock) && /start-agent-failed/.test(startBlock));
+    check('E1b start-agent 经 agentControl 并检查"没起来"',
+        /await agentControl\.start\(/.test(startBlock) && /start-agent-failed/.test(startBlock)
+        && /await supervisor\.startAgent\(/.test(lifecycleSrc));
 
     const destroyBlock = block(agSrc, "socket.on('destroy-agent'", 2000);
-    check('E2 destroy-agent 等确认退出（await destroyAgent）', /await mindcraft\.destroyAgent\(/.test(destroyBlock));
+    check('E2 destroy-agent 等确认退出（agentControl → supervisor.destroyAgent）',
+        /await agentControl\.destroy\(/.test(destroyBlock) && /await supervisor\.destroyAgent\(/.test(lifecycleSrc));
     check('E2b destroy-agent 未确认退出时**不删**注册项、并告知面板',
         /if \(!r\?\.ok\)/.test(destroyBlock) && /destroy-agent-failed/.test(destroyBlock));
 

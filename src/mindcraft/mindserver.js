@@ -100,6 +100,9 @@ import { registerIdentityController } from '../controller/identity_controller.js
 import { registerFederationController } from '../controller/federation_controller.js';
 import { registerServerController } from '../controller/server_controller.js';
 import { registerAgentsController } from '../controller/agents_controller.js';
+import { agentControl } from '../service/agent_control.js';
+import { registerService, isRegistered } from '../service/registry.js';
+import { createLocalAgentControlImpl } from '../logic/agent_control/local.js';
 import { registerChannelController } from '../controller/channel_controller.js';
 import { registerMessagingController } from '../controller/messaging_controller.js';
 import { createMapRelayRegistrar } from '../controller/relay_controller.js';
@@ -2075,6 +2078,15 @@ function attachConfigApi(app) {
  *   改名会把几十处调用点（连同守着它们的既有单测）变成一次纯噪声重构。
  */
 export function createMindServer(host_public = false, port = 8080, mindcraft = NO_AGENT_SUPERVISOR) {
+    if (!isRegistered(agentControl)) {
+        registerService(agentControl, createLocalAgentControlImpl({
+            supervisor: mindcraft,
+            connections: agent_connections,
+            forgetAgentConn,
+            statusUpdate: agentsStatusUpdate,
+            codes: CONTROL_CODE,
+        }), { implName: 'agent-control/local' });
+    }
     const app = express();
     server = http.createServer(app);
 
@@ -2554,6 +2566,7 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
             mindcraft,
             agent_connections,
             agent_listeners,
+            agentControl,
             settings_spec,
             rootSettings,
             CONTROL_CODE,

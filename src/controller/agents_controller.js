@@ -27,7 +27,7 @@
 
 export function registerAgentsController(socket, deps) {
     const {
-        CONTROL_CODE, ROLE_AGENT, ackFn, addListener, agent_connections, agent_listeners, agentsStatusUpdate,
+        CONTROL_CODE, ROLE_AGENT, ackFn, addListener, agent_connections, agent_listeners, agentControl, agentsStatusUpdate,
         credentialAgent, forgetAgentConn, idempotentHandler, isStaleAgentConn, knownAgent, mindcraft,
         requirePanel, sanitizeAgentSettings, schemaViolation, settings_spec, socketRole, takeToken,
         tokenFromSocket, validateNameFormat, validateSettingsShape,
@@ -235,13 +235,12 @@ export function registerAgentsController(socket, deps) {
                 ack({ ok: false, code: CONTROL_CODE.UNKNOWN_AGENT, message: `未知 agent：${String(agentName)}` });
                 return;
             }
-            const conn = agent_connections[restartName];
-            if (!conn?.socket) {
+            const r = agentControl.restart({ name: restartName });
+            if (!r?.ok) {
                 console.warn(`Agent ${agentName} is not running, cannot restart`);
                 ack({ ok: false, code: CONTROL_CODE.NOT_RUNNING, message: '这只 bot 没有在运行' });
                 return;
             }
-            conn.socket.emit('restart-agent');
             ack({ ok: true });
         }));
 
@@ -260,8 +259,7 @@ export function registerAgentsController(socket, deps) {
                 ack({ ok: false, code: CONTROL_CODE.UNKNOWN_AGENT, message: `未知 agent：${String(agentName)}` });
                 return;
             }
-            mindcraft.stopAgent(stopName);
-            agentsStatusUpdate();
+            agentControl.stop({ name: stopName });
             ack({ ok: true });
         }));
 
@@ -278,21 +276,18 @@ export function registerAgentsController(socket, deps) {
             }
             // ★ R6 #2：起进程 = 管理面动作，只给面板。
             if (!requirePanel('start-agent', () => ack({ ok: false, code: CONTROL_CODE.PANEL_ONLY, message: '只有面板能操作' }))) return;
-            const r = await mindcraft.startAgent(agentName);
-            if (r && r.started === false) {
+            const r = await agentControl.start({ name: agentName });
+            if (!r?.ok) {
                 console.warn(`[mindserver] start-agent 未生效（${r.reason}）：${agentName}` +
                     (r.exited === false ? ' —— 旧进程未确认退出，拒绝再起一个（否则就是双开）' : ''));
                 try { socket.emit('start-agent-failed', { agent: agentName, reason: r.reason }); } catch { /* 断开中 */ }
-                // not-found 是"没有这只 bot"，其余（仍在跑/旧进程未退）都是 ALREADY_RUNNING
-                if (r.reason === 'not-found') {
+                if (r.code === CONTROL_CODE.UNKNOWN_AGENT) {
                     ack({ ok: false, code: CONTROL_CODE.UNKNOWN_AGENT, message: `未知 agent：${String(agentName)}` });
                 } else {
                     ack({ ok: false, code: CONTROL_CODE.ALREADY_RUNNING, message: `已经在跑了（${r.reason ?? 'started=false'}）` });
                 }
-                agentsStatusUpdate();
                 return;
             }
-            agentsStatusUpdate();
             ack({ ok: true, started: true });
         }));
 
@@ -316,16 +311,14 @@ export function registerAgentsController(socket, deps) {
                 ack({ ok: false, code: CONTROL_CODE.UNKNOWN_AGENT, message: `未知 agent：${String(agentName)}` });
                 return;
             }
-            const r = await mindcraft.destroyAgent(destroyName);
+            const r = await agentControl.destroy({ name: destroyName });
             if (!r?.ok) {
                 console.error(`[mindserver] destroy-agent ${agentName} 未确认退出（${r?.reason}）—— **保留注册表**（孤儿仍在领单/续租，需要人工查进程表）`);
                 try { socket.emit('destroy-agent-failed', { agent: agentName, reason: r?.reason ?? 'unknown' }); } catch { /* 断开中 */ }
                 ack({ ok: false, code: CONTROL_CODE.NOT_RUNNING, message: `没能确认退出（${r?.reason ?? 'unknown'}），注册项已保留` });
                 return;
             }
-            forgetAgentConn(destroyName);   // 连输出缓冲一起清（同名重建不读上一世的输出）
             console.log(`[mindserver] destroy-agent ${agentName}：已确认退出（${r.reason}${r.escalated ? '，强杀' : ''}），注册项已删除`);
-            agentsStatusUpdate();
             ack({ ok: true, destroyed: true });
         }));
 
