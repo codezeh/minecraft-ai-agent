@@ -22,6 +22,10 @@ export const JOB_STATE = Object.freeze({
     FAILED: 'failed',
     CANCELLED: 'cancelled',
 });
+/** 五个合法状态的数组形式（API/契约生成器使用）。 */
+export const JOB_STATES = Object.freeze(Object.values(JOB_STATE));
+
+
 
 /** 终态集合（不可再迁移；重试是**新作业**，不是把终态改回 running）。 */
 export const TERMINAL_STATES = Object.freeze([

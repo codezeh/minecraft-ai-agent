@@ -18,6 +18,7 @@
 import * as agentsApi from './agents.js';
 import * as terrainApi from './terrain.js';
 import * as boardApi from './board.js';
+import * as jobsApi from './jobs.js';
 
 /**
  * 已接线事件的契约登记表：`事件名 → { schema, direction, summary, source }`。
@@ -85,6 +86,39 @@ export const EVENT_SCHEMAS = new Map([
         summary: '新增任务单；adapter 还负责技能/参数、身份、限流与未终结单上限',
         source: "board_server.js socket.on('board:add', (job, cb)) → controller → service",
     }],
+    ['job:list', {
+        schema: jobsApi.JobListRequest,
+        response: jobsApi.JobListResponse,
+        direction: 'in',
+        summary: '面板读取某只 bot 的最近作业；位置参数为 (agentName, options)',
+        source: "panel_job_server.js socket.on('job:list', (agentName, options, ack))",
+    }],
+    ['job:stop', {
+        schema: jobsApi.JobStopRequest,
+        response: jobsApi.JobStopResponse,
+        direction: 'in',
+        summary: '面板停止一条作业；请求位置参数为 (agentName, jobId)',
+        source: "panel_job_server.js socket.on('job:stop', (agentName, jobId, ack))",
+    }],
+    ['job:retry', {
+        schema: jobsApi.JobRetryRequest,
+        response: jobsApi.JobRetryResponse,
+        direction: 'in',
+        summary: '面板重试一条终态作业，agent 会创建新作业 id',
+        source: "panel_job_server.js socket.on('job:retry', (agentName, jobId, ack))",
+    }],
+    ['job:state', {
+        schema: jobsApi.JobStateRequest,
+        direction: 'in',
+        summary: 'agent 上报作业状态；只允许 agent 身份且必须绑定到同名 bot',
+        source: "panel_job_server.js socket.on('job:state', (agentName, view))",
+    }],
+    ['job:changed', {
+        schema: jobsApi.JobChangedPayload,
+        direction: 'out',
+        summary: '服务端把 agent 的作业状态广播给所有面板，位置参数为 (agentName, frame)',
+        source: "panel_job_server.js io.emit('job:changed', name, frame)",
+    }],
     ['start-agent', {
         schema: agentsApi.AgentControlArgs,
         direction: 'in',
@@ -145,6 +179,17 @@ export const SCHEMAS = Object.freeze({
     BoardGetResponse: boardApi.BoardGetResponse,
     BoardSetStateRequest: boardApi.BoardSetStateRequest,
     BoardSetStateResponse: boardApi.BoardSetStateResponse,
+    // job 域
+    JobState: jobsApi.JobState,
+    JobFrame: jobsApi.JobFrame,
+    JobListRequest: jobsApi.JobListRequest,
+    JobListResponse: jobsApi.JobListResponse,
+    JobStopRequest: jobsApi.JobStopRequest,
+    JobStopResponse: jobsApi.JobStopResponse,
+    JobRetryRequest: jobsApi.JobRetryRequest,
+    JobRetryResponse: jobsApi.JobRetryResponse,
+    JobStateRequest: jobsApi.JobStateRequest,
+    JobChangedPayload: jobsApi.JobChangedPayload,
     // terrain 域
     TerrainRequest: terrainApi.TerrainRequest,
     TerrainBBox: terrainApi.TerrainBBox,
@@ -237,7 +282,7 @@ export function parseEventResponse(event, payload) {
     return { ok: false, reason: `${event} 应答形状非法：${formatIssues(parsed.error)}` };
 }
 
-export { agentsApi, terrainApi, boardApi };
+export { agentsApi, terrainApi, boardApi, jobsApi };
 export * from './agents.js';
 export * from './terrain.js';
 export * from './board.js';
