@@ -412,13 +412,13 @@ const now = Date.now();
     setSettings({ identity_binding: { enabled: true, offline_owner_mode: 'session', offline_session_minutes: 720 } });
     resetSessionClaims();
 
-    // ① 生产前提核对：读的是真文件
+    // ① 生产前提核对：用临时 properties，不在 CI 依赖被 .gitignore 的真机文件
+    process.env.MC_SERVER_PROPERTIES = writeProps(true);
     const real = readServerOnlineMode();
     check('E2-5 readServerOnlineMode 读得到 server.properties（唯一判据入口）',
         real.source === 'file' && typeof real.onlineMode === 'boolean', JSON.stringify(real));
 
     // ② online-mode=true + 弱 uuid ⇒ **持久** owner（不用 claim、不看窗口）
-    process.env.MC_SERVER_PROPERTIES = writeProps(true);
     const ctxPrem = identityContextOf(fakeAgent);
     check('E2-6 ★ online-mode=true + 弱 uuid ⇒ 持久授 owner（uuid 已可信，窗口无意义）',
         resolveLevel({ author: NAME2, uuid: WEAK, permissions: { owner: NAME2 }, identity: ctxPrem }) === LEVEL.OWNER,

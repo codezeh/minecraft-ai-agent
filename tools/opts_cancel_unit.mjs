@@ -90,7 +90,7 @@ function guarded(opts, value) {
 function makePrompter() {
     const p = new Prompter(
         { name: 'optsprobe', history: { getHistory: () => [], memory: '' }, bot: { interrupt_code: false } },
-        { name: 'optsprobe', model: 'openai/gpt-4o-mini' },
+        { name: 'optsprobe', api: 'ollama', model: 'llama3' },
     );
     const rec = makeRecorder();
     p.chat_model = rec.make('chat', {});
