@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-11-30T06:51:37Z",
+  "verifiedAt": "2026-11-30T07:01:01Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "94df847040a3a31fadb35ee36e652b6730d0e48f",
-    "short": "94df847",
+    "commit": "77d7ad6742bb0b354e33c73889eb43f50f5dc601",
+    "short": "77d7ad6",
     "branch": "codex/p1-board-contract",
-    "subject": "test(ops): make server process fixture drive-agnostic",
+    "subject": "chore(compat): stamp board service migration",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -19,10 +19,10 @@
     "uiSourceFiles": 50
   },
   "mindcraft": {
-    "commit": "abb06f3284a0f1f0349ee3cdc14d49dcd4c6af67",
-    "short": "abb06f3",
+    "commit": "b712a7bb65f5c936b717ca68198caf07fb8f6337",
+    "short": "b712a7b",
     "branch": "codex/p1-board-contract",
-    "subject": "refactor(board): route read path through service and controller",
+    "subject": "chore(git): pin JS source line endings to LF",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
