@@ -2,7 +2,7 @@
 //
 // 单一真源：src/api/agents.js、src/api/terrain.js、src/api/board.js、src/api/index.js
 // 生成方式：zod 4 的 `z.toJSONSchema({ target: 'draft-2020-12' })` → 本脚本的 TS 映射
-// 内容哈希（sha256 of 输入契约）：2b84d45ea43f4e085900891110bf8de65f9ad08289572332443af86252ac353d
+// 内容哈希（sha256 of 输入契约）：a44ee8488f7940050fb5206deb661e485b9db308de3c38a2cabc77f9b4133042
 //
 // 重新生成：node tools/gen_api_types.mjs
 // 漂移检查：node tools/gen_api_types.mjs --check   （不一致 exit 1，可用于门禁）
@@ -54,6 +54,36 @@ export type BoardState = "pending" | "ready" | "claimed" | "running" | "paused" 
 
 /** object — loose */
 export type FullState = { name: string; gameplay: { position: { x: number; y: number; z: number; }; dimension: string; gamemode: string; health: number; hunger: number; biome: string; weather: string; timeOfDay: number; timeLabel: string; }; action: { current: string; kind: string; isIdle: boolean; }; surroundings: { below: string; legs: string; head: string; firstBlockAboveHead?: string; }; inventory: { counts: Record<string, number>; stacksUsed: number; totalSlots: number; equipment: { helmet: string | null; chestplate: string | null; leggings: string | null; boots: string | null; mainHand: string | null; }; }; nearby: { humanPlayers: string[]; botPlayers: string[]; entityTypes: string[]; }; modes?: { summary: string; }; facing: { name: string; text: string; } | null; lastFailure: unknown; sampledAt?: number; sampleStale?: boolean; };
+
+/** array */
+export type JobChangedPayload = [string, { id: string; agent?: string | null; command?: string | null; message?: string | null; state?: "accepted" | "running" | "succeeded" | "failed" | "cancelled"; attempt?: number; retryOf?: string | null; previousFailure?: string | null; progress?: unknown; reason?: string | null; detail?: string | null; settledBy?: string | null; executed?: boolean; executedAt?: number | null; executedLabel?: string | null; createdAt?: number; updatedAt?: number; startedAt?: number | null; endedAt?: number | null; why?: string | null; }];
+
+/** object — loose */
+export type JobFrame = { id: string; agent?: string | null; command?: string | null; message?: string | null; state?: "accepted" | "running" | "succeeded" | "failed" | "cancelled"; attempt?: number; retryOf?: string | null; previousFailure?: string | null; progress?: unknown; reason?: string | null; detail?: string | null; settledBy?: string | null; executed?: boolean; executedAt?: number | null; executedLabel?: string | null; createdAt?: number; updatedAt?: number; startedAt?: number | null; endedAt?: number | null; why?: string | null; };
+
+/** array */
+export type JobListRequest = [string, { limit?: unknown; } | null];
+
+/** any */
+export type JobListResponse = ({ ok: true; jobs: ({ id: string; agent?: string | null; command?: string | null; message?: string | null; state?: "accepted" | "running" | "succeeded" | "failed" | "cancelled"; attempt?: number; retryOf?: string | null; previousFailure?: string | null; progress?: unknown; reason?: string | null; detail?: string | null; settledBy?: string | null; executed?: boolean; executedAt?: number | null; executedLabel?: string | null; createdAt?: number; updatedAt?: number; startedAt?: number | null; endedAt?: number | null; why?: string | null; })[]; limit?: unknown; }) | { ok: false; code?: string; message?: string; reason?: string; };
+
+/** array */
+export type JobRetryRequest = [string, string];
+
+/** any */
+export type JobRetryResponse = ({ ok: true; jobId: string; state?: string; job?: { id: string; agent?: string | null; command?: string | null; message?: string | null; state?: "accepted" | "running" | "succeeded" | "failed" | "cancelled"; attempt?: number; retryOf?: string | null; previousFailure?: string | null; progress?: unknown; reason?: string | null; detail?: string | null; settledBy?: string | null; executed?: boolean; executedAt?: number | null; executedLabel?: string | null; createdAt?: number; updatedAt?: number; startedAt?: number | null; endedAt?: number | null; why?: string | null; }; }) | { ok: false; code?: string; message?: string; reason?: string; };
+
+/** string */
+export type JobState = "accepted" | "running" | "succeeded" | "failed" | "cancelled";
+
+/** array */
+export type JobStateRequest = [string, { id: string; agent?: string | null; command?: string | null; message?: string | null; state?: "accepted" | "running" | "succeeded" | "failed" | "cancelled"; attempt?: number; retryOf?: string | null; previousFailure?: string | null; progress?: unknown; reason?: string | null; detail?: string | null; settledBy?: string | null; executed?: boolean; executedAt?: number | null; executedLabel?: string | null; createdAt?: number; updatedAt?: number; startedAt?: number | null; endedAt?: number | null; why?: string | null; }];
+
+/** array */
+export type JobStopRequest = [string, string];
+
+/** any */
+export type JobStopResponse = ({ ok: true; state?: string; job?: { id: string; agent?: string | null; command?: string | null; message?: string | null; state?: "accepted" | "running" | "succeeded" | "failed" | "cancelled"; attempt?: number; retryOf?: string | null; previousFailure?: string | null; progress?: unknown; reason?: string | null; detail?: string | null; settledBy?: string | null; executed?: boolean; executedAt?: number | null; executedLabel?: string | null; createdAt?: number; updatedAt?: number; startedAt?: number | null; endedAt?: number | null; why?: string | null; }; interrupted?: boolean; actionWasRunning?: boolean; stillExecuting?: boolean; }) | { ok: false; code?: string; message?: string; reason?: string; };
 
 /** object — loose */
 export type RequestMeta = { requestId: string; };
