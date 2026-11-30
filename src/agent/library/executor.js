@@ -41,6 +41,8 @@ import { movedEnough, realMove } from './query_stuck.js';
 import { pillarUpOnce } from './act_pillar.js';
 import { pauseGoalModes, restoreGoalModes } from './modes.js';
 import { holdKey, releaseAll } from './atom_input_move.js';
+import { ARRIVAL, arrivalStatus, feetYToSurfaceY, mapPlanFailure, surfaceYToFeetY } from '../../logic/navigation/policy.js';
+import { isStalledMove } from '../../logic/navigation/stall.js';
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
@@ -159,7 +161,7 @@ export async function execStep(bot, step, opts = {}) {
     //   - 挖掘循环以 step.y 为终点 → 少挖一格，到不了目标高度
     // 方案 B（见 ARCHITECTURE_REDESIGN §3.4）定的是"以实心方块为准"，
     // 所以统一在**这里做一次换算**，其余一律用 targetFeetY 与身体比。
-    const targetFeetY = step.y + 1;
+    const targetFeetY = surfaceYToFeetY(step.y);
     const dy = targetFeetY - Math.floor(p.y);   // 真实高差（正数=要往上）
     const dxz = Math.hypot(step.x + 0.5 - p.x, step.z + 0.5 - p.z);
 
@@ -1007,26 +1009,23 @@ export async function walkTo(bot, dest, opts = {}) {
             if (recentPos.length > 6) recentPos.shift();
         }
 
-        if (remain <= arriveTol) {
-            // ★ BOT-005：水平到了还不算到 —— 垂直差超容差就如实报 NEED_VERTICAL。
-            //   上层（nav_core 的调用方）据此决定垫高/挖穿，而不是接着去"够不到的交互"。
-            if (vertRemain > arriveYTol) {
-                // 复用 HEIGHT_MISS（契约里就是"垂直没到位"，且 code_hints 已给出
-                // "先调好站位或垫一下"的处理指引），不为这一处新造错误码。
-                return fail('HEIGHT_MISS',
-                    `水平已到（剩 ${remain.toFixed(1)} 格），但垂直还差 ${vertRemain.toFixed(0)} 格`
-                    + `（目标 y=${dest.y}，当前 y=${p.y.toFixed(1)}）；walkTo 只能水平行走`,
-                    {
-                        rounds, steps: stepsDone, moved: +distMoved.toFixed(1), costMs: Date.now() - t0,
-                        distRemaining: +remain.toFixed(1), verticalDistance: +vertRemain.toFixed(1),
-                        targetY: dest.y, atY: +p.y.toFixed(1),
-                    });
-            }
+        const arrival = arrivalStatus({ remain, vertRemain, arriveTol, arriveYTol });
+        if (arrival === ARRIVAL.ARRIVED) {
             return ok({
                 rounds, scans, steps: stepsDone, moved: +distMoved.toFixed(1),
                 distRemaining: +remain.toFixed(1), costMs: Date.now() - t0,
                 ...(Number.isFinite(dest.y) ? { verticalDistance: +vertRemain.toFixed(1) } : {}),
             });
+        }
+        if (arrival === ARRIVAL.HEIGHT_MISS) {
+            return fail('HEIGHT_MISS',
+                `水平已到（剩 ${remain.toFixed(1)} 格），但垂直还差 ${vertRemain.toFixed(0)} 格`
+                + `（目标 y=${dest.y}，当前 y=${p.y.toFixed(1)}）；walkTo 只能水平行走`,
+                {
+                    rounds, steps: stepsDone, moved: +distMoved.toFixed(1), costMs: Date.now() - t0,
+                    distRemaining: +remain.toFixed(1), verticalDistance: +vertRemain.toFixed(1),
+                    targetY: dest.y, atY: +p.y.toFixed(1),
+                });
         }
 
         // 卡住判定：连续 3 轮几乎没动 → 老实失败
@@ -1037,8 +1036,7 @@ export async function walkTo(bot, dest, opts = {}) {
         if (round > 0) {
             // 卡住判据改用原子（refactor §5 Phase 2.2）：垂直权重等魔数不再藏在这里
             const mvInfo = movedEnough(lastPos, p);
-            const stepMoved = mvInfo.data?.gap ?? 0;
-            if (stepMoved < (mvInfo.data?.minMove ?? 2)) {
+            if (isStalledMove(mvInfo)) {
                 stalled++;
                 if (stalled >= 3) {
                     return fail('NO_REACH',
@@ -1124,7 +1122,7 @@ export async function walkTo(bot, dest, opts = {}) {
         //   - 终点是碰巧找对的，列里若同时有 63/65 两个面就可能吸错层
         //   - 启发式里的 |y - ty| 一直带着 1 格固定偏移（h 权重 0.25）
         // 现在显式换算，吸附只作兜底。
-        const surfY = Math.floor(p.y) - 1;
+        const surfY = feetYToSurfaceY(p.y);
         let plan = null;
         try {
             plan = plan3D(mapDir, { x: p.x, y: surfY, z: p.z }, { x: aim.x, y: surfY, z: aim.z },
@@ -1176,7 +1174,8 @@ export async function walkTo(bot, dest, opts = {}) {
                 } catch { /* ignore */ }
             }
             if (!plan || !plan.ok) {
-                lastErr = plan?.code ?? 'THREW';
+                const failure = mapPlanFailure(plan);
+                lastErr = failure.sourceCode;
                 // ★ 2026-10-29 修：**保留规划器的真实错误码，别一律压成 NO_PATH**。
                 //
                 // 原来无论 plan3D 返回 NO_START / NO_DATA / BUDGET，这里都写成 NO_PATH，
@@ -1194,10 +1193,8 @@ export async function walkTo(bot, dest, opts = {}) {
                 //     · `data.planBudget = {kind,nodes,ms,maxMs,maxNodes}`；
                 //     · message 里写明「已扩展 X 节点 / 用时 Y ms / 预算 Z」——
                 //       现场只有这三个数才能判断"是地图复杂还是预算太紧"。
-                const planCode = (lastErr === 'NO_PATH' || lastErr === 'BUDGET')
-                    ? 'NO_PATH'
-                    : (lastErr === 'NO_START' ? 'NO_START' : 'NO_DATA');
-                const pb = plan?.budget ?? null;
+                const planCode = failure.code;
+                const pb = failure.budget;
                 const budgetNote = pb
                     ? `；**预算用尽**（${pb.kind === 'time' ? '时间' : '节点'}：已扩展 ${pb.nodes} 节点`
                         + ` / 用时 ${pb.ms}ms / 预算 ${pb.kind === 'time' ? `${pb.maxMs}ms` : `${pb.maxNodes} 节点`}）`
