@@ -1,28 +1,28 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-11-23T08:18:41Z",
+  "verifiedAt": "2026-11-30T05:32:48Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "fdd0d8ede9441c25f65398fc9a0569aebe3270c3",
-    "short": "fdd0d8e",
-    "branch": "main",
-    "subject": "chore(compat): re-stamp 到 t21 之后的组合（parent 4a5b3dc + mindcraft d9be17f）",
+    "commit": "1e849469a2c141d3b0389af5fffcfb6ac98a3941",
+    "short": "1e84946",
+    "branch": "codex/p1-board-contract",
+    "subject": "feat(web): consume generated board contracts",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
     "untrackedCount": 0,
     "untrackedSample": [],
-    "uiSourceHash": "sha256:3de4f4e81692b695ccc67ab67120235d204efb8e3da73198636ace4108b8885e",
+    "uiSourceHash": "sha256:0c5305298f4a66269679db06c6d0b6e34cf9a0d828ab240607e9bdfeb62f5f87",
     "uiSourceFiles": 50
   },
   "mindcraft": {
-    "commit": "d85fbda3a7f8a3ac3dd2cf9f528bd9c4d73fac89",
-    "short": "d85fbda",
-    "branch": "main",
-    "subject": "test(e2e): 4b 换成更强判据——取消后\"无新挖掘动作\"为硬断言，背包增量只许落地中掉落",
+    "commit": "c07154f509ce77182d15f638b9379f99156f3b96",
+    "short": "c07154f",
+    "branch": "codex/p1-board-contract",
+    "subject": "chore(web-dist): rebuild after board contract types",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -80,7 +80,7 @@
     "sources": [
       {
         "path": "mindcraft/src/agent/library/board_server.js",
-        "sha256": "74dfa61b75eae12abad616f225f0faa4fd5f360171898850017ea5dcbbb1cafe"
+        "sha256": "914312935444f336669108ab44d0b89f3ec452512aba81cb9ccbd65634c5e21b"
       },
       {
         "path": "mindcraft/src/agent/library/panel_job_server.js",
@@ -120,7 +120,7 @@
       },
       {
         "path": "web/src/api/types.gen.ts",
-        "sha256": "f793771f74f5fb1b94d317c8eab2c626aa7cacaa132e6f1f3af793ef7d0b9be5"
+        "sha256": "487de26974922b0dea7abc2042d1689d7aa7eb73897f5e00a17eb9ade651b6cc"
       },
       {
         "path": "web/src/api/types.ts",
@@ -192,7 +192,7 @@
       },
       {
         "path": "web/src/stores/board.ts",
-        "sha256": "6bb1cf620d71387d461dd741724226638fc41d5fcb1e184e108ba6fdfe63ccb5"
+        "sha256": "a8876de57c14029bc8eb67682c2abba0222cb4bea260b7b5fcf864267d2dd8a9"
       },
       {
         "path": "web/src/stores/clock.ts",
@@ -272,22 +272,22 @@
         "event": "board:list",
         "sideEffect": false,
         "uiSites": [
-          "web/src/stores/board.ts:123",
-          "web/src/stores/board.ts:309",
-          "web/src/stores/board.ts:310",
-          "web/src/stores/board.ts:351",
-          "web/src/stores/board.ts:354"
+          "web/src/stores/board.ts:118",
+          "web/src/stores/board.ts:306",
+          "web/src/stores/board.ts:307",
+          "web/src/stores/board.ts:348",
+          "web/src/stores/board.ts:351"
         ],
-        "serverHandler": "mindcraft/src/agent/library/board_server.js:652",
+        "serverHandler": "mindcraft/src/agent/library/board_server.js:664",
         "serverHandlerCount": 1
       },
       {
         "event": "board:set-state",
         "sideEffect": true,
         "uiSites": [
-          "web/src/stores/board.ts:162"
+          "web/src/stores/board.ts:161"
         ],
-        "serverHandler": "mindcraft/src/agent/library/board_server.js:835",
+        "serverHandler": "mindcraft/src/agent/library/board_server.js:850",
         "serverHandlerCount": 1
       },
       {
@@ -393,7 +393,7 @@
         "event": "job:list",
         "sideEffect": false,
         "uiSites": [
-          "web/src/stores/board.ts:348"
+          "web/src/stores/board.ts:345"
         ],
         "serverHandler": "mindcraft/src/agent/library/panel_job_server.js:192",
         "serverHandlerCount": 1
@@ -402,7 +402,7 @@
         "event": "job:retry",
         "sideEffect": true,
         "uiSites": [
-          "web/src/stores/board.ts:614"
+          "web/src/stores/board.ts:611"
         ],
         "serverHandler": "mindcraft/src/agent/library/panel_job_server.js:221",
         "serverHandlerCount": 1
@@ -411,8 +411,8 @@
         "event": "job:stop",
         "sideEffect": true,
         "uiSites": [
-          "web/src/stores/board.ts:513",
-          "web/src/stores/board.ts:574"
+          "web/src/stores/board.ts:510",
+          "web/src/stores/board.ts:571"
         ],
         "serverHandler": "mindcraft/src/agent/library/panel_job_server.js:206",
         "serverHandlerCount": 1
@@ -443,7 +443,7 @@
         "sideEffect": true,
         "uiSites": [
           "web/src/stores/agents.ts:491",
-          "web/src/stores/board.ts:443"
+          "web/src/stores/board.ts:440"
         ],
         "serverHandler": null,
         "serverHandlerCount": 0
@@ -525,6 +525,7 @@
       "mindcraft/src/agent/library/rcon_client.js",
       "mindcraft/src/agent/mindserver_proxy.js",
       "mindcraft/src/api/events.js",
+      "mindcraft/src/api/index.js",
       "mindcraft/src/api/terrain.js",
       "mindcraft/src/controller/agents_controller.js",
       "mindcraft/src/controller/channel_controller.js",
