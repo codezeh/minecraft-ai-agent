@@ -84,9 +84,7 @@ import {
     listSecrets, lock as vaultLock, MAX_VALUE_BYTES, removeSecret, setSecret,
     status as vaultStatus, uninjectEnv, unlock as vaultUnlock, VAULT_ERROR, NAME_PATTERN,
 } from '../agent/library/secrets_vault.js';
-import {
-    ConfigError, CONFIG_ERROR, GROUP_META, readConfig, updateConfigGroup,
-} from './config_center.js';
+import { handleReadConfig, handleUpdateConfig } from '../controller/config_controller.js';
 // T31 / W-2：/unlock 的**按来源分桶**失败限流（抽成模块才能离线证明"正确口令不被锁死"）
 import { createUnlockLimiter, addressKeyOf, createConcurrencyGate } from './unlock_limiter.js';
 // R4 t20：启动告警要读 identity_binding 的真实配置（离线模式那条限制必须说出来）
@@ -101,12 +99,22 @@ import { registerFederationController } from '../controller/federation_controlle
 import { registerServerController } from '../controller/server_controller.js';
 import { registerAgentsController } from '../controller/agents_controller.js';
 import { agentControl } from '../service/agent_control.js';
+import { identity } from '../service/identity.js';
+import { federation } from '../service/federation.js';
+import { events } from '../service/events.js';
 import { registerService, isRegistered } from '../service/registry.js';
 import { createLocalAgentControlImpl } from '../logic/agent_control/local.js';
+import { createLocalIdentityImpl } from '../logic/identity/local.js';
+import { bindIdentityRuntime } from '../logic/identity/runtime.js';
+import { createLocalFederationImpl } from '../logic/federation/local.js';
+import { createLocalEventsImpl } from '../logic/events/local.js';
 import { registerChannelController } from '../controller/channel_controller.js';
 import { registerMessagingController } from '../controller/messaging_controller.js';
 import { createMapRelayRegistrar } from '../controller/relay_controller.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+/** 复用同一对象，允许同进程测试多次建 controls；运行中不允许换身份后端。 */
+let identityRuntimeBindings = null;
 
 // ════════════════════════════════════════════════════════════════════
 // t20-C（R5-收口）：token 文件落盘后**立刻**收口 NTFS DACL
@@ -1924,14 +1932,14 @@ function attachVaultApi(app) {
  * ── 设置中心 REST（R5 t28）──────────────────────────────────────────────────
  *
  * 和 vault 那套同样的分层与同样的门：
- *   · 读写在 `config_center.js`（纯逻辑、可单测）；这里只做 HTTP 搬运与状态码映射；
+ *   · 读写走 `controller/config_controller.js → service/config.js → logic/config/`；这里只做 Express 路由搬运；
  *   · 注册在握手 token 门**之后**（下面 createMindServer 里调用点紧跟 attachVaultApi），
  *     不新增鉴权面。
  *
  * 两条"别在这里加东西"的边界：
  *   ① **不回显密钥**：这里只回四组配置 + 只读元信息；密钥在保管库（/api/vault），
  *      且保管库也从不回显明文。
- *   ② **不在这里写盘**：所有落盘都走 config_center 的"先备份 + 定向改写 + 写后验加载"。
+ *   ② **不在这里写盘**：所有落盘都走 config logic 的"CAS + 先备份 + 定向改写 + 写后验加载"。
  */
 function attachConfigApi(app) {
     const router = express.Router();
@@ -1941,37 +1949,7 @@ function attachConfigApi(app) {
         next();
     });
 
-    const STATUS_OF = {
-        [CONFIG_ERROR.BAD_GROUP]: 404,
-        [CONFIG_ERROR.BAD_VALUE]: 400,
-        [CONFIG_ERROR.UNKNOWN_KEY]: 400,
-        [CONFIG_ERROR.BAD_JSON]: 500,
-        [CONFIG_ERROR.WRITE_FAILED]: 500,
-        [CONFIG_ERROR.SETTINGS_INVALID]: 500,
-        // ★ R6 #28 / #29：两者都是"请求本身没错，但状态不允许现在这么做"，用 409 让前端区分
-        //   "重读后重试" 与 "必须显式确认"（400 是值非法，别混）。
-        [CONFIG_ERROR.CONFLICT]: 409,
-        [CONFIG_ERROR.CONFIRM_REQUIRED]: 409,
-    };
-
-    function fail(res, e) {
-        const code = e?.code && STATUS_OF[e.code] ? e.code : null;
-        if (!code) {
-            console.error('[config] 未预期错误：', e?.stack ?? e?.message ?? e);
-            res.status(500).json({ error: 'CONFIG_INTERNAL' });
-            return;
-        }
-        res.status(STATUS_OF[code]).json({ error: code, message: String(e.message || code) });
-    }
-
-    /**
-     * 每个 agent 的 model / profile（**只读**，仅取三个字段）。
-     *
-     * 为什么从 `agent_connections` 取而不是读文件：agent 的 settings 只在
-     * 它连上来时才有（`get-settings` 用的就是同一份），文件里没有"当前生效值"。
-     * 只取 name/model/api 三个键，**绝不**把整个 settings 对象吐出去
-     * （里面可能有 url/密钥之类，面板不需要）。
-     */
+    /** 只暴露活的 agent 摘要三个字段，绝不透传完整 settings。 */
     function agentInfo() {
         const out = [];
         for (const [name, conn] of Object.entries(agent_connections)) {
@@ -1986,72 +1964,22 @@ function attachConfigApi(app) {
         return out.sort((a, b) => a.name.localeCompare(b.name));
     }
 
-    /**
-     * 配置里声明的 profile 文件（`settings.profiles`）→ 只读摘要。
-     *
-     * 同样只取 name/api/model：profile JSON 里可能有 `url`（中转站地址）甚至内嵌凭据，
-     * 面板只需要"这个 profile 用哪个模型"，别把整个文件镜像出去。
-     */
-    function profileInfo() {
-        const list = Array.isArray(rootSettings?.profiles) ? rootSettings.profiles : [];
-        const mcRoot = path.join(__dirname, '..', '..');
-        return list.map((rel) => {
-            const file = String(rel);
-            const abs = path.isAbsolute(file) ? file : path.join(mcRoot, file);
-            const item = { file, name: null, api: null, model: null, ok: false };
-            try {
-                if (!existsSync(abs)) return { ...item, error: '文件不存在' };
-                const raw = JSON.parse(readFileSync(abs, 'utf8'));
-                return {
-                    ...item,
-                    ok: true,
-                    name: typeof raw.name === 'string' ? raw.name : null,
-                    api: typeof raw.api === 'string' ? raw.api : null,
-                    model: typeof raw.model === 'string' ? raw.model : null,
-                };
-            } catch (e) {
-                return { ...item, error: String(e?.message ?? e).slice(0, 120) };
-            }
-        });
-    }
-
-    // ── 读：四组当前值 + 生效方式元信息 ────────────────────────────────
     router.get('/', (req, res) => {
-        try {
-            // getAgents 传的是**函数**（活状态，每次读重新取），不是调好的结果
-            res.json(readConfig({ getAgents: agentInfo, profiles: profileInfo() }));
-        } catch (e) {
-            fail(res, e);
-        }
+        const out = handleReadConfig({
+            getAgents: agentInfo,
+            profileFiles: Array.isArray(rootSettings?.profiles) ? rootSettings.profiles : [],
+            logger: console,
+        });
+        res.status(out.status).json(out.body);
     });
 
-    // ── 写：部分更新某一组 ──────────────────────────────────────────────
-    router.put('/:group', (req, res) => {
-        const group = String(req.params.group || '');
-        if (!GROUP_META[group]) {
-            res.status(404).json({
-                error: CONFIG_ERROR.BAD_GROUP,
-                message: `未知配置组：${group}（只有 ${Object.keys(GROUP_META).join(' / ')}）`,
-            });
-            return;
-        }
-        // updateConfigGroup 是 async（写完要 import 验一次）；浮空 Promise 会被
-        // lint_hard 的 no-floating-promise 抓到，所以这里显式 await + catch。
-        // ★ R6 #29：`confirm` 与 patch **分开传** —— patch 的每个键都要过 SCHEMA 校验，
-        //   而 `confirm` 是个协议层的确认标记，不是配置项。
-        const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body))
-            ? { ...req.body }
-            : req.body;
-        let confirm = false;
-        if (body && typeof body === 'object' && !Array.isArray(body)) {
-            confirm = body.confirm === true;
-            delete body.confirm;
-        }
-        updateConfigGroup(group, body, { log: console.log, warn: console.warn, confirm })
-            .then((r) => {
-                res.json({ ok: true, group: r.group, applied: r.applied, backup: r.backup, values: r.values });
-            })
-            .catch((e) => fail(res, e));
+    router.put('/:group', async (req, res) => {
+        const out = await handleUpdateConfig({
+            group: req.params.group,
+            body: req.body,
+            logger: console,
+        });
+        res.status(out.status).json(out.body);
     });
 
     router.use((req, res) => {
@@ -2086,6 +2014,66 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
             statusUpdate: agentsStatusUpdate,
             codes: CONTROL_CODE,
         }), { implName: 'agent-control/local' });
+    }
+
+    // identity 服务通常由 assemble() 在启动早期注册；直接起 mindserver 的单测/E2E
+    // 没走 assemble 时补一个 local fallback。远端形态保持 assemble 注册的 remote 实现。
+    if (!isRegistered(identity)) {
+        registerService(identity, createLocalIdentityImpl(), { implName: 'identity/local' });
+    }
+    if (identity.__implName() === 'identity/local') {
+        identityRuntimeBindings ??= {
+            readStore,
+            writeStore,
+            mutateStore,
+            codesFileOf,
+            identityFileOf,
+            previewStatus,
+            makeCode,
+            addCode,
+            revokeBinding,
+            revokeSessionCodes,
+            bindFromCode,
+            DEFAULT_CODE_TTL_MS,
+            readPeopleStore,
+            peopleFileOf,
+            previewPeople,
+            previewRecoveries,
+            personForAvatar,
+            mutatePeople,
+            ensurePerson,
+            linkAvatar,
+            retireAvatar,
+            addRecoveryCode,
+            revokeRecoveryCodes,
+            makeRecoveryCode,
+            DEFAULT_RECOVERY_TTL_MS,
+            PERSON_STATE,
+            readServerOnlineMode,
+            resolveIdentityPolicy,
+            rootSettings,
+            recordIdentityEvent,
+            log: (...args) => console.log(...args),
+            warn: (...args) => console.warn(...args),
+        };
+        bindIdentityRuntime(identityRuntimeBindings);
+    }
+
+    // federation/events 的读查询也在这里补 local 装配；写事件暂时仍由 controller
+    // 调旧的注入接口，密码学/SQL/TOFU 不在 W3 重写。
+    if (!isRegistered(federation)) {
+        registerService(federation, createLocalFederationImpl({
+            readers: { previewVisitGrants, listKnownPeers, listAllowedPeers, exportRelationDelta },
+            legacy: {
+                issueGrant: federationIssueGrant,
+                revokeGrant: federationRevokeGrant,
+                acceptCard: federationAcceptCard,
+                pushRelations: federationRelationsPush,
+            },
+        }), { implName: 'federation/local' });
+    }
+    if (!isRegistered(events)) {
+        registerService(events, createLocalEventsImpl({ sinceEvents, statsByKind }), { implName: 'events/local' });
     }
     const app = express();
     server = http.createServer(app);
@@ -2567,6 +2555,9 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
             agent_connections,
             agent_listeners,
             agentControl,
+            identityService: identity,
+            federationService: federation,
+            eventsService: events,
             settings_spec,
             rootSettings,
             CONTROL_CODE,

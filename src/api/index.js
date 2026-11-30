@@ -19,6 +19,10 @@ import * as agentsApi from './agents.js';
 import * as terrainApi from './terrain.js';
 import * as boardApi from './board.js';
 import * as jobsApi from './jobs.js';
+import * as identityApi from './identity.js';
+import * as federationApi from './federation.js';
+import * as eventLogApi from './event-log.js';
+import * as configApi from './config.js';
 
 /**
  * 已接线事件的契约登记表：`事件名 → { schema, direction, summary, source }`。
@@ -150,6 +154,127 @@ export const EVENT_SCHEMAS = new Map([
         summary: '销毁一只 bot（删注册表项；等确认退出才删，限 3 次/60 秒，仅面板）',
         source: 'mindserver.js socket.on(\'destroy-agent\', …)（SEC-07 幂等）',
     }],
+    // identity 域：位置参数；callback 不属于契约载荷。
+    ['identity-status', {
+        schema: identityApi.IdentityStatusRequest,
+        response: identityApi.IdentityStatusResponse,
+        direction: 'in',
+        summary: '面板读取绑定码元数据、绑定、人表、恢复码与当前 owner 策略',
+        source: "controller/identity_controller.js socket.on('identity-status', (agentName, cb))",
+    }],
+    ['identity-issue-code', {
+        schema: identityApi.IdentityAgentRequest,
+        response: identityApi.IdentityIssueCodeResponse,
+        direction: 'in',
+        summary: '面板为一只 bot 签发 5 分钟、单次使用的绑定码',
+        source: "controller/identity_controller.js socket.on('identity-issue-code', (agentName, cb))",
+    }],
+    ['identity-bind-player', {
+        schema: identityApi.IdentityBindPlayerRequest,
+        response: identityApi.IdentityBindPlayerResponse,
+        direction: 'in',
+        summary: '面板直接把玩家绑定为某只 bot 的 owner/trusted',
+        source: "controller/identity_controller.js socket.on('identity-bind-player', (agentName, who, cb))",
+    }],
+    ['identity-unbind', {
+        schema: identityApi.IdentityUnbindRequest,
+        response: identityApi.IdentityUnbindResponse,
+        direction: 'in',
+        summary: '面板按 uuid 或名字移除某只 bot 的绑定缓存，不改 people 权威表',
+        source: "controller/identity_controller.js socket.on('identity-unbind', (agentName, who, cb))",
+    }],
+    ['identity-recovery-issue', {
+        schema: identityApi.IdentityRecoveryIssueRequest,
+        response: identityApi.IdentityRecoveryIssueResponse,
+        direction: 'in',
+        summary: '面板为一个人签发一次性恢复码；people 只保存 sha256',
+        source: "controller/identity_controller.js socket.on('identity-recovery-issue', (personId, cb))",
+    }],
+    ['identity-recovery-revoke', {
+        schema: identityApi.IdentityRecoveryRevokeRequest,
+        response: identityApi.IdentityRecoveryRevokeResponse,
+        direction: 'in',
+        summary: '面板作废某个人尚未使用的恢复码',
+        source: "controller/identity_controller.js socket.on('identity-recovery-revoke', (personId, cb))",
+    }],
+    ['identity-avatar-relink', {
+        schema: identityApi.IdentityAvatarRelinkRequest,
+        response: identityApi.IdentityAvatarRelinkResponse,
+        direction: 'in',
+        summary: '面板把一只 bot 退役后改挂到另一个人；不重写绑定缓存',
+        source: "controller/identity_controller.js socket.on('identity-avatar-relink', (agentName, personId, cb))",
+    }],
+    // federation / event-log 域。
+    ['federation:grant-issue', {
+        schema: federationApi.FederationGrantIssueRequest,
+        response: federationApi.FederationGrantIssueResponse,
+        direction: 'in',
+        summary: '面板签发访客凭证；token 只允许出现在首次成功回执',
+        source: "controller/federation_controller.js fedOn('federation:grant-issue')",
+    }],
+    ['federation:grant-revoke', {
+        schema: federationApi.FederationGrantRevokeRequest,
+        response: federationApi.FederationGrantRevokeResponse,
+        direction: 'in',
+        summary: '面板撤销一条访客凭证',
+        source: "controller/federation_controller.js fedOn('federation:grant-revoke')",
+    }],
+    ['federation:grant-list', {
+        schema: federationApi.FederationGrantListRequest,
+        response: federationApi.FederationGrantListResponse,
+        direction: 'in',
+        summary: '面板读取凭证公开视图，不含 token/hash',
+        source: "controller/federation_controller.js fedOn('federation:grant-list')",
+    }],
+    ['federation:card-accept', {
+        schema: federationApi.FederationCardAcceptRequest,
+        response: federationApi.FederationCardAcceptResponse,
+        direction: 'in',
+        summary: '面板接收对端名片并执行 TOFU/seq 校验',
+        source: "controller/federation_controller.js fedOn('federation:card-accept')",
+    }],
+    ['federation:card-list', {
+        schema: federationApi.FederationCardListRequest,
+        response: federationApi.FederationCardListResponse,
+        direction: 'in',
+        summary: '面板读取已知对端公开视图，不含公钥/card_json',
+        source: "controller/federation_controller.js fedOn('federation:card-list')",
+    }],
+    ['federation:relations-since', {
+        schema: federationApi.FederationRelationsSinceRequest,
+        response: federationApi.FederationRelationsSinceResponse,
+        direction: 'in',
+        summary: '面板拉取关系增量；panel sourcePeerId 不触发审计写入',
+        source: "controller/federation_controller.js fedOn('federation:relations-since')",
+    }],
+    ['federation:relations-push', {
+        schema: federationApi.FederationRelationsPushRequest,
+        response: federationApi.FederationRelationsPushResponse,
+        direction: 'in',
+        summary: '面板推送关系增量，幂等合并由 logic 保持',
+        source: "controller/federation_controller.js fedOn('federation:relations-push')",
+    }],
+    ['federation-status', {
+        schema: federationApi.FederationStatusRequest,
+        response: federationApi.FederationStatusResponse,
+        direction: 'in',
+        summary: '面板读取联邦总览；凭证/对端/白名单均为脱敏公开视图',
+        source: "controller/federation_controller.js fedOn('federation-status')",
+    }],
+    ['events:since', {
+        schema: eventLogApi.EventsSinceRequest,
+        response: eventLogApi.EventsSinceResponse,
+        direction: 'in',
+        summary: '面板读取事件时间线；响应不含 sourceIp/payloadOk',
+        source: "controller/federation_controller.js fedOn('events:since')",
+    }],
+    ['events:stats', {
+        schema: eventLogApi.EventsStatsRequest,
+        response: eventLogApi.EventsStatsResponse,
+        direction: 'in',
+        summary: '面板读取事件 kind 统计',
+        source: "controller/federation_controller.js fedOn('events:stats')",
+    }],
 ]);
 
 /**
@@ -197,6 +322,57 @@ export const SCHEMAS = Object.freeze({
     TerrainSuccess: terrainApi.TerrainSuccess,
     TerrainFailure: terrainApi.TerrainFailure,
     TerrainResponse: terrainApi.TerrainResponse,
+    // identity 域
+    IdentityStatusRequest: identityApi.IdentityStatusRequest,
+    IdentityStatusResponse: identityApi.IdentityStatusResponse,
+    IdentityAgentRequest: identityApi.IdentityAgentRequest,
+    IdentityBindPlayerRequest: identityApi.IdentityBindPlayerRequest,
+    IdentityBindPlayerResponse: identityApi.IdentityBindPlayerResponse,
+    IdentityUnbindRequest: identityApi.IdentityUnbindRequest,
+    IdentityUnbindResponse: identityApi.IdentityUnbindResponse,
+    IdentityIssueCodeResponse: identityApi.IdentityIssueCodeResponse,
+    IdentityRecoveryIssueRequest: identityApi.IdentityRecoveryIssueRequest,
+    IdentityRecoveryIssueResponse: identityApi.IdentityRecoveryIssueResponse,
+    IdentityRecoveryRevokeRequest: identityApi.IdentityRecoveryRevokeRequest,
+    IdentityRecoveryRevokeResponse: identityApi.IdentityRecoveryRevokeResponse,
+    IdentityAvatarRelinkRequest: identityApi.IdentityAvatarRelinkRequest,
+    IdentityAvatarRelinkResponse: identityApi.IdentityAvatarRelinkResponse,
+    IdentityFailure: identityApi.IdentityFailure,
+    // federation 域
+    FederationFailure: federationApi.FederationFailure,
+    VisitGrantPublic: federationApi.VisitGrantPublic,
+    KnownPeerPublic: federationApi.KnownPeerPublic,
+    FederationGrantIssueRequest: federationApi.FederationGrantIssueRequest,
+    FederationGrantIssueResponse: federationApi.FederationGrantIssueResponse,
+    FederationGrantRevokeRequest: federationApi.FederationGrantRevokeRequest,
+    FederationGrantRevokeResponse: federationApi.FederationGrantRevokeResponse,
+    FederationGrantListRequest: federationApi.FederationGrantListRequest,
+    FederationGrantListResponse: federationApi.FederationGrantListResponse,
+    FederationCardAcceptRequest: federationApi.FederationCardAcceptRequest,
+    FederationCardAcceptResponse: federationApi.FederationCardAcceptResponse,
+    FederationCardListRequest: federationApi.FederationCardListRequest,
+    FederationCardListResponse: federationApi.FederationCardListResponse,
+    FederationRelationsSinceRequest: federationApi.FederationRelationsSinceRequest,
+    FederationRelationsSinceResponse: federationApi.FederationRelationsSinceResponse,
+    FederationRelationsPushRequest: federationApi.FederationRelationsPushRequest,
+    FederationRelationsPushResponse: federationApi.FederationRelationsPushResponse,
+    FederationStatusRequest: federationApi.FederationStatusRequest,
+    FederationStatusResponse: federationApi.FederationStatusResponse,
+    // event log 域
+    EventLogCursor: eventLogApi.EventLogCursor,
+    EventLogRow: eventLogApi.EventLogRow,
+    EventsSinceRequest: eventLogApi.EventsSinceRequest,
+    EventsSinceResponse: eventLogApi.EventsSinceResponse,
+    EventKindStat: eventLogApi.EventKindStat,
+    EventsStatsRequest: eventLogApi.EventsStatsRequest,
+    EventsStatsResponse: eventLogApi.EventsStatsResponse,
+    // config 是 HTTP 面，不进入 EVENT_SCHEMAS
+    ConfigGroup: configApi.ConfigGroup,
+    ConfigResponse: configApi.ConfigResponse,
+    ConfigUpdateBody: configApi.ConfigUpdateBody,
+    ConfigSuccessResponse: configApi.ConfigSuccessResponse,
+    ConfigErrorResponse: configApi.ConfigErrorResponse,
+    ConfigUpdateResponse: configApi.ConfigUpdateResponse,
 });
 
 /**
@@ -282,7 +458,11 @@ export function parseEventResponse(event, payload) {
     return { ok: false, reason: `${event} 应答形状非法：${formatIssues(parsed.error)}` };
 }
 
-export { agentsApi, terrainApi, boardApi, jobsApi };
+export { agentsApi, terrainApi, boardApi, jobsApi, identityApi, federationApi, eventLogApi, configApi };
 export * from './agents.js';
 export * from './terrain.js';
 export * from './board.js';
+export * from './identity.js';
+export * from './federation.js';
+export * from './event-log.js';
+export * from './config.js';

@@ -90,7 +90,7 @@ const mkAgent = (board) => ({
 // ── 6. ★ 参数不合格 → 报"哪一项不对"且**不带 code**（沿用 !do）──────
 {
     // 用真板连上，确保能走到参数校验之后（这里用假 board 也行，重点在返回文本）
-    const fakeBoard = { add: async () => ({ ok: true, data: { id: 'j_x' } }) };
+    const fakeBoard = { add: () => ({ ok: true, data: { id: 'j_x' } }) };
     // collect 的 manifest 要求 block?/count?；给个非法 count
     const out = await cmd('!addJob').perform(mkAgent(fakeBoard), 'collect', 'count=999');
     const hasNoCode = typeof out === 'string' && !/\b(INTERNAL|NO_TARGET|TIMEOUT|NO_ITEM)\b/.test(out);
@@ -103,7 +103,7 @@ const mkAgent = (board) => ({
 {
     const entry = getSkill('collect');
     const viaParser = parseSkillArgs(entry.manifest, 'count=999');
-    const fakeBoard = { add: async () => ({ ok: true, data: { id: 'j_x' } }) };
+    const fakeBoard = { add: () => ({ ok: true, data: { id: 'j_x' } }) };
     const out = await cmd('!addJob').perform(mkAgent(fakeBoard), 'collect', 'count=999');
     // 两边必须都判不合格；错误措辞应当一致（同一函数产出）
     const good = viaParser.ok === false && out.includes(viaParser.error);
@@ -177,7 +177,7 @@ const mkAgent = (board) => ({
 
 // ── 10. !cancelJob 对不存在的 id 好好说话 ─────────────────────────
 {
-    const fakeBoard = { get: () => null, setState: async () => ({ ok: true }) };
+    const fakeBoard = { get: () => null, setState: () => ({ ok: true }) };
     const out = await cmd('!cancelJob').perform(mkAgent(fakeBoard), 'j_nope');
     const good = typeof out === 'string' && /没有叫/.test(out) && /!jobs/.test(out);
     if (good) okCase('!cancelJob：id 不存在 → 指向 !jobs（不硬报错）', out.slice(0, 50));

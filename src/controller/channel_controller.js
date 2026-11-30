@@ -27,8 +27,8 @@
 
 export function registerChannelController(socket, deps) {
     const {
-        agent_connections, agent_listeners, agentsStatusUpdate, claimAgentChannel, codesFileOf,
-        credentialAgent, isAgentIdentity, knownAgent, mutateStoreFile, removeListener, revokeSessionCodes,
+        agent_connections, agent_listeners, agentsStatusUpdate, claimAgentChannel,
+        credentialAgent, identityService, isAgentIdentity, knownAgent, removeListener,
         sanitizeChatRelayPayload, takeToken, tokenFromSocket,
     } = deps;
 
@@ -111,27 +111,16 @@ export function registerChannelController(socket, deps) {
             if (agent_listeners.includes(socket)) {
                 removeListener(socket);
             }
-            // ★ 第四轮审计 ①：面板会话断开 ⇒ 它签发的**未核销**绑定码作废
-            //   （"绑定当前面板会话"的另一半；已绑定成功的条目不受影响）。
+            // 面板会话断开 ⇒ 未核销绑定码作废。锁/CAS 与逐 agent 日志都在 identity logic。
             try {
                 const sid = socket.id;
                 if (sid) {
-                    for (const name of Object.keys(agent_connections)) {
-                        const file = codesFileOf(name);
-                        // ★ R6 #21：写前 CAS + "没有我的码就什么都不写"（幂等）。
-                        //   原来这里是裸的"读 → 判 → 写"，与游戏内核销并发时能把**已核销**的码
-                        //   写回去（复活一次性码）。
-                        const out = mutateStoreFile(file, (store) => {
-                            if (!store.codes.some((c) => c.sessionId === sid)) return null;
-                            const r = revokeSessionCodes(store, sid);
-                            return r.removed > 0 ? { store: r.store, result: r.removed } : null;
-                        }, {
-                            what: `${name} 的绑定码表`,
-                            verify: (store) => !store.codes.some((c) => c.sessionId === sid),
-                        });
-                        if (out.ok && out.result > 0) {
-                            console.log(`[mindserver] 面板会话 ${sid} 断开：作废 ${out.result} 个未核销绑定码（${name}）`);
-                        }
+                    const out = identityService.revokeSessionCodes({
+                        sessionId: sid,
+                        agentNames: Object.keys(agent_connections),
+                    });
+                    if (out?.ok !== true) {
+                        console.warn(`[mindserver] 作废面板绑定码失败（不影响其他功能）：${out?.reason ?? 'unknown'}`);
                     }
                 }
             } catch (e) {

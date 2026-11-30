@@ -38,7 +38,7 @@ await run('start preserves success and maps not-found/already-running', async ()
     assert.deepStrictEqual(await impl.start({ name: 'alpha' }), { ok: false, code: 'ALREADY_RUNNING', reason: 'already', exited: false });
 });
 
-await run('stop calls supervisor and status update', async () => {
+await run('stop calls supervisor and status update', () => {
     calls.length = 0; status.length = 0;
     assert.deepStrictEqual(impl.stop({ name: 'alpha' }), { ok: true, changed: true });
     assert.deepStrictEqual(calls, [['stop', 'alpha']]);

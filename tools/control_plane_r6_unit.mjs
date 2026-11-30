@@ -153,8 +153,12 @@ const check = (name, cond, detail = '') => {
     const agSrc = read('../src/controller/agents_controller.js');
     const chSrc = read('../src/controller/channel_controller.js');
     const idSrc = read('../src/controller/identity_controller.js');
+    const idLogicSrc = read('../src/logic/identity/local.js');
     const agCode = agSrc.split('\n').filter((l) => !/^\s*(\*|\/\/)/.test(l)).join('\n');
-    const cc = read('../src/mindcraft/config_center.js');
+    const configIo = read('../src/logic/config/io.js');
+    const configLocal = read('../src/logic/config/local.js');
+    const configModel = read('../src/model/config_error.js');
+    const configCtl = read('../src/controller/config_controller.js');
 
     // ── #33：桶键必须走主体 ──
     check('C1 takeToken 的键走了 rateSubjectOf（按 agent 分桶，§10.2-5）',
@@ -200,26 +204,26 @@ const check = (name, cond, detail = '') => {
     //   不能退回到自己算哈希（否则又变成两套锁并存）。
     check('C6 身份码/身份表的写操作走 mutateStoreFile（统一委托 mutateStore 真文件锁）',
         // ★ P1：定义仍在 mindserver.js，3 个调用点随 handler 搬到 identity/channel 两个 controller。
-        ((ms + idSrc + chSrc).match(/mutateStoreFile\(/g) || []).length >= 4
+        ((ms + idLogicSrc + chSrc).match(/mutateStoreFile\(/g) || []).length >= 4
         && /mutateStore\(file, \(store\) => mutate\(store\)/.test(ms)
         && !/function fileHashOf/.test(ms));
 
     // ── #28：配置中心写前 CAS + 条件回滚 + 毫秒级备份名 ──
-    check('C7 config_center 写前做 CAS（哈希不一致 → CONFLICT/409）',
-        /CONFLICT: 'CONFIG_CONFLICT'/.test(cc)
-        && /if \(currentHash !== expectedHash\)/.test(cc)
-        && /CONFIG_ERROR\.CONFLICT/.test(cc));
-    check('C8 config_center 的回滚只在"当前内容仍是我们写的那份"时执行',
-        /hashOfText\(currentRaw\) === hashOfText\(after\)/.test(cc));
+    check('C7 config logic 写前做 CAS（哈希不一致 → CONFLICT/409）',
+        /CONFLICT: 'CONFIG_CONFLICT'/.test(configModel)
+        && /if \(currentHash !== expectedHash\)/.test(configIo)
+        && /CONFIG_ERROR\.CONFLICT/.test(configIo));
+    check('C8 config logic 的回滚只在"当前内容仍是我们写的那份"时执行',
+        /hashOfText\(currentRaw\) === hashOfText\(after\)/.test(configLocal));
     check('C9 备份名带毫秒 + 序号（同秒两次写不再互相覆盖）',
-        /getMilliseconds\(\), 3/.test(cc) && /backupSeq/.test(cc));
+        /getMilliseconds\(\), 3/.test(configIo) && /backupSeq/.test(configIo));
 
     // ── #29：危险开关要二次确认 ──
     check('C10 allow_insecure_coding 从 false 打开需要 confirm（与 socket 那扇门的口径对齐）',
-        /CONFIG_ERROR\.CONFIRM_REQUIRED/.test(cc)
-        && /applied\.allow_insecure_coding === true && oldInsecure !== true && !confirmed/.test(cc));
+        /CONFIG_ERROR\.CONFIRM_REQUIRED/.test(configLocal)
+        && /applied\.allow_insecure_coding === true && oldInsecure !== true && !confirmed/.test(configLocal));
     check('C10b /api/config 的 PUT 把 confirm 与 patch 分开传（confirm 不是配置项，不能混进 SCHEMA 校验）',
-        /body\.confirm === true/.test(ms) && /delete body\.confirm/.test(ms));
+        /patch\.confirm === true/.test(configCtl) && /delete patch\.confirm/.test(configCtl));
 
     // ── #30：/unlock 先过并发闸 ──
     check('C11 /unlock 路由先拿并发闸再进 scrypt（超出立刻 429，不排队）',
@@ -244,7 +248,8 @@ const check = (name, cond, detail = '') => {
 
     // ── #74 / #75 ──
     check('C13 identity-status 读策略失败时带回原因（不再是裸 catch 变成 mode:null）',
-        /modeError = String\(e\?\.message \?\? e\)/.test(idSrc) && /modeError,/.test(idSrc));
+        /modeError = String\(e\?\.message \?\? e\)/.test(idLogicSrc) && /modeError,/.test(idLogicSrc)
+        && /identityService\.status\(\{ agentName: name \}\)/.test(idSrc));
     check('C14 agentsStatusUpdate 用自有键枚举',
         /for \(const agentName of Object\.keys\(agent_connections\)\)/.test(ms));
 }
@@ -310,13 +315,12 @@ const check = (name, cond, detail = '') => {
         const retry = cmd.perform(mkAgent('Zeh', 'uuid-owner'), 'EEEE-FFFF');
         check('D4c 退出锁之后同一个码仍可核销（失败路径确实没消耗码）', /绑定成功/.test(retry));
 
-        // D5 identity-status 透出 corrupt/backup（缺失时 false / null）
-        // ★ P1：handler 已搬到 controller/identity_controller.js。
-        const ms2 = readFileSync(path.join(__dirname, '../src/controller/identity_controller.js'), 'utf8');
-        const pos = ms2.indexOf("socket.on('identity-status'");
-        const blk = pos === -1 ? '' : ms2.slice(pos, pos + 3000);
-        check('D5 identity-status 返回 corrupt / backup（面板能显示"身份表损坏、已留证 <路径>"）',
-            /corrupt: idRead\.corrupt === true/.test(blk) && /backup: idRead\.backup \?\? null/.test(blk));
+        // D5 identity-status 透出 corrupt/backup：实现已下沉到 logic，controller 只调 service。
+        const ctl2 = readFileSync(path.join(__dirname, '../src/controller/identity_controller.js'), 'utf8');
+        const logic2 = readFileSync(path.join(__dirname, '../src/logic/identity/local.js'), 'utf8');
+        check('D5 identity-status 返回 corrupt / backup，且 controller 经 service 读取',
+            /corrupt: idRead\.corrupt === true/.test(logic2) && /backup: idRead\.backup \?\? null/.test(logic2)
+            && /identityService\.status\(\{ agentName: name \}\)/.test(ctl2));
         // 行为：真损坏的表 → readStore 报 corrupt 并留证（面板字段的数据来源）
         const idFile = store.identityFileOf(AGENT);
         wf(idFile, '{ this is not json', 'utf8');

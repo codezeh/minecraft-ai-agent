@@ -206,12 +206,13 @@ try {
     // ★ P1（controller 拆分，move-only）：这些 handler 已搬到 controller/identity_controller.js，
     //   断言判据不变，抽查对象跟着代码走。
     const src = readFileSync(new URL('../src/controller/identity_controller.js', import.meta.url), 'utf8');
+    const identityLogicSrc = readFileSync(new URL('../src/logic/identity/local.js', import.meta.url), 'utf8');
     check('R12 identity-status 新增 people/recoveries/thisBotPerson 字段',
-        /people: peoplePreview\.people/.test(src) && /recoveries: previewRecoveries/.test(src)
-        && /thisBotPerson:/.test(src));
+        /people: peoplePreview\.people/.test(identityLogicSrc) && /recoveries: previewRecoveries/.test(identityLogicSrc)
+        && /thisBotPerson:/.test(identityLogicSrc));
     check('R12b 旧字段形状没动（pendingCodes / bindings / corrupt / backup 仍在）',
-        /pendingCodes: st\.codes\.map/.test(src) && /bindings,\n/.test(src)
-        && /corrupt: idRead\.corrupt === true/.test(src) && /backup: idRead\.backup \?\? null/.test(src));
+        /pendingCodes: \(st\.codes \?\? \[\]\)\.map/.test(identityLogicSrc) && /bindings,\n/.test(identityLogicSrc)
+        && /corrupt: idRead\.corrupt === true/.test(identityLogicSrc) && /backup: idRead\.backup \?\? null/.test(identityLogicSrc));
     check('R12c 三个新事件都在（生成恢复码 / 作废 / 改挂 avatar）',
         /socket\.on\('identity-recovery-issue'/.test(src)
         && /socket\.on\('identity-recovery-revoke'/.test(src)

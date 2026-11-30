@@ -1,10 +1,10 @@
 {
   "scope": "tools/",
   "note": "由 tools/lint_ratchet.mjs 维护：棘轮上限，只许降不许升。--update 收紧。",
-  "filesScanned": 283,
-  "total": 272,
+  "filesScanned": 365,
+  "total": 269,
   "byRule": {
-    "require-await": 128,
+    "require-await": 125,
     "no-empty": 124,
     "no-floating-promise/no-floating-promise": 8,
     "no-undef": 5,

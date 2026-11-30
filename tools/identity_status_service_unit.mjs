@@ -30,8 +30,11 @@ const deps = {
 const impl = createLocalIdentityImpl(deps);
 
 run('service facade exposes status', () => {
-    assert.deepStrictEqual([...IDENTITY_METHODS], ['status']);
-    assert.deepStrictEqual(Object.keys(identity), ['status']);
+    assert.deepStrictEqual([...IDENTITY_METHODS], [
+        'status', 'issueBindingCode', 'bindPlayer', 'unbind',
+        'issueRecoveryCode', 'revokeRecoveryCodes', 'relinkAvatar', 'revokeSessionCodes',
+    ]);
+    assert.deepStrictEqual(Object.keys(identity), [...IDENTITY_METHODS]);
 });
 
 run('status returns the existing identity-status wire fields', () => {

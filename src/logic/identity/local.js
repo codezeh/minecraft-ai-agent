@@ -1,20 +1,53 @@
 /**
- * identity 本地读路径实现。
+ * identity 本地实现。
  *
- * 文件读写原语由 composition root 注入，避免 logic 反向依赖历史 mindcraft 目录。
- * 本文件目前只承接 identity-status；绑定/解绑/恢复仍保留旧 controller，
- * 后续按 W3 任务逐个迁移。
+ * 存储原语既可由自测直接注入，也可由 composition root 通过 identity/runtime 晚绑定。
+ * 目前承接面板的 status / 绑定码 / 直接绑定 / 解绑 / 恢复码 / 改挂，以及断线清码；
+ * agent 游戏内命令的 claim/recover 仍保留旧路径，后续用明确 RPC 单独迁移。
  */
 
-export function createLocalIdentityImpl(deps = {}) {
-    const {
-        readStore, codesFileOf, identityFileOf, previewStatus,
-        readPeopleStore, peopleFileOf, previewPeople, previewRecoveries, personForAvatar,
-        readServerOnlineMode, resolveIdentityPolicy, rootSettings, warn = () => {},
-    } = deps;
+import { getIdentityRuntime } from './runtime.js';
+
+function resolveDeps(deps) {
+    if (deps && typeof deps.readStore === 'function') return deps;
+    return getIdentityRuntime();
+}
+
+function reasonOf(error) {
+    return String(error?.message ?? error);
+}
+
+/** 与旧 mindserver 同语义：真文件锁 + rev，失败重试和写后复核都保留。 */
+function mutateStoreFile(d, file, mutate, { attempts = 4, what = '身份存储', verify = null } = {}) {
+    if (typeof mutate !== 'function') return { ok: false, reason: 'no-mutator', result: null };
+    for (let i = 1; i <= attempts; i += 1) {
+        const out = d.mutateStore(file, (store) => mutate(store), { attempts: 1 });
+        if (!out.ok) {
+            const reason = String(out.reason ?? '');
+            if (reason === 'conflict' || reason.startsWith('lock')) continue;
+            return { ok: false, reason: out.reason, result: null };
+        }
+        if (out.skipped) return { ok: true, skipped: true, result: null };
+        if (typeof verify !== 'function') return { ok: true, result: out.result, attempts: i };
+        let landed = false;
+        try { landed = verify(d.readStore(file).store, out.result) === true; } catch { landed = false; }
+        if (landed) return { ok: true, result: out.result, attempts: i };
+        (d.warn ?? (() => {}))(`[mindserver] ${what} 写后复核未通过（第 ${i}/${attempts} 次），重读重算`);
+    }
+    return { ok: false, reason: 'conflict', result: null };
+}
+
+export function createLocalIdentityImpl(deps = null) {
+    const runtime = () => resolveDeps(deps);
 
     return {
         status({ agentName }) {
+            const {
+                readStore, codesFileOf, identityFileOf, previewStatus,
+                readPeopleStore, peopleFileOf, previewPeople, previewRecoveries, personForAvatar,
+                readServerOnlineMode, resolveIdentityPolicy, rootSettings, warn = () => {},
+            } = runtime();
+
             const name = String(agentName ?? '');
             const codeRead = readStore(codesFileOf(name));
             const idRead = readStore(identityFileOf(name));
@@ -69,6 +102,195 @@ export function createLocalIdentityImpl(deps = {}) {
                     ? { id: current.person.id, name: current.person.name, state: current.person.state }
                     : null,
             };
+        },
+
+        issueBindingCode({ agentName, sessionId = null }, context = {}) {
+            const d = runtime();
+            const { recordIdentityEvent = () => {}, log = () => {} } = d;
+            const name = String(agentName ?? '');
+            try {
+                const code = d.makeCode();
+                const ttlMs = d.DEFAULT_CODE_TTL_MS;
+                const added = mutateStoreFile(d, d.codesFileOf(name), (store) => {
+                    const r = d.addCode(store, { code, agent: name, sessionId, ttlMs });
+                    return { store: r.store, result: r.record };
+                }, {
+                    what: `${name} 的绑定码表`,
+                    verify: (store) => store.codes.some((c) => c.code === code),
+                });
+                if (!added.ok) return { ok: false, reason: `写码失败：${added.reason}` };
+                log(`[mindserver] 为 ${name} 生成身份绑定码（5 分钟有效，单次使用，会话 ${sessionId ?? '-'}）`);
+                recordIdentityEvent('identity.invite',
+                    { person: null, avatar: name, by: 'panel' },
+                    { avatarId: name, sourceIp: context.sourceIp ?? null });
+                return { ok: true, agent: name, code, expiresAt: added.result.expiresAt, ttlMs };
+            } catch (e) {
+                return { ok: false, reason: reasonOf(e) };
+            }
+        },
+
+        bindPlayer({ agentName, playerName, uuid = null, level = 'owner' }, context = {}) {
+            const d = runtime();
+            const { recordIdentityEvent = () => {}, log = () => {} } = d;
+            const name = String(agentName ?? '');
+            const cleanName = typeof playerName === 'string' ? playerName.trim() : '';
+            const cleanUuid = typeof uuid === 'string' && uuid ? uuid : null;
+            const cleanLevel = typeof level === 'string' && level ? level : 'owner';
+            if (!cleanName) return { ok: false, reason: 'name_required' };
+            try {
+                const linked = d.mutatePeople((store) => {
+                    const ens = d.ensurePerson(store, { name: cleanName });
+                    const person = ens.result.person;
+                    if (person.state === d.PERSON_STATE.REVOKED) {
+                        return { store, result: { ok: false, reason: 'person-revoked', name: person.name } };
+                    }
+                    const link = d.linkAvatar(ens.store, { avatarName: name, personId: person.id });
+                    if (!link.result.ok) return { store: ens.store, result: { ok: false, reason: link.result.reason } };
+                    return { store: ens.store, result: { ok: true, person } };
+                });
+                if (!linked.ok || linked.result?.ok === false) {
+                    return { ok: false, reason: linked.result?.reason ?? linked.reason ?? 'people-write-failed' };
+                }
+                const idPath = d.identityFileOf(name);
+                const idRead = d.readStore(idPath);
+                const bound = d.bindFromCode(idRead.store, { code: null, uuid: cleanUuid, name: cleanName, level: cleanLevel });
+                const idWrite = d.writeStore(idPath, bound.store);
+                if (!idWrite.ok) return { ok: false, reason: `写绑定表失败：${idWrite.reason}` };
+                log(`[mindserver] 面板把玩家 ${cleanName} 绑为 ${name} 的 ${cleanLevel}`
+                    + `（${cleanUuid ? `uuid=${cleanUuid}` : '无 uuid，仅按名字'}）`);
+                recordIdentityEvent('identity.bind.player',
+                    { person: linked.result?.person?.id ?? null, avatar: name, by: 'panel' },
+                    { avatarId: name, sourceIp: context.sourceIp ?? null });
+                return { ok: true, agent: name, name: cleanName, level: cleanLevel, weak: bound.binding?.weak === true };
+            } catch (e) {
+                return { ok: false, reason: reasonOf(e) };
+            }
+        },
+
+        unbind({ agentName, uuid = null, name: playerName = null }, context = {}) {
+            const d = runtime();
+            const { recordIdentityEvent = () => {}, log = () => {} } = d;
+            const name = String(agentName ?? '');
+            const person = typeof playerName === 'string' ? playerName : null;
+            if (!uuid && !person) return { ok: false, reason: 'need_uuid_or_name' };
+            try {
+                const out = mutateStoreFile(d, d.identityFileOf(name), (store) => {
+                    const r = d.revokeBinding(store, { uuid, name: person });
+                    return { store: r.store, result: r.removed };
+                }, { what: `${name} 的身份表` });
+                if (!out.ok) return { ok: false, reason: `写绑定表失败：${out.reason}` };
+                log(`[mindserver] 已解绑 ${name} 的玩家 ${person ?? uuid}（移除 ${out.result} 条）`);
+                recordIdentityEvent('identity.revoke',
+                    { person, avatar: name, by: 'panel', removed: out.result },
+                    { avatarId: name, sourceIp: context.sourceIp ?? null });
+                return { ok: true, agent: name, removed: out.result };
+            } catch (e) {
+                return { ok: false, reason: reasonOf(e) };
+            }
+        },
+
+        issueRecoveryCode({ personId }, context = {}) {
+            const d = runtime();
+            const { recordIdentityEvent = () => {}, log = () => {} } = d;
+            const pid = String(personId ?? '').trim();
+            if (!pid) return { ok: false, reason: 'need_person_id' };
+            try {
+                const code = d.makeRecoveryCode();
+                let why = null;
+                const out = d.mutatePeople((store) => {
+                    const r = d.addRecoveryCode(store, {
+                        personId: pid, code, ttlMs: d.DEFAULT_RECOVERY_TTL_MS, createdBy: 'panel',
+                    });
+                    if (!r.result.ok) { why = r.result.reason; return null; }
+                    return { store: r.store, result: r.result.record };
+                });
+                if (!out.ok) return { ok: false, reason: `写人表失败：${out.reason}` };
+                if (out.skipped) return { ok: false, reason: why ?? 'unknown' };
+                log(`[mindserver] 为人 ${pid} 生成恢复码（一次性，${d.DEFAULT_RECOVERY_TTL_MS / 60000} 分钟有效）`);
+                recordIdentityEvent('identity.recover',
+                    { person: pid, avatar: null, by: 'panel' },
+                    { sourceIp: context.sourceIp ?? null });
+                return { ok: true, personId: pid, code, expiresAt: out.result.expires_at, ttlMs: d.DEFAULT_RECOVERY_TTL_MS };
+            } catch (e) {
+                return { ok: false, reason: reasonOf(e) };
+            }
+        },
+
+        revokeRecoveryCodes({ personId }, context = {}) {
+            const d = runtime();
+            const { recordIdentityEvent = () => {}, log = () => {} } = d;
+            const pid = String(personId ?? '').trim();
+            if (!pid) return { ok: false, reason: 'need_person_id' };
+            try {
+                const out = d.mutatePeople((store) => {
+                    const r = d.revokeRecoveryCodes(store, { personId: pid });
+                    if (!r.result.removed) return null;
+                    return { store: r.store, result: r.result.removed };
+                });
+                if (!out.ok) return { ok: false, reason: `写人表失败：${out.reason}` };
+                recordIdentityEvent('identity.revoke',
+                    { person: pid, avatar: null, by: 'panel', scope: 'recovery-code', removed: out.result ?? 0 },
+                    { sourceIp: context.sourceIp ?? null });
+                return { ok: true, personId: pid, removed: out.result ?? 0 };
+            } catch (e) {
+                return { ok: false, reason: reasonOf(e) };
+            }
+        },
+
+        relinkAvatar({ agentName, personId }, context = {}) {
+            const d = runtime();
+            const { recordIdentityEvent = () => {}, log = () => {} } = d;
+            const name = String(agentName ?? '');
+            const pid = String(personId ?? '').trim();
+            if (!pid) return { ok: false, reason: 'need_person_id' };
+            try {
+                let why = null;
+                const out = d.mutatePeople((store) => {
+                    const person = (store.people ?? []).find((p) => p.id === pid);
+                    if (!person) { why = 'no-person'; return null; }
+                    if (person.state === d.PERSON_STATE.REVOKED) { why = 'person-revoked'; return null; }
+                    const retired = d.retireAvatar(store, { avatarName: name }).result.retired;
+                    const link = d.linkAvatar(store, { avatarName: name, personId: pid });
+                    if (!link.result.ok) { why = link.result.reason; return null; }
+                    return { store, result: { retired, person: person.name } };
+                });
+                if (!out.ok) return { ok: false, reason: `写人表失败：${out.reason}` };
+                if (out.skipped) return { ok: false, reason: why ?? 'unknown' };
+                log(`[mindserver] 把 ${name} 改挂到人 ${out.result.person}（退役旧记录 ${out.result.retired} 条）`);
+                recordIdentityEvent('identity.relink',
+                    { person: out.result.person, avatar: name, by: 'panel', retired: out.result.retired },
+                    { avatarId: name, sourceIp: context.sourceIp ?? null });
+                return { ok: true, agent: name, person: out.result.person, retired: out.result.retired };
+            } catch (e) {
+                return { ok: false, reason: reasonOf(e) };
+            }
+        },
+
+        revokeSessionCodes({ sessionId, agentNames = [] }) {
+            const d = runtime();
+            const { recordIdentityEvent = () => {}, log = () => {} } = d;
+            const sid = String(sessionId ?? '');
+            let removed = 0;
+            if (!sid) return { ok: true, removed };
+            try {
+                for (const name of agentNames) {
+                    const out = mutateStoreFile(d, d.codesFileOf(name), (store) => {
+                        if (!store.codes.some((c) => c.sessionId === sid)) return null;
+                        const r = d.revokeSessionCodes(store, sid);
+                        return r.removed > 0 ? { store: r.store, result: r.removed } : null;
+                    }, {
+                        what: `${name} 的绑定码表`,
+                        verify: (store) => !store.codes.some((c) => c.sessionId === sid),
+                    });
+                    if (out.ok && out.result > 0) {
+                        removed += out.result;
+                        log(`[mindserver] 面板会话 ${sid} 断开：作废 ${out.result} 个未核销绑定码（${name}）`);
+                    }
+                }
+                return { ok: true, removed };
+            } catch (e) {
+                return { ok: false, reason: reasonOf(e) };
+            }
         },
     };
 }

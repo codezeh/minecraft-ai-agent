@@ -37,7 +37,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(HERE, '..');                       // mindcraft/
 const REPO_ROOT = resolve(PKG_ROOT, '..');                  // 仓库根
 const DEFAULT_OUT = resolve(REPO_ROOT, 'web/src/api/types.gen.ts');
-const SOURCE_FILES = ['src/api/agents.js', 'src/api/terrain.js', 'src/api/board.js', 'src/api/index.js'];
+const SOURCE_FILES = ['src/api/agents.js', 'src/api/terrain.js', 'src/api/board.js', 'src/api/jobs.js', 'src/api/identity.js', 'src/api/federation.js', 'src/api/event-log.js', 'src/api/config.js', 'src/api/index.js'];
 
 /** @typedef {{path: string, reason: string}} Uncovered */
 

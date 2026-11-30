@@ -43,7 +43,7 @@ async function check(name, fn) {
     }
 }
 
-async function call(event, payload) {
+function call(event, payload) {
     return new Promise((resolve) => {
         const handler = handlers.get(event);
         assert.ok(handler, `${event} handler missing`);

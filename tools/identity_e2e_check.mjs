@@ -60,14 +60,14 @@ async function startServer() {
 }
 
 /** 连一个客户端；token 的携带方式决定"面板"还是"agent"。 */
-function connectClient(port, { mode }) {
+function connectClient(port, { mode, token = TOKEN }) {
     const opts = { transports: ['websocket'], reconnection: false, timeout: 4000 };
     if (mode === 'panel') {
         // 面板：浏览器把 token 换成 HttpOnly cookie，**不带 auth payload**
         opts.extraHeaders = { Cookie: `${TOKEN_COOKIE}=${TOKEN}` };
     } else if (mode === 'agent') {
         // agent 进程：mindserver_proxy 走 auth: { token }
-        opts.auth = { token: TOKEN };
+        opts.auth = { token };
     }
     return io(`http://127.0.0.1:${port}`, opts);
 }
@@ -135,7 +135,9 @@ try {
     check('②-b 被拒的连接没有连上', anon.connected === false);
 
     // ── ③ 反向：agent 身份连接不能自己发码 ──────────────────────────────
-    const agentConn = connectClient(port, { mode: 'agent' });
+    const agentToken = mindserver.issueAgentToken(AGENT);
+    check('③-a 为 agent 签发独立凭据（不能复用面板 token）', typeof agentToken === 'string' && agentToken !== TOKEN);
+    const agentConn = connectClient(port, { mode: 'agent', token: agentToken });
     clients.push(agentConn);
     await once(agentConn, 'connect');
     const agentIssued = await emitAck(agentConn, 'identity-issue-code', AGENT);

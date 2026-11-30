@@ -263,6 +263,7 @@ const SECRET_TOKEN = 'SEKRIT-TOKEN-MUST-NOT-BE-LOGGED-0123456789';
     //   断言判据一字未改，只是抽查对象跟着代码走；"仍然在门后"由 mindserver 的注册调用证明（G1b）。
     const fedSrc = readFileSync(path.join(__dirname, '../src/controller/federation_controller.js'), 'utf8');
     const idSrc = readFileSync(path.join(__dirname, '../src/controller/identity_controller.js'), 'utf8');
+    const idLogicSrc = readFileSync(path.join(__dirname, '../src/logic/identity/local.js'), 'utf8');
     const EVENTS = [
         'federation:grant-issue', 'federation:grant-revoke', 'federation:grant-list',
         'federation:card-accept', 'federation:card-list',
@@ -290,13 +291,13 @@ const SECRET_TOKEN = 'SEKRIT-TOKEN-MUST-NOT-BE-LOGGED-0123456789';
     // 判据写窄：必须是**行首的独立调用语句**，且先剥掉行注释。
     // 教训（本仓反复踩）：只判 `includes('recordIdentityEvent(\'identity.invite\'')` 的话，
     // 把它改成 `void 0 && recordIdentityEvent(...)` 或整段注释掉，断言**照样绿** —— 破坏实测抓到了这一点。
-    const msCode = idSrc.replace(/^\s*\/\/.*$/gm, '');
+    const msCode = idLogicSrc.replace(/^\s*\/\/.*$/gm, '');
     const missingKinds = idKinds.filter((k) => !new RegExp(`^\\s*recordIdentityEvent\\(${k}`, 'm').test(msCode));
     check('G5 身份变更写 events：invite / revoke / recover / relink 四条路径都接上了（行首独立调用）',
         missingKinds.length === 0, missingKinds.join(','));
     check('G6 events 的返回值**不参与业务判断**（旁路：全文没有 if (!recordIdentityEvent…)）',
-        !/if\s*\(\s*!\s*recordIdentityEvent\(/.test(ms + fedSrc + idSrc)
-        && !/=\s*recordIdentityEvent\(/.test(ms + fedSrc + idSrc));
+        !/if\s*\(\s*!\s*recordIdentityEvent\(/.test(ms + fedSrc + idSrc + idLogicSrc)
+        && !/=\s*recordIdentityEvent\(/.test(ms + fedSrc + idSrc + idLogicSrc));
 
     check('G7 启动时调了 coreProtectStatus，且未装时**明说未装**（不静默）',
         /const cp = coreProtectStatus\(\);/.test(ms) && /CoreProtect 未安装\/不可用/.test(ms));

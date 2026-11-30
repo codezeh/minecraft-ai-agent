@@ -2,7 +2,16 @@
 
 import { defineService } from './registry.js';
 
-export const IDENTITY_METHODS = Object.freeze(['status']);
+export const IDENTITY_METHODS = Object.freeze([
+    'status',
+    'issueBindingCode',
+    'bindPlayer',
+    'unbind',
+    'issueRecoveryCode',
+    'revokeRecoveryCodes',
+    'relinkAvatar',
+    'revokeSessionCodes',
+]);
 export const identity = defineService('identity', IDENTITY_METHODS);
 
 export default identity;
