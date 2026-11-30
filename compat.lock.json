@@ -1,28 +1,32 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-11-30T09:15:49Z",
+  "verifiedAt": "2026-11-30T10:27:25Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "21a98605dbfb441a4e2a82b7ad6215869a242e57",
-    "short": "21a9860",
+    "commit": "c6e5db59f40cf5d30da209260d5bc3d5a3d40ef6",
+    "short": "c6e5db5",
     "branch": "codex/p1-board-contract",
-    "subject": "docs(plan): record W2 job control completion",
-    "dirty": false,
-    "dirtyCount": 0,
-    "dirtyFiles": [],
+    "subject": "docs(plan): mark W2 control plane complete",
+    "dirty": true,
+    "dirtyCount": 3,
+    "dirtyFiles": [
+      "M docs/superpowers/plans/2026-11-30-architecture-migration.md",
+      " M scripts/compat-lock.mjs",
+      " M web/src/api/types.gen.ts"
+    ],
     "untrackedCount": 0,
     "untrackedSample": [],
-    "uiSourceHash": "sha256:2178335ef71a54b288869956beed191533cf226e83b5211f94c7a00c68182cf2",
+    "uiSourceHash": "sha256:14c9bcab51f82045f65ba749453138c169ad60eb0477601f7cddefe8247c2f8c",
     "uiSourceFiles": 50
   },
   "mindcraft": {
-    "commit": "c920b85c49b24881a0e4c901289194f8240fbb03",
-    "short": "c920b85",
+    "commit": "5cdc21b6b98e7fd717b3d0f447e5d3cfa7246f09",
+    "short": "5cdc21b",
     "branch": "codex/p1-board-contract",
-    "subject": "chore(web-dist): refresh W2 job contract build",
+    "subject": "refactor(w3): migrate identity config and federation behind services",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -35,7 +39,15 @@
       "serverFiles": [
         "mindcraft/src/mindcraft/mindserver.js",
         "mindcraft/src/agent/library/board_server.js",
-        "mindcraft/src/agent/library/panel_job_server.js"
+        "mindcraft/src/agent/library/panel_job_server.js",
+        "mindcraft/src/controller/system_controller.js",
+        "mindcraft/src/controller/identity_controller.js",
+        "mindcraft/src/controller/federation_controller.js",
+        "mindcraft/src/controller/server_controller.js",
+        "mindcraft/src/controller/agents_controller.js",
+        "mindcraft/src/controller/channel_controller.js",
+        "mindcraft/src/controller/messaging_controller.js",
+        "mindcraft/src/controller/relay_controller.js"
       ],
       "lifecycleIgnored": [
         "connect",
@@ -56,6 +68,12 @@
         "board:shared-find-item",
         "board:shared-get",
         "board:shared-list",
+        "events:since",
+        "events:stats",
+        "federation-status",
+        "federation:card-list",
+        "federation:grant-list",
+        "federation:relations-since",
         "get-events",
         "get-full-state",
         "get-map",
@@ -87,8 +105,40 @@
         "sha256": "5fee75271accb86b03a1136a981f51a2c4d477ae4212196a2a6feed71ac3b7a2"
       },
       {
+        "path": "mindcraft/src/controller/agents_controller.js",
+        "sha256": "4f465f077d016296e70e8146cd013578ba8cbacaf170cce4acaa967cf9895d16"
+      },
+      {
+        "path": "mindcraft/src/controller/channel_controller.js",
+        "sha256": "ee61e3f243957682274a26880bb934345565de52fb7d5b7b237f5f23c46eb95c"
+      },
+      {
+        "path": "mindcraft/src/controller/federation_controller.js",
+        "sha256": "37745ac376537debcdd1ffeda2f145dc673d405e63c4f7086f6b7976b046b6bf"
+      },
+      {
+        "path": "mindcraft/src/controller/identity_controller.js",
+        "sha256": "e0f2456badf87c6870e2ec256f4d73eecf289ec21ad67c5af31bbb4204fd2819"
+      },
+      {
+        "path": "mindcraft/src/controller/messaging_controller.js",
+        "sha256": "2e840eb5452a58457073a19c9e02f3b1048bc93bbb36f7e0ce5f6af659186151"
+      },
+      {
+        "path": "mindcraft/src/controller/relay_controller.js",
+        "sha256": "e647640dd7cc609fac7d94db4d53b6e75984720f113be912814eeb4e6114f052"
+      },
+      {
+        "path": "mindcraft/src/controller/server_controller.js",
+        "sha256": "716ac16c7ede79d7e19d8a5126763495e35319702dbaf30cb8f8ec09867cf256"
+      },
+      {
+        "path": "mindcraft/src/controller/system_controller.js",
+        "sha256": "b89c862a65b6b13714251f126b6fd10393b055afd31068332c3d31f23f0abe3d"
+      },
+      {
         "path": "mindcraft/src/mindcraft/mindserver.js",
-        "sha256": "4738ebeb710b80a8b64055d88c7d6ee388bb79deb6075dbd7204c1629c65267d"
+        "sha256": "3770918604380fa71679bb4d06a30db7f33fe925978effb6bd0592443787fdcd"
       },
       {
         "path": "web/src/App.vue",
@@ -120,7 +170,7 @@
       },
       {
         "path": "web/src/api/types.gen.ts",
-        "sha256": "ee9af7eb5f1b40397caf1629b84f5fa782c5b54df81e6416bc0d89e5362016a0"
+        "sha256": "103755e6dec5a7a3f492529264b95d0399aeb6b41598f500dde1a8ba9a2a4e85"
       },
       {
         "path": "web/src/api/types.ts",
@@ -296,8 +346,8 @@
         "uiSites": [
           "web/src/views/SetupView.vue:144"
         ],
-        "serverHandler": null,
-        "serverHandlerCount": 0
+        "serverHandler": "mindcraft/src/controller/agents_controller.js:39",
+        "serverHandlerCount": 1
       },
       {
         "event": "get-profile",
@@ -305,8 +355,8 @@
         "uiSites": [
           "web/src/views/SetupView.vue:139"
         ],
-        "serverHandler": null,
-        "serverHandlerCount": 0
+        "serverHandler": "mindcraft/src/controller/system_controller.js:41",
+        "serverHandlerCount": 1
       },
       {
         "event": "get-profiles",
@@ -314,8 +364,8 @@
         "uiSites": [
           "web/src/views/SetupView.vue:97"
         ],
-        "serverHandler": null,
-        "serverHandlerCount": 0
+        "serverHandler": "mindcraft/src/controller/system_controller.js:36",
+        "serverHandlerCount": 1
       },
       {
         "event": "get-settings",
@@ -323,8 +373,8 @@
         "uiSites": [
           "web/src/views/SetupView.vue:21"
         ],
-        "serverHandler": null,
-        "serverHandlerCount": 0
+        "serverHandler": "mindcraft/src/controller/agents_controller.js:167",
+        "serverHandlerCount": 1
       },
       {
         "event": "identity-avatar-relink",
@@ -332,8 +382,8 @@
         "uiSites": [
           "web/src/stores/agents.ts:743"
         ],
-        "serverHandler": null,
-        "serverHandlerCount": 0
+        "serverHandler": "mindcraft/src/controller/identity_controller.js:122",
+        "serverHandlerCount": 1
       },
       {
         "event": "identity-bind-player",
@@ -341,8 +391,8 @@
         "uiSites": [
           "web/src/stores/agents.ts:705"
         ],
-        "serverHandler": null,
-        "serverHandlerCount": 0
+        "serverHandler": "mindcraft/src/controller/identity_controller.js:51",
+        "serverHandlerCount": 1
       },
       {
         "event": "identity-issue-code",
@@ -350,8 +400,8 @@
         "uiSites": [
           "web/src/stores/agents.ts:687"
         ],
-        "serverHandler": null,
-        "serverHandlerCount": 0
+        "serverHandler": "mindcraft/src/controller/identity_controller.js:32",
+        "serverHandlerCount": 1
       },
       {
         "event": "identity-recovery-issue",
@@ -359,8 +409,8 @@
         "uiSites": [
           "web/src/stores/agents.ts:727"
         ],
-        "serverHandler": null,
-        "serverHandlerCount": 0
+        "serverHandler": "mindcraft/src/controller/identity_controller.js:94",
+        "serverHandlerCount": 1
       },
       {
         "event": "identity-recovery-revoke",
@@ -368,8 +418,8 @@
         "uiSites": [
           "web/src/stores/agents.ts:733"
         ],
-        "serverHandler": null,
-        "serverHandlerCount": 0
+        "serverHandler": "mindcraft/src/controller/identity_controller.js:108",
+        "serverHandlerCount": 1
       },
       {
         "event": "identity-status",
@@ -377,8 +427,8 @@
         "uiSites": [
           "web/src/stores/agents.ts:711"
         ],
-        "serverHandler": null,
-        "serverHandlerCount": 0
+        "serverHandler": "mindcraft/src/controller/identity_controller.js:16",
+        "serverHandlerCount": 1
       },
       {
         "event": "identity-unbind",
@@ -386,8 +436,8 @@
         "uiSites": [
           "web/src/stores/agents.ts:721"
         ],
-        "serverHandler": null,
-        "serverHandlerCount": 0
+        "serverHandler": "mindcraft/src/controller/identity_controller.js:73",
+        "serverHandlerCount": 1
       },
       {
         "event": "job:list",
@@ -425,8 +475,8 @@
           "web/src/stores/agents.ts:178",
           "web/src/stores/agents.ts:225"
         ],
-        "serverHandler": null,
-        "serverHandlerCount": 0
+        "serverHandler": "mindcraft/src/controller/agents_controller.js:338",
+        "serverHandlerCount": 1
       },
       {
         "event": "request-terrain",
@@ -435,8 +485,8 @@
           "web/src/stores/agents.ts:779",
           "web/src/stores/agents.ts:804"
         ],
-        "serverHandler": null,
-        "serverHandlerCount": 0
+        "serverHandler": "mindcraft/src/controller/relay_controller.js:74",
+        "serverHandlerCount": 1
       },
       {
         "event": "send-message",
@@ -445,8 +495,8 @@
           "web/src/stores/agents.ts:491",
           "web/src/stores/board.ts:440"
         ],
-        "serverHandler": null,
-        "serverHandlerCount": 0
+        "serverHandler": "mindcraft/src/controller/messaging_controller.js:37",
+        "serverHandlerCount": 1
       },
       {
         "event": "server-log",
@@ -454,8 +504,8 @@
         "uiSites": [
           "web/src/views/SetupView.vue:209"
         ],
-        "serverHandler": null,
-        "serverHandlerCount": 0
+        "serverHandler": "mindcraft/src/controller/server_controller.js:67",
+        "serverHandlerCount": 1
       },
       {
         "event": "server-status",
@@ -463,8 +513,8 @@
         "uiSites": [
           "web/src/views/SetupView.vue:207"
         ],
-        "serverHandler": null,
-        "serverHandlerCount": 0
+        "serverHandler": "mindcraft/src/controller/server_controller.js:43",
+        "serverHandlerCount": 1
       }
     ],
     "sideEffectingEvents": [
@@ -480,24 +530,7 @@
       "job:stop",
       "send-message"
     ],
-    "unmatchedUiEvents": [
-      "create-agent",
-      "get-profile",
-      "get-profiles",
-      "get-settings",
-      "identity-avatar-relink",
-      "identity-bind-player",
-      "identity-issue-code",
-      "identity-recovery-issue",
-      "identity-recovery-revoke",
-      "identity-status",
-      "identity-unbind",
-      "listen-to-agents",
-      "request-terrain",
-      "send-message",
-      "server-log",
-      "server-status"
-    ],
+    "unmatchedUiEvents": [],
     "dynamicUiEmits": [
       {
         "site": "web/src/api/socket.ts:101",
@@ -518,7 +551,7 @@
     ],
     "counts": {
       "uiEvents": 21,
-      "serverEvents": 44,
+      "serverEvents": 86,
       "uiFiles": 44
     },
     "otherRegistrars": [
@@ -527,13 +560,6 @@
       "mindcraft/src/api/events.js",
       "mindcraft/src/api/index.js",
       "mindcraft/src/api/terrain.js",
-      "mindcraft/src/controller/agents_controller.js",
-      "mindcraft/src/controller/channel_controller.js",
-      "mindcraft/src/controller/identity_controller.js",
-      "mindcraft/src/controller/messaging_controller.js",
-      "mindcraft/src/controller/relay_controller.js",
-      "mindcraft/src/controller/server_controller.js",
-      "mindcraft/src/controller/system_controller.js",
       "mindcraft/src/mindcraft/mcserver.js",
       "mindcraft/src/mindcraft/proc_control.js"
     ],

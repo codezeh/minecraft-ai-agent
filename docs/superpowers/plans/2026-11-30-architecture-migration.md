@@ -373,6 +373,12 @@ Expected: 三者全绿。
 
 ## W3: Identity, Config, Federation
 
+> **2026-11-30 状态：W3a 已完成**：面板 identity 的 7 条事件、config 的 HTTP GET/PUT、federation 的 10 条 socket 事件均已走
+> `controller → service → logic`；契约已登记，federation 写路径只是 service 对旧密码学/SQL/TOFU 的行为等价委托。
+>
+> **仍属 W3b（未完成，不能误报）**：agent 进程内的 `!claim` / `!recover` 仍直接写身份文件，真正的单一写者需要 agent → mindserver RPC；
+> federation 的旧 reader 对 `readOnly:true` 仍只是接收但尚未全部改成只读 SQLite 句柄。此两项单独做，避免与本轮行为等价迁移混在一起。
+
 **Target files:** `src/logic/identity/**`, `src/logic/config/**`, `src/logic/federation/**`, `src/dao/identity.js`, `src/dao/config.js`, controllers for identity/config/federation.
 
 **Constraint:** 保持 ADR-0001 的单一写者和本地状态所有权；文件锁、CAS、凭据脱敏不得改变。

@@ -60,6 +60,16 @@ const SERVER_FILES = [
   'mindcraft/src/mindcraft/mindserver.js',
   'mindcraft/src/agent/library/board_server.js',
   'mindcraft/src/agent/library/panel_job_server.js',
+  // P1 controller 拆分后，协议注册已按域下沉；这些文件必须一起进快照，
+  // 否则锁只能看到 mindserver 外壳，看不到真正的 handler。
+  'mindcraft/src/controller/system_controller.js',
+  'mindcraft/src/controller/identity_controller.js',
+  'mindcraft/src/controller/federation_controller.js',
+  'mindcraft/src/controller/server_controller.js',
+  'mindcraft/src/controller/agents_controller.js',
+  'mindcraft/src/controller/channel_controller.js',
+  'mindcraft/src/controller/messaging_controller.js',
+  'mindcraft/src/controller/relay_controller.js',
 ]
 
 /** socket.io / 进程生命周期事件：不是「协议」，不进快照的比对口径。 */
@@ -74,6 +84,8 @@ const LIFECYCLE = new Set([
  * 从而必须被人看一眼，而不是悄悄漏过审计。
  */
 const READONLY_EVENTS = [
+  'federation:grant-list', 'federation:card-list', 'federation:relations-since',
+  'federation-status', 'events:since', 'events:stats',
   'get-settings', 'get-profiles', 'get-profile', 'get-output', 'get-events', 'get-map',
   'get-memory', 'get-full-state', 'get-task-state', 'get-terrain', 'request-map', 'request-terrain',
   'server-status', 'server-log', 'identity-status', 'listen-to-agents',
@@ -230,7 +242,7 @@ function extractServerEvents() {
     const buf = fs.readFileSync(abs)
     sources.push({ path: rel, sha256: sha256(buf) })
     const text = buf.toString('utf8')
-    const re = /(?:^|[^\w$])(?:socket|sock)\s*\.\s*on\s*\(\s*'([^']+)'/g
+    const re = /(?:^|[^\w$])(?:(?:socket|sock)\s*\.\s*on|fedOn)\s*\(\s*'([^']+)'/g
     let m
     while ((m = re.exec(text))) {
       const name = m[1]
@@ -245,7 +257,7 @@ function extractServerEvents() {
   for (const rel of walkFiles(path.join(ROOT, 'mindcraft/src'), 'mindcraft/src', [])) {
     if (SERVER_FILES.includes(rel)) continue
     const text = fs.readFileSync(path.join(ROOT, rel), 'utf8')
-    if (/(?:^|[^\w$])(?:socket|sock)\s*\.\s*on\s*\(\s*'/.test(text)) otherRegistrars.push(rel)
+    if (/(?:^|[^\w$])(?:(?:socket|sock)\s*\.\s*on|fedOn)\s*\(\s*'/.test(text)) otherRegistrars.push(rel)
   }
 
   return { events, missing, sources, otherRegistrars }
