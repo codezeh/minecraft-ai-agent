@@ -1,28 +1,28 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-11-30T08:17:14Z",
+  "verifiedAt": "2026-11-30T09:15:49Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "42f7128d844dda99b13686d55e4090d054d92840",
-    "short": "42f7128",
+    "commit": "21a98605dbfb441a4e2a82b7ad6215869a242e57",
+    "short": "21a9860",
     "branch": "codex/p1-board-contract",
-    "subject": "chore(compat): stamp board add migration",
+    "subject": "docs(plan): record W2 job control completion",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
     "untrackedCount": 0,
     "untrackedSample": [],
-    "uiSourceHash": "sha256:5e7b98d419db68da8e0366c6ac79c99d5c4f283c5d468f51d2cc52abeccda17f",
+    "uiSourceHash": "sha256:2178335ef71a54b288869956beed191533cf226e83b5211f94c7a00c68182cf2",
     "uiSourceFiles": 50
   },
   "mindcraft": {
-    "commit": "627ce00ff712c17b12a928cc8a3c732ffe521333",
-    "short": "627ce00",
+    "commit": "c920b85c49b24881a0e4c901289194f8240fbb03",
+    "short": "c920b85",
     "branch": "codex/p1-board-contract",
-    "subject": "test(board): isolate runtime handle between reserve fixtures",
+    "subject": "chore(web-dist): refresh W2 job contract build",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -84,11 +84,11 @@
       },
       {
         "path": "mindcraft/src/agent/library/panel_job_server.js",
-        "sha256": "ca8d8382c734c47cd1072c391f77d7275ec9ee9156591969d37de985762c948e"
+        "sha256": "5fee75271accb86b03a1136a981f51a2c4d477ae4212196a2a6feed71ac3b7a2"
       },
       {
         "path": "mindcraft/src/mindcraft/mindserver.js",
-        "sha256": "6de89fdbd96a87e6fee8dc9733c3cb716402a5a93a54665d8b4d07c6cd3fae76"
+        "sha256": "4738ebeb710b80a8b64055d88c7d6ee388bb79deb6075dbd7204c1629c65267d"
       },
       {
         "path": "web/src/App.vue",
@@ -120,7 +120,7 @@
       },
       {
         "path": "web/src/api/types.gen.ts",
-        "sha256": "3cd1fa333762288f7939f492eca560c41440c4c6e368bfcf1e8b0e2f8f840933"
+        "sha256": "ee9af7eb5f1b40397caf1629b84f5fa782c5b54df81e6416bc0d89e5362016a0"
       },
       {
         "path": "web/src/api/types.ts",
@@ -395,7 +395,7 @@
         "uiSites": [
           "web/src/stores/board.ts:345"
         ],
-        "serverHandler": "mindcraft/src/agent/library/panel_job_server.js:192",
+        "serverHandler": "mindcraft/src/agent/library/panel_job_server.js:108",
         "serverHandlerCount": 1
       },
       {
@@ -404,7 +404,7 @@
         "uiSites": [
           "web/src/stores/board.ts:611"
         ],
-        "serverHandler": "mindcraft/src/agent/library/panel_job_server.js:221",
+        "serverHandler": "mindcraft/src/agent/library/panel_job_server.js:118",
         "serverHandlerCount": 1
       },
       {
@@ -414,7 +414,7 @@
           "web/src/stores/board.ts:510",
           "web/src/stores/board.ts:571"
         ],
-        "serverHandler": "mindcraft/src/agent/library/panel_job_server.js:206",
+        "serverHandler": "mindcraft/src/agent/library/panel_job_server.js:113",
         "serverHandlerCount": 1
       },
       {
@@ -518,7 +518,7 @@
     ],
     "counts": {
       "uiEvents": 21,
-      "serverEvents": 43,
+      "serverEvents": 44,
       "uiFiles": 44
     },
     "otherRegistrars": [
