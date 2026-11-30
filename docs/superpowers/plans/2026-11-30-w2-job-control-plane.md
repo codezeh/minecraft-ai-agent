@@ -204,7 +204,7 @@ The logic must preserve: `startAgent` result `started:false` is not success; `de
 - Test: `mindcraft/tools/job_protocol_entity_unit.mjs`
 - Existing regression: `mindcraft/tools/panel_job_unit.mjs`
 
-- [ ] **Step 1: Write the compatibility/failure test**
+- [x] **Step 1: Write the compatibility/failure test**
 
 Create `tools/job_protocol_entity_unit.mjs` with assertions:
 
@@ -220,16 +220,16 @@ assert.deepEqual(legacy.classifyPanelMessage('!collectBlocks("木头",4)'), enti
 assert.match(legacy.newJobId(1700000000000), entity.JOB_ID_RE);
 ```
 
-- [ ] **Step 2: Run the test before moving**
+- [x] **Step 2: Run the test before moving**
 
 Run: `node tools/job_protocol_entity_unit.mjs`
 Expected: FAIL because `src/model/entity/panel_job.js` does not exist.
 
-- [ ] **Step 3: Move the pure code and preserve the old path**
+- [x] **Step 3: Move the pure code and preserve the old path**
 
 Move the pure constants/functions from `src/agent/library/panel_job_protocol.js` into `src/model/entity/panel_job.js`; replace the old file body with `export * from '../../model/entity/panel_job.js';`. Keep `panel_jobs.js` imports and all existing tests unchanged.
 
-- [ ] **Step 4: Run compatibility tests**
+- [x] **Step 4: Run compatibility tests**
 
 Run:
 
@@ -240,7 +240,7 @@ node tools/panel_job_unit.mjs
 
 Expected: both PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git -C mindcraft add src/model/entity/panel_job.js src/agent/library/panel_job_protocol.js tools/job_protocol_entity_unit.mjs
@@ -255,16 +255,16 @@ git -C mindcraft commit -m "refactor(job): move pure panel job protocol to model
 - Test: `mindcraft/tools/job_contract_unit.mjs`
 - Generated: `web/src/api/types.gen.ts` via `node tools/gen_api_types.mjs`
 
-- [ ] **Step 1: Write the contract test**
+- [x] **Step 1: Write the contract test**
 
 Cover `JobFrame` accepts a real `panelJobs` snapshot; tuple requests accept the real positional shapes; a missing `id` is rejected with a field path; `state` remains optional during the parity phase; failure responses keep `code/message/reason` optional; all four `job:*` events are registered; `job:changed` has an outbound tuple contract.
 
-- [ ] **Step 2: Run and observe failure**
+- [x] **Step 2: Run and observe failure**
 
 Run: `node tools/job_contract_unit.mjs`
 Expected: FAIL because `api/jobs.js` is missing.
 
-- [ ] **Step 3: Add exact schemas**
+- [x] **Step 3: Add exact schemas**
 
 Implement the interfaces in the “Job API” section. Add:
 
@@ -278,7 +278,7 @@ Implement the interfaces in the “Job API” section. Add:
 
 Add the generated names to `SCHEMAS`. Require `JobFrame.id`; keep `state` optional until the separate hardening pass so `jobWireFrame()` parity is preserved.
 
-- [ ] **Step 4: Regenerate and verify types**
+- [x] **Step 4: Regenerate and verify types**
 
 Run:
 
@@ -291,7 +291,7 @@ npm --prefix ../web run typecheck
 
 Expected: all pass and `web/src/api/types.gen.ts` contains the new job types.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git -C mindcraft add src/api/jobs.js src/api/index.js tools/job_contract_unit.mjs
@@ -311,7 +311,7 @@ git -C mindcraft commit -m "feat(job): define panel job contracts"
 - Modify: `mindcraft/tools/deploy_mode_unit.mjs`
 - Test: `mindcraft/tools/job_service_unit.mjs`
 
-- [ ] **Step 1: Write the service tests**
+- [x] **Step 1: Write the service tests**
 
 Use fake `target.socket` objects and assertions for:
 
@@ -324,16 +324,16 @@ Use fake `target.socket` objects and assertions for:
 - `wireFrame` keeps only the old `WIRE_FIELDS`, rejects no-id frames, and drops unknown fields.
 - remote implementation throws `NotImplementedError` with the existing missing-protocol style.
 
-- [ ] **Step 2: Run the test before implementation**
+- [x] **Step 2: Run the test before implementation**
 
 Run: `node tools/job_service_unit.mjs`
 Expected: FAIL because `src/logic/job/local.js` is missing.
 
-- [ ] **Step 3: Implement the frame, facade, and forwarder**
+- [x] **Step 3: Implement the frame, facade, and forwarder**
 
 Move `WIRE_FIELDS`/`jobWireFrame` into `logic/job/wire.js`; implement `logic/job/runtime.js` and `logic/job/forward.js`; implement `createLocalJobImpl()` in `logic/job/local.js`; create `service/job.js` with `listJobs/stopJob/retryJob/publishState`; add the remote stub and register the service in `logic/assemble.js`. Update `deploy_mode_unit.mjs` only for the new registry entry and explicit remote-not-implemented behavior.
 
-- [ ] **Step 4: Run service and deployment tests**
+- [x] **Step 4: Run service and deployment tests**
 
 Run:
 
@@ -344,7 +344,7 @@ node tools/deploy_mode_unit.mjs
 
 Expected: both PASS; local implementation appears in the registry and remote throws explicitly.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git -C mindcraft add src/logic/job src/service/job.js src/logic/assemble.js tools/job_service_unit.mjs
@@ -360,7 +360,7 @@ git -C mindcraft commit -m "refactor(job): add stateless local job service"
 - Test: `mindcraft/tools/panel_job_controller_unit.mjs`
 - Existing test: `mindcraft/tools/panel_job_unit.mjs`
 
-- [ ] **Step 1: Write the controller matrix**
+- [x] **Step 1: Write the controller matrix**
 
 Add tests for:
 
@@ -372,16 +372,16 @@ Add tests for:
 - `job:state` from panel is ignored; from an agent with known name calls `wireFrame` and returns exactly one frame for the adapter to emit as `job:changed(name, frame)`.
 - invalid `job:state` frame is ignored without crashing.
 
-- [ ] **Step 2: Run and observe failure**
+- [x] **Step 2: Run and observe failure**
 
 Run: `node tools/panel_job_controller_unit.mjs`
 Expected: FAIL because `handleJobList/handleJobStop/handleJobRetry/handleJobState` are missing.
 
-- [ ] **Step 3: Move policy, not the state machine**
+- [x] **Step 3: Move policy, not the state machine**
 
 Implement the handler functions and make `panel_job_server.js` call them while retaining the literal `socket.on('job:*')` anchors. Keep `attachPanelJobServer` public and keep `jobWireFrame` re-export. Do not move `panel_jobs.js` or agent-side command execution.
 
-- [ ] **Step 4: Run all job regressions**
+- [x] **Step 4: Run all job regressions**
 
 Run:
 
@@ -393,7 +393,7 @@ node tools/job_contract_unit.mjs
 
 Expected: all PASS; existing `panel_job_unit` assertions for panel-only, timeout, whitelist and agent-only status remain green.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git -C mindcraft add src/controller/panel_job_controller.js src/agent/library/panel_job_server.js src/mindcraft/mindserver.js tools/panel_job_controller_unit.mjs
@@ -408,15 +408,15 @@ git -C mindcraft commit -m "refactor(job): route panel job events through contro
 - Modify: `mindcraft/src/mindcraft/mindserver.js`
 - Test: `mindcraft/tools/panel_job_controller_unit.mjs`
 
-- [ ] **Step 1: Write the spoofing regression**
+- [x] **Step 1: Write the spoofing regression**
 
 Add tests proving that an agent socket bound to `alpha` cannot push `job:state('beta', frame)`; panel sockets, unbound agent sockets, and unknown agent names are dropped; `alpha -> alpha` still broadcasts exactly once.
 
-- [ ] **Step 2: Pass the bound identity from the adapter**
+- [x] **Step 2: Pass the bound identity from the adapter**
 
 Pass `agentNameOfSocket(socket)` into the controller context. In `handleJobState`, require `boundAgentName` to exist and equal the payload agent name before calling `job.publishState`. Keep the current no-ack/drop behavior.
 
-- [ ] **Step 3: Run the focused tests**
+- [x] **Step 3: Run the focused tests**
 
 Run:
 
@@ -428,7 +428,7 @@ node tools/control_plane_r6_unit.mjs
 
 Expected: all PASS; the mismatch case must not call `io.emit`.
 
-- [ ] **Step 4: Commit as a separate security-tightening commit**
+- [x] **Step 4: Commit as a separate security-tightening commit**
 
 ```powershell
 git -C mindcraft add src/controller/panel_job_controller.js src/agent/library/panel_job_server.js src/mindcraft/mindserver.js tools/panel_job_controller_unit.mjs
@@ -445,7 +445,7 @@ This is intentionally separate from the pure migration commits; do not hide the 
 - Create: `mindcraft/src/logic/agent_control/remote.js`
 - Test: `mindcraft/tools/agent_control_service_unit.mjs`
 
-- [ ] **Step 1: Write the service test**
+- [x] **Step 1: Write the service test**
 
 Use a fake supervisor and connection registry. Assert:
 
@@ -458,21 +458,21 @@ Use a fake supervisor and connection registry. Assert:
 - `destroy` with `ok:false` does not call `forgetAgentConn`.
 - confirmed `destroy` calls `forgetAgentConn` once and preserves `reason/escalated`.
 
-- [ ] **Step 2: Run and observe failure**
+- [x] **Step 2: Run and observe failure**
 
 Run: `node tools/agent_control_service_unit.mjs`
 Expected: FAIL because the service is missing.
 
-- [ ] **Step 3: Implement the stateless wrapper**
+- [x] **Step 3: Implement the stateless wrapper**
 
 Implement the interfaces in the “Agent control service” section. Keep all process-kill and output-buffer semantics in the injected supervisor/helpers; do not import `mindserver.js` from logic.
 
-- [ ] **Step 4: Run service tests**
+- [x] **Step 4: Run service tests**
 
 Run: `node tools/agent_control_service_unit.mjs`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git -C mindcraft add src/service/agent_control.js src/logic/agent_control tools/agent_control_service_unit.mjs
@@ -488,7 +488,7 @@ git -C mindcraft commit -m "refactor(agent): add lifecycle control service"
 - Test: `mindcraft/tools/control_plane_r6_unit.mjs`
 - Test: `mindcraft/tools/api_contract_demo.mjs`
 
-- [ ] **Step 1: Add controller/service spy assertions**
+- [x] **Step 1: Add controller/service spy assertions**
 
 Before rewiring, add or update tests that prove the four handlers call `agentControl` methods, while rate/role/knownAgent/idempotency remain before the service. Assert:
 
@@ -498,7 +498,7 @@ Before rewiring, add or update tests that prove the four handlers call `agentCon
 - `destroy` failure emits `destroy-agent-failed` and does not call `forgetAgentConn`;
 - success results preserve ack shapes.
 
-- [ ] **Step 2: Register agentControl at the composition root**
+- [x] **Step 2: Register agentControl at the composition root**
 
 In `createMindServer`, after `mindcraft`, `agent_connections`, `knownAgentName`, `forgetAgentConn` and `agentsStatusUpdate` are available, register:
 
@@ -515,11 +515,11 @@ registerService(agentControl, agentControlImpl, { implName: 'agent-control/local
 
 Import `registerService`, `isRegistered`, `agentControl`, and `createLocalAgentControlImpl` at the composition root. Guard against duplicate registration only if the existing process can create the server more than once; do not silently replace an existing implementation.
 
-- [ ] **Step 3: Replace only the four inline actions**
+- [x] **Step 3: Replace only the four inline actions**
 
 In `agents_controller.js`, keep the current `idempotentHandler(socket, event, ...)`, `takeToken`, `requirePanel`, `knownAgent`, ack wrapper and event-specific notification strings. Replace `mindcraft.startAgent/stopAgent/destroyAgent` calls with `agentControl.start/stop/restart/destroy` and map the service result to the existing `CONTROL_CODE` values.
 
-- [ ] **Step 4: Update source-location guards**
+- [x] **Step 4: Update source-location guards**
 
 Update `control_plane_guard_unit.mjs` and `control_plane_r6_unit.mjs` so they assert the new location rather than weakening the rule:
 
@@ -530,7 +530,7 @@ Update `control_plane_guard_unit.mjs` and `control_plane_r6_unit.mjs` so they as
 
 Also update `api_contract_demo.mjs` if its expected control response/event list changes.
 
-- [ ] **Step 5: Run control-plane regressions**
+- [x] **Step 5: Run control-plane regressions**
 
 Run:
 
@@ -544,7 +544,7 @@ node tools/api_contract_demo.mjs
 
 Expected: all PASS.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```powershell
 git -C mindcraft add src/controller/agents_controller.js src/mindcraft/mindserver.js tools/control_plane_guard_unit.mjs tools/control_plane_r6_unit.mjs tools/api_contract_demo.mjs

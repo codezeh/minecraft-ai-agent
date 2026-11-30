@@ -357,6 +357,9 @@ Expected: 三者全绿。
 
 ## W2: Panel Job and Control Plane
 
+> **2026-11-30 状态：W2A/W2B 已完成**：`job:*` 契约、job service/runtime/controller、`agent_control` service 与 composition-root 绑定均已落地；
+> 下一步只做 W2C 的产物/锁/全量门禁和后续波次，不要把 W3-W8 标成完成。
+
 **Target files:** `src/controller/panel_job_controller.js` (new), `src/service/job.js` (new), `src/logic/job/**` (new), `src/agent/library/panel_job_server.js`, `src/mindcraft/mindserver.js`.
 
 **Contract events:** `job:list`, `job:stop`, `job:retry`, `job:state`, `start-agent`, `stop-agent`, `restart-agent`, `destroy-agent`.
