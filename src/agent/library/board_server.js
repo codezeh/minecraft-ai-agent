@@ -49,6 +49,8 @@ import { normalizeReportedItems, normalizeClaimKeys } from './board_claims.js';
 //   `recordEvent` 是全仓唯一事件写入口（global_store.js 是表结构的唯一拥有者），这里只转调。
 //   ⚠ 静态 import 是安全的：`openGlobalDb()` 是惰性的，没有业务动作就不会建库/写盘。
 import { recordEvent } from '../../mindcraft/global_store.js';
+import { parseEvent } from '../../api/index.js';
+import { BAD_REQUEST } from '../../api/protocol_codes.js';
 
 /**
  * 箱子键（`x,y,z`）：events 里"哪一格"的粗粒度索引，与 inventory 的容器坐标同口径。
@@ -277,6 +279,16 @@ export function attachBoardServer(deps = {}) {
     /** 统一的 ack 包装：把内部 {ok,code} 转成 ack 形状，并保证**永远**回 ack（不许卡死客户端）。 */
     const ack = (cb, payload) => {
         try { cb?.(payload); } catch { /* ack 抛错不影响服务端 */ }
+    };
+
+    /** 入站事件先过 api/ 契约；失败回可读协议错误，绝不把脏参数继续送进状态机。 */
+    const parseInbound = (event, payload, cb) => {
+        const parsed = parseEvent(event, payload ?? {});
+        if (!parsed.ok) {
+            ack(cb, { ok: false, code: BAD_REQUEST, reason: parsed.reason });
+            return null;
+        }
+        return parsed.data;
     };
 
     /** 单子变了就推一条 `board:changed`（06 §14：mindserver → agent 只推这一个）。 */
@@ -651,7 +663,8 @@ export function attachBoardServer(deps = {}) {
         // ── list ────────────────────────────────────────────────────────
         socket.on('board:list', (filter, cb) => {
             try {
-                const f = filter ?? {};
+                const f = parseInbound('board:list', filter, cb);
+                if (f == null) return;
                 const states = f.state ? [f.state] : (Array.isArray(f.states) ? f.states : null);
 
                 // ★ 2026-11-02（t23，captain 拍板）：`scope` 是**显式契约**，不许靠隐式过滤穿透。
@@ -710,8 +723,10 @@ export function attachBoardServer(deps = {}) {
         //   现在两种形状都认（裸 id 也兼容），免得以后有人按旧形状调用。
         socket.on('board:get', (payload, cb) => {
             try {
-                const id = (payload && typeof payload === 'object') ? payload.id : payload;
-                ack(cb, { ok: true, job: getJob(db, String(id ?? '')) });
+                const req = parseInbound('board:get', payload, cb);
+                if (req == null) return;
+                const id = typeof req === 'string' ? req : req.id;
+                ack(cb, { ok: true, job: getJob(db, id) });
             } catch (e) { ack(cb, { ok: false, reason: String(e?.message ?? e) }); }
         });
 
@@ -834,18 +849,20 @@ export function attachBoardServer(deps = {}) {
         // ── set-state：cancel / pause / resume / 被抢占退回 ─────────────
         socket.on('board:set-state', (payload, cb) => {
             try {
+                const req = parseInbound('board:set-state', payload, cb);
+                if (req == null) return;
                 // ★ R6 #3：身份 + 归属（agent 不能取消/暂停别人正在跑的单；面板可以）
-                const who = actingBot(socket, payload);
+                const who = actingBot(socket, req);
                 if (!who.ok) return ack(cb, { ok: false, code: who.code, reason: who.reason });
-                const own = assertJobOwner(socket, who.bot, payload?.id);
+                const own = assertJobOwner(socket, who.bot, req.id);
                 if (!own.ok) return ack(cb, { ok: false, code: own.code, reason: own.reason });
-                const r = setState(db, String(payload?.id ?? ''), String(payload?.state ?? ''), {
+                const r = setState(db, req.id, req.state, {
                     now: now(),
                     // ★ BOARD-003 补洞：带尝试标识，旧尝试不能把新尝试的单置 ready/paused（会清掉新租约）
-                    attemptSeq: payload?.attemptSeq ?? null,
+                    attemptSeq: req.attemptSeq ?? null,
                 });
                 if (!r.ok) return ack(cb, { ok: false, code: r.code, reason: r.message ?? r.code });
-                changed(r.job, payload?.reason ?? 'set-state');
+                changed(r.job, req.reason ?? 'set-state');
                 ack(cb, { ok: true, job: r.job });
             } catch (e) {
                 ack(cb, { ok: false, reason: String(e?.message ?? e) });

@@ -17,6 +17,7 @@
 
 import * as agentsApi from './agents.js';
 import * as terrainApi from './terrain.js';
+import * as boardApi from './board.js';
 
 /**
  * 已接线事件的契约登记表：`事件名 → { schema, direction, summary, source }`。
@@ -55,6 +56,27 @@ export const EVENT_SCHEMAS = new Map([
         direction: 'in',
         summary: '控制面转发给 agent 的地形拉取请求（与 request-terrain 同一份 opts 契约）',
         source: 'mindserver_proxy.js socket.on(\'get-terrain\', (opts, callback))',
+    }],
+    ['board:list', {
+        schema: boardApi.BoardListRequest,
+        response: boardApi.BoardListResponse,
+        direction: 'in',
+        summary: '面板/agent 读取任务板列表（scope + 单状态/多状态过滤；limit 1..500）',
+        source: "board_server.js socket.on('board:list', (filter, cb)) → ack({ok:true,jobs,scope})",
+    }],
+    ['board:get', {
+        schema: boardApi.BoardGetRequest,
+        response: boardApi.BoardGetResponse,
+        direction: 'in',
+        summary: '读取一张任务单；请求兼容裸 id 与 {id}，成功时 job 可为 null',
+        source: "board_server.js socket.on('board:get', (payload, cb)) → ack({ok:true,job})",
+    }],
+    ['board:set-state', {
+        schema: boardApi.BoardSetStateRequest,
+        response: boardApi.BoardSetStateResponse,
+        direction: 'in',
+        summary: '取消/暂停/恢复任务单（state 使用完整 JOB_STATE 枚举）',
+        source: "board_server.js socket.on('board:set-state', (payload, cb)) → ack({ok:true,job})",
     }],
     ['start-agent', {
         schema: agentsApi.AgentControlArgs,
@@ -104,6 +126,16 @@ export const SCHEMAS = Object.freeze({
     StateUpdatePayload: agentsApi.StateUpdatePayload,
     RequestMeta: agentsApi.RequestMeta,
     AgentControlArgs: agentsApi.AgentControlArgs,
+    // board 域（读路径）
+    BoardState: boardApi.BoardState,
+    BoardScope: boardApi.BoardScope,
+    BoardJobView: boardApi.BoardJobView,
+    BoardListRequest: boardApi.BoardListRequest,
+    BoardListResponse: boardApi.BoardListResponse,
+    BoardGetRequest: boardApi.BoardGetRequest,
+    BoardGetResponse: boardApi.BoardGetResponse,
+    BoardSetStateRequest: boardApi.BoardSetStateRequest,
+    BoardSetStateResponse: boardApi.BoardSetStateResponse,
     // terrain 域
     TerrainRequest: terrainApi.TerrainRequest,
     TerrainBBox: terrainApi.TerrainBBox,
@@ -112,6 +144,34 @@ export const SCHEMAS = Object.freeze({
     TerrainFailure: terrainApi.TerrainFailure,
     TerrainResponse: terrainApi.TerrainResponse,
 });
+
+/**
+ * 把 zod issues 压成带字段路径的人读原因。
+ *
+ * 联合类型校验失败时，zod 顶层只给一个 `invalid_union`；真正的字段问题在
+ * `issue.errors[*]` 里。这里递归展开并按路径+消息去重，避免把
+ * `jobs.0.id` 这类定位信息吞成一句 `(根): Invalid input`。
+ */
+function formatIssues(error, max = 5) {
+    const lines = [];
+    const seen = new Set();
+    const visit = (issues) => {
+        for (const issue of issues ?? []) {
+            if (Array.isArray(issue?.errors) && issue.errors.length) {
+                for (const branch of issue.errors) visit(branch);
+                continue;
+            }
+            const path = issue?.path?.length ? issue.path.join('.') : '(根)';
+            const line = `${path}: ${issue?.message ?? 'Invalid input'}`;
+            if (!seen.has(line)) {
+                seen.add(line);
+                lines.push(line);
+            }
+        }
+    };
+    visit(error?.issues);
+    return lines.slice(0, max).join('；') || '(根): Invalid input';
+}
 
 /**
  * 按事件名校验一次载荷，返回 `{ok:true,data}` 或 `{ok:false,reason}`。
@@ -133,10 +193,7 @@ export function parseEvent(event, payload) {
     }
     const parsed = entry.schema.safeParse(payload);
     if (parsed.success) return { ok: true, data: parsed.data };
-    const issues = (parsed.error.issues ?? []).slice(0, 5)
-        .map((i) => `${i.path.length ? i.path.join('.') : '(根)'}: ${i.message}`)
-        .join('；');
-    return { ok: false, reason: `${event} 载荷非法：${issues}` };
+    return { ok: false, reason: `${event} 载荷非法：${formatIssues(parsed.error)}` };
 }
 
 /** 已登记的事件名（排序，便于文档/诊断稳定输出）。 */
@@ -168,12 +225,10 @@ export function parseEventResponse(event, payload) {
     }
     const parsed = entry.response.safeParse(payload);
     if (parsed.success) return { ok: true, data: parsed.data };
-    const issues = (parsed.error.issues ?? []).slice(0, 5)
-        .map((i) => `${i.path.length ? i.path.join('.') : '(根)'}: ${i.message}`)
-        .join('；');
-    return { ok: false, reason: `${event} 应答形状非法：${issues}` };
+    return { ok: false, reason: `${event} 应答形状非法：${formatIssues(parsed.error)}` };
 }
 
-export { agentsApi, terrainApi };
+export { agentsApi, terrainApi, boardApi };
 export * from './agents.js';
 export * from './terrain.js';
+export * from './board.js';
