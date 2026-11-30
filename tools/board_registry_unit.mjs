@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import os from 'node:os';
 import { openBoard } from '../src/agent/library/board_store.js';
 import { attachBoardServer, MAX_REGISTERED_BOTS } from '../src/agent/library/board_server.js';
+import { unbindBoardHandle } from '../src/logic/board/runtime.js';
 import { BoardClient } from '../src/agent/library/board_client.js';
 
 let pass = 0, fail = 0;
@@ -22,6 +23,8 @@ let seq = 0;
 
 /** 假 io：能按需"接入"多个 socket，并暴露每个 socket 的 disconnect 触发器。 */
 function makeHub() {
+    // 每轮使用独立临时库；先解绑上一轮的 runtime handle，避免跨夹具读写旧库。
+    unbindBoardHandle();
     const handlers = new Map();
     let onConn = null;
     const io = {

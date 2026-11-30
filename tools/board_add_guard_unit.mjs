@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import os from 'node:os';
 import { openBoard, getJob, JOB_STATE } from '../src/agent/library/board_store.js';
 import { attachBoardServer, validateAddFields } from '../src/agent/library/board_server.js';
+import { unbindBoardHandle } from '../src/logic/board/runtime.js';
 import { BoardClient } from '../src/agent/library/board_client.js';
 
 let pass = 0, fail = 0;
@@ -19,6 +20,8 @@ const badCase = (n, a) => { fail++; console.log(`FAIL ${n} ${JSON.stringify(a)}`
 const DIR = mkdtempSync(join(os.tmpdir(), 'board-add-guard-'));
 let seq = 0;
 function makeBoard(role = 'panel') {
+    // 直接 attach 的测试夹具每轮换一块临时库；先解绑上一轮的 runtime handle。
+    unbindBoardHandle();
     const { db } = openBoard(join(DIR, `db${++seq}`));
     const handlers = new Map();
     const serverSocket = { on(ev, fn) { handlers.set(ev, fn); }, data: { role } };

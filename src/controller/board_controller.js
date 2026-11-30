@@ -102,7 +102,7 @@ export async function handleSetState(raw, context = {}) {
         return {
             ok: false,
             code: result?.code ?? INTERNAL_ERROR,
-            detail: result?.message ?? result?.reason ?? '修改任务状态失败',
+            detail: result?.message ?? result?.reason ?? result?.code ?? '修改任务状态失败',
         };
     } catch (err) {
         return toErrorResult(err);

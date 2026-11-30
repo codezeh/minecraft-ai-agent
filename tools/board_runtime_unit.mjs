@@ -13,6 +13,7 @@ import {
     isBoardHandleBound,
     unbindBoardHandle,
 } from '../src/logic/board/runtime.js';
+import { attachBoardServer } from '../src/agent/library/board_server.js';
 
 let pass = 0;
 let fail = 0;
@@ -95,6 +96,24 @@ okCase('重复解绑幂等', 'ok');
 expectBindError('bindBoardHandle(null) 抛 BOARD_HANDLE_INVALID', null, 'BOARD_HANDLE_INVALID');
 if (isBoardHandleBound() === false) okCase('非法绑定后仍保持未绑定', 'false');
 else badCase('非法绑定污染了状态', { bound: isBoardHandleBound() });
+
+// ⑥-b attachBoardServer 不得把已绑定的 A 悄悄换成传入的 B。
+{
+    bindBoardHandle(handleA);
+    let mismatch = null;
+    try {
+        attachBoardServer({ io: { on() {}, emit() {} }, db: handleB.db });
+    } catch (e) {
+        mismatch = e;
+    }
+    const kept = isBoardHandleBound() && getBoardHandle() === handleA;
+    if (mismatch && /不一致/.test(String(mismatch.message)) && kept) {
+        okCase('attachBoardServer 拒绝与已绑定 handle 不一致的 db，原 handle 不变', 'mismatch=blocked');
+    } else {
+        badCase('attachBoardServer 混用板库未被拦截', { message: mismatch?.message ?? null, kept });
+    }
+    unbindBoardHandle();
+}
 
 // ⑦ 源码接线：openBoard → bind → attach；所有正常收尾都走同一个 release 函数。
 const source = readFileSync(new URL('../src/mindcraft/mindserver.js', import.meta.url), 'utf8');

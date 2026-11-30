@@ -50,7 +50,7 @@ import { normalizeReportedItems, normalizeClaimKeys } from './board_claims.js';
 //   ⚠ 静态 import 是安全的：`openGlobalDb()` 是惰性的，没有业务动作就不会建库/写盘。
 import { recordEvent } from '../../mindcraft/global_store.js';
 import { handleListJobs, handleGetJob, handleSetState } from '../../controller/board_controller.js';
-import { bindBoardHandle, isBoardHandleBound, unbindBoardHandle } from '../../logic/board/runtime.js';
+import { bindBoardHandle, getBoardHandle, isBoardHandleBound, unbindBoardHandle } from '../../logic/board/runtime.js';
 import { board } from '../../service/board.js';
 import { isRegistered, registerService } from '../../service/registry.js';
 import { createLocalBoardImpl } from '../../logic/board/local.js';
@@ -235,15 +235,26 @@ export function attachBoardServer(deps = {}) {
     if (!io || !db) throw new Error('attachBoardServer 需要 io 和 db');
 
     // 独立测试/工具可能只传 db；生产 mindserver 已绑定完整 handle，不覆盖它。
-    const ownsRuntimeHandle = !isBoardHandleBound();
+    // 但绝不能默默接受“已绑定 A、attach 传 B”：旧 handler 读 B、controller 读 A，
+    // 会把同一张单写成两份视图。先对 db 身份做硬校验。
+    const boundHandle = isBoardHandleBound() ? getBoardHandle() : null;
+    if (boundHandle && boundHandle.db !== db) {
+        throw new Error('attachBoardServer 的 db 与已绑定的 board handle 不一致：拒绝在同一进程里混用两块板库');
+    }
+    const ownsRuntimeHandle = boundHandle === null;
     if (ownsRuntimeHandle) bindBoardHandle({ db });
 
     // 直连 board_server 的测试/工具没有走 assembleAtStartup：补一个 local fallback。
     // 生产启动已装配 local/remote 时 isRegistered(board) 为 true，不会覆盖。
     if (!isRegistered(board)) {
-        registerService(board, createLocalBoardImpl({
-            mode: 'local', source: 'legacy-board-server', reason: '直接调用 attachBoardServer，未经过启动装配', networkConfig: null,
-        }), { implName: 'board/local-legacy' });
+        try {
+            registerService(board, createLocalBoardImpl({
+                mode: 'local', source: 'legacy-board-server', reason: '直接调用 attachBoardServer，未经过启动装配', networkConfig: null,
+            }), { implName: 'board/local-legacy' });
+        } catch (e) {
+            if (ownsRuntimeHandle) unbindBoardHandle();
+            throw e;
+        }
     }
 
     /**
