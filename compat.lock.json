@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-11-30T13:38:45Z",
+  "verifiedAt": "2026-11-30T14:00:31Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "c4a475d405f0b604d88dc5af249c9b57d882ea64",
-    "short": "c4a475d",
+    "commit": "b95112d7f81270bc2c041be3040b70c5e12870a8",
+    "short": "b95112d",
     "branch": "codex/p1-board-contract",
-    "subject": "docs(arch): record W4 live gate and W5 plan",
+    "subject": "docs(w5): record baseline and task policy migration",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -19,10 +19,10 @@
     "uiSourceFiles": 50
   },
   "mindcraft": {
-    "commit": "6d2b6fb5c4813011c4000e389da9623c71c059c5",
-    "short": "6d2b6fb",
+    "commit": "efec8dee0ae9e199387ec1260bb847c0e3c17e46",
+    "short": "efec8de",
     "branch": "codex/p1-board-contract",
-    "subject": "fix(w4): clear terrain caches on lifecycle close",
+    "subject": "test(w5): freeze skill catalog and task policy baselines",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
