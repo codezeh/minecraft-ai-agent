@@ -131,7 +131,7 @@ const mkAgent = (board) => ({
         },
     };
     const io = { on: (e, fn) => { if (e === 'connection') fn(serverSocket); }, emit() { } };
-    attachBoardServer({ io, db, registry: new Map([['collect', {}]]), validateArgs: (s, a) => ({ ok: true, args: a ?? {} }) });
+    const server = attachBoardServer({ io, db, registry: new Map([['collect', {}]]), validateArgs: (s, a) => ({ ok: true, args: a ?? {} }) });
 
     const board = new BoardClient({ socket: clientSocket, name: 'alpha', skills: ['collect'], timeoutMs: 500 });
     await board.hello();
@@ -143,6 +143,7 @@ const mkAgent = (board) => ({
     const good = /已下单项/.test(addOut) && inDb === 1 && /!jobs（1 张）/.test(jobsOut) && /collect/.test(jobsOut);
     if (good) okCase('全链路：!addJob 入库 → !jobs 列出', addOut.slice(0, 40));
     else badCase('全链路 addJob/jobs', { addOut, jobsOut, inDb });
+    server.stop();
 }
 
 // ── 9. !cancelJob 真的把单取消掉 ──────────────────────────────────
@@ -156,7 +157,7 @@ const mkAgent = (board) => ({
     const serverSocket = { on: (e, fn) => handlers.set(e, fn), data: { role: 'panel' } };
     const clientSocket = { on() { }, emit(e, p, ack) { const h = handlers.get(e); if (!h) return ack?.({ ok: false }); h(p, ack); } };
     const io = { on: (e, fn) => { if (e === 'connection') fn(serverSocket); }, emit() { } };
-    attachBoardServer({ io, db, registry: new Map([['collect', {}]]), validateArgs: (s, a) => ({ ok: true, args: a ?? {} }) });
+    const server = attachBoardServer({ io, db, registry: new Map([['collect', {}]]), validateArgs: (s, a) => ({ ok: true, args: a ?? {} }) });
 
     const board = new BoardClient({ socket: clientSocket, name: 'alpha', skills: ['collect'], timeoutMs: 500 });
     await board.hello();
@@ -171,6 +172,7 @@ const mkAgent = (board) => ({
     const good = cancelOut.includes('已取消') && job?.state === 'cancelled';
     if (good) okCase('!cancelJob 真的取消（库里 state=cancelled）', `${id} → ${job?.state}`);
     else badCase('!cancelJob', { cancelOut, state: job?.state });
+    server.stop();
 }
 
 // ── 10. !cancelJob 对不存在的 id 好好说话 ─────────────────────────

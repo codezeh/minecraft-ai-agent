@@ -57,6 +57,19 @@ export const BOARD_JOB_COLUMNS = Object.freeze([
 export const BOARD_DEFAULT_MAX_ATTEMPTS = 3;
 
 /**
+ * 任务板结果码（写在 `result.code` / board ack 上）。
+ *
+ * 这些不是动作层 contract.CODES；放在 model 叶子层是为了让 board_store、logic 与
+ * 旧兼容门面共用同一份词汇，避免把字符串散落成未注册码。
+ */
+export const BOARD_RESULT_CODES = Object.freeze({
+    LEASE_STALE: 'LEASE_STALE',
+    LEASE_EXPIRED: 'LEASE_EXPIRED',
+    DEP_DEAD: 'DEP_DEAD',
+    ORPHAN_PARENT: 'ORPHAN_PARENT',
+});
+
+/**
  * 一行 `jobs`。字段名与 DDL 完全一致（**不做驼峰改名**：DAO 层直接对列，
  * 改名留给 DTO 层做，见 `model/dto/board_dto.js`）。
  *

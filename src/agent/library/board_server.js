@@ -1,8 +1,8 @@
 /**
  * 任务板 socket 事件（M8 B1，06 §14，设计见 M8_实施设计.md §3.2）。
  *
- * **只做三件事：校验参数 → 调 board_store → 回 ack。**
- * 业务逻辑（状态机、attempts 计数、完成判据）一律在 `board_store.js`，
+ * **只做三件事：校验参数 → 调 board_store/controller → 回 ack。**
+ * 业务逻辑（状态机、attempts 计数、完成判据）一律在 board_store 或 logic/service，
  * 这里只做"翻译 + 安检"。这条边界很重要：如果 socket 层开始判状态机，
  * 就会出现"库里一套、socket 又一套"，而两套迟早对不上。
  *
@@ -49,7 +49,7 @@ import { normalizeReportedItems, normalizeClaimKeys } from './board_claims.js';
 //   `recordEvent` 是全仓唯一事件写入口（global_store.js 是表结构的唯一拥有者），这里只转调。
 //   ⚠ 静态 import 是安全的：`openGlobalDb()` 是惰性的，没有业务动作就不会建库/写盘。
 import { recordEvent } from '../../mindcraft/global_store.js';
-import { handleListJobs, handleGetJob } from '../../controller/board_controller.js';
+import { handleListJobs, handleGetJob, handleSetState } from '../../controller/board_controller.js';
 import { bindBoardHandle, isBoardHandleBound, unbindBoardHandle } from '../../logic/board/runtime.js';
 import { board } from '../../service/board.js';
 import { isRegistered, registerService } from '../../service/registry.js';
@@ -838,8 +838,8 @@ export function attachBoardServer(deps = {}) {
             }
         });
 
-        // ── set-state：cancel / pause / resume / 被抢占退回 ─────────────
-        socket.on('board:set-state', (payload, cb) => {
+        // ── set-state：身份/归属在 adapter，状态机在 controller → service → logic ──
+        socket.on('board:set-state', async (payload, cb) => {
             try {
                 const req = parseInbound('board:set-state', payload, cb);
                 if (req == null) return;
@@ -848,14 +848,19 @@ export function attachBoardServer(deps = {}) {
                 if (!who.ok) return ack(cb, { ok: false, code: who.code, reason: who.reason });
                 const own = assertJobOwner(socket, who.bot, req.id);
                 if (!own.ok) return ack(cb, { ok: false, code: own.code, reason: own.reason });
-                const r = setState(db, req.id, req.state, {
-                    now: now(),
-                    // ★ BOARD-003 补洞：带尝试标识，旧尝试不能把新尝试的单置 ready/paused（会清掉新租约）
-                    attemptSeq: req.attemptSeq ?? null,
-                });
-                if (!r.ok) return ack(cb, { ok: false, code: r.code, reason: r.message ?? r.code });
-                changed(r.job, req.reason ?? 'set-state');
-                ack(cb, { ok: true, job: r.job });
+
+                const result = await handleSetState(req);
+                if (!result.ok) {
+                    const failure = {
+                        ok: false,
+                        code: result.code ?? BAD_REQUEST,
+                        reason: result.detail ?? '修改任务状态失败',
+                    };
+                    if (result.issues) failure.issues = result.issues;
+                    return ack(cb, failure);
+                }
+                changed(result.job, req.reason ?? 'set-state');
+                ack(cb, result);
             } catch (e) {
                 ack(cb, { ok: false, reason: String(e?.message ?? e) });
             }

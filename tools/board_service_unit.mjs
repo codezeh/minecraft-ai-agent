@@ -74,9 +74,9 @@ registerService(board, createLocalBoardImpl({ mode: 'local', source: 'unit', rea
 });
 
 try {
-    runCase('service 方法清单精确为 listJobs/getJob/countJobs', () => {
-        assert.deepStrictEqual([...BOARD_METHODS], ['listJobs', 'getJob', 'countJobs']);
-        assert.deepStrictEqual(Object.keys(board), ['listJobs', 'getJob', 'countJobs']);
+    runCase('service 方法清单精确为 listJobs/getJob/setState/countJobs', () => {
+        assert.deepStrictEqual([...BOARD_METHODS], ['listJobs', 'getJob', 'setState', 'countJobs']);
+        assert.deepStrictEqual(Object.keys(board), ['listJobs', 'getJob', 'setState', 'countJobs']);
     });
 
     runCase('listJobs 默认 scope=mine，只返回 assignee 为 mine 的单', () => {
@@ -156,6 +156,41 @@ try {
         assert.deepStrictEqual(Object.keys(counts), [...BOARD_STATES]);
         assert.equal(Object.values(counts).every((n) => typeof n === 'number'), true);
     });
+    runCase('setState 合法转移返回更新后的 job，并清掉租约', () => {
+        db.prepare("UPDATE jobs SET lease_owner='alice', lease_until=? WHERE id='mine-blocked'").run(Date.now() + 60000);
+        const result = board.setState({ id: 'mine-blocked', state: 'ready' });
+        assert.equal(result.ok, true);
+        assert.equal(result.job.state, 'ready');
+        assert.deepStrictEqual(result.job.lease, { owner: null, until: null });
+    });
+
+    runCase('setState 的 attemptSeq 不匹配时返回 LEASE_STALE 且不改状态', () => {
+        db.prepare("UPDATE jobs SET checkpoint=? WHERE id='mine-ready'").run(JSON.stringify({ attemptSeq: 1 }));
+        const stale = board.setState({ id: 'mine-ready', state: 'paused', attemptSeq: 2 });
+        assert.equal(stale.ok, false);
+        assert.equal(stale.code, 'LEASE_STALE');
+        assert.equal(board.getJob('mine-ready').state, 'ready');
+
+        const fresh = board.setState({ id: 'mine-ready', state: 'paused', attemptSeq: 1 });
+        assert.equal(fresh.ok, true);
+        assert.equal(fresh.job.state, 'paused');
+    });
+
+    runCase('setState 对未知状态、非法转移和不存在目标返回稳定错误', () => {
+        const unknown = board.setState({ id: 'mine-ready', state: 'waiting' });
+        assert.equal(unknown.ok, false);
+        assert.equal(unknown.code, 'INTERNAL');
+
+        const illegal = board.setState({ id: 'mine-ready', state: 'done' });
+        assert.equal(illegal.ok, false);
+        assert.equal(illegal.code, 'INTERNAL');
+
+        const missing = board.setState({ id: 'missing-job', state: 'ready' });
+        assert.equal(missing.ok, false);
+        assert.equal(missing.code, 'NO_TARGET');
+    });
+
+
 } finally {
     __unregisterForTests(board);
     unbindBoardHandle();

@@ -3,10 +3,11 @@
  *
  * 事实来源（照代码建模，不另造协议）：
  *   · `src/agent/library/board_server.js` 的 `board:list` / `board:get` / `board:set-state`
- *   · `src/agent/library/board_store.js` 的 `JOB_STATE` / `rowToJob()`
+ *   · `src/logic/board/state.js` 的 `JOB_STATE`（兼容入口仍从 board_store 导出）
+ *   · `src/logic/board/mapper.js` 的 `mapBoardRow()`（旧名 `rowToJob()` 兼容）
  *   · `src/agent/library/board_client.js` 的真实调用载荷
  *
- * 这里只放形状与取值范围；状态机是否允许某次转移仍由 `board_store.js` 判定。
+ * 这里只放形状与取值范围；状态机是否允许某次转移仍由 `logic/board/state.js` 判定。
  */
 
 import { z } from 'zod';

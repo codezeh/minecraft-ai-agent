@@ -5,7 +5,7 @@
  * 不直接 import dao/logic，也不在 controller 内复制 board 业务规则。
  */
 
-import { BoardGetRequest, BoardListRequest } from '../api/board.js';
+import { BoardGetRequest, BoardListRequest, BoardSetStateRequest } from '../api/board.js';
 import { BAD_REQUEST, INTERNAL_ERROR } from '../api/protocol_codes.js';
 import { board } from '../service/board.js';
 import { LayerError } from '../model/errors.js';
@@ -71,6 +71,38 @@ export async function handleGetJob(raw) {
     try {
         const job = await board.getJob(id);
         return { ok: true, job };
+    } catch (err) {
+        return toErrorResult(err);
+    }
+}
+
+/**
+ * 处理「取消/暂停/恢复/退回」状态修改。
+ *
+ * 身份与归属校验留在 socket adapter：controller 只接收已经过协议的请求，
+ * 再校验形状并调用 service；状态机本身在 logic 层。
+ *
+ * @param {unknown} raw
+ * @returns {Promise<{ok: true, job: import('../model/dto/board_dto.js').BoardJobView}
+ *                 | {ok: false, code: string, detail: string, issues?: {path: string, message: string}[]}>}
+ */
+export async function handleSetState(raw) {
+    const parsed = BoardSetStateRequest.safeParse(raw);
+    if (!parsed.success) return validationFailure(parsed);
+
+    try {
+        const result = await board.setState({
+            id: parsed.data.id,
+            state: parsed.data.state,
+            reason: parsed.data.reason,
+            attemptSeq: parsed.data.attemptSeq ?? null,
+        });
+        if (result?.ok === true) return { ok: true, job: result.job };
+        return {
+            ok: false,
+            code: result?.code ?? INTERNAL_ERROR,
+            detail: result?.message ?? result?.reason ?? '修改任务状态失败',
+        };
     } catch (err) {
         return toErrorResult(err);
     }

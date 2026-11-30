@@ -12,6 +12,7 @@ import {
     handleListJobs,
     handleGetJob,
     handleCountJobs,
+    handleSetState,
 } from '../src/controller/board_controller.js';
 
 let pass = 0;
@@ -35,6 +36,11 @@ const fakeImpl = {
     getJob(id) {
         calls.push({ method: 'getJob', id });
         return id === 'missing' ? null : { ...sampleJob, id };
+    },
+    setState(input) {
+        calls.push({ method: 'setState', input });
+        if (input.id === 'missing') return { ok: false, code: 'NO_TARGET', message: 'not found' };
+        return { ok: true, job: { ...sampleJob, id: input.id, state: input.state } };
     },
     countJobs() {
         calls.push({ method: 'countJobs' });
@@ -128,6 +134,46 @@ try {
             assert.equal(Array.isArray(result.issues), true);
             assert.equal(calls.length, 0);
         }
+    });
+
+    await runCase('handleSetState 校验合法请求并原样传给 service', async () => {
+        calls.length = 0;
+        const result = await handleSetState({
+            id: 'job-1',
+            state: 'paused',
+            reason: 'operator pause',
+            attemptSeq: 3,
+        });
+        assert.deepStrictEqual(result, {
+            ok: true,
+            job: { ...sampleJob, id: 'job-1', state: 'paused' },
+        });
+        assert.deepStrictEqual(calls[0], {
+            method: 'setState',
+            input: { id: 'job-1', state: 'paused', reason: 'operator pause', attemptSeq: 3 },
+        });
+    });
+
+    await runCase('handleSetState 非法 state/attemptSeq 返回 BAD_REQUEST 且不调用 service', async () => {
+        for (const raw of [
+            { id: 'job-1', state: 'waiting' },
+            { id: 'job-1', state: 'ready', attemptSeq: 0 },
+            { id: '', state: 'ready' },
+        ]) {
+            calls.length = 0;
+            const result = await handleSetState(raw);
+            assert.equal(result.ok, false);
+            assert.equal(result.code, BAD_REQUEST);
+            assert.ok(result.issues.length > 0);
+            assert.equal(calls.length, 0);
+        }
+    });
+
+    await runCase('handleSetState 把 service 业务失败映射为 detail', async () => {
+        calls.length = 0;
+        const result = await handleSetState({ id: 'missing', state: 'ready' });
+        assert.deepStrictEqual(result, { ok: false, code: 'NO_TARGET', detail: 'not found' });
+        assert.equal(calls.length, 1);
     });
 
     await runCase('handleCountJobs 调用无参 service 并返回 {ok,data}', async () => {

@@ -102,7 +102,7 @@ function whyNotImplemented(method, args, modeNote = '') {
  * @param {{mode: 'local'|'remote', source: string, reason: string, networkConfig: object|null}} deps
  *        装配期注入的依赖（形态信息）。远程实现真正落地时需要从 `deps.networkConfig`
  *        取对端地址/凭据 —— 那些字段**现在还不存在**，也正是本文件缺协议的一部分。
- * @returns {{listJobs: Function, getJob: Function, countJobs: Function}} 实现对象（方法清单由 service/board.js 约束）
+ * @returns {{listJobs: Function, getJob: Function, setState: Function, countJobs: Function}} 实现对象（方法清单由 service/board.js 约束）
  */
 export function createRemoteBoardImpl(deps) {
     const modeNote = deps && deps.mode ? `（本次形态：${deps.mode}）` : '';
@@ -136,6 +136,15 @@ export function createRemoteBoardImpl(deps) {
          */
         getJob(id) {
             throw new NotImplementedError('board/remote.getJob', whyNotImplemented('getJob', id, modeNote));
+        },
+
+        /**
+         * 修改状态（远程形态仍缺写入协议，调用即抛）。
+         * @param {{id: string, state: string, reason?: string, attemptSeq?: number|null}} input
+         * @returns {Promise<never>} **不会正常返回**
+         */
+        setState(input) {
+            throw new NotImplementedError('board/remote.setState', whyNotImplemented('setState', input, modeNote));
         },
     };
 }

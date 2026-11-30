@@ -38,49 +38,14 @@ import { claimsConflict, normalizeClaimKeys, parseClaimKey, attemptSeqOfJob } fr
 import * as boardDao from '../../dao/board.js';
 // 纯行映射已收口到 logic/board/mapper.js；旧导出名保持不变。
 import { JSON_COLS, mapBoardRow as rowToJob } from '../../logic/board/mapper.js';
+import { JOB_STATE, ALL_STATES, isTerminal, canTransition } from '../../logic/board/state.js';
+import { BOARD_RESULT_CODES } from '../../model/entity/board_job.js';
+export { JOB_STATE, ALL_STATES, isTerminal, canTransition, BOARD_RESULT_CODES };
+import { applyBoardSetState } from '../../logic/board/local.js';
 export { rowToJob };
 
-/** 任务单状态（06 §4 原表，别自造）。 */
-export const JOB_STATE = Object.freeze({
-    PENDING: 'pending',
-    READY: 'ready',
-    CLAIMED: 'claimed',
-    RUNNING: 'running',
-    PAUSED: 'paused',
-    BLOCKED: 'blocked',
-    DONE: 'done',
-    FAILED: 'failed',
-    CANCELLED: 'cancelled',
-});
-
-/** 全部合法状态（给校验用）。 */
-export const ALL_STATES = new Set(Object.values(JOB_STATE));
-
-/**
- * 合法状态转移表（06 §4/§6）。
- * 只列"业务上真的会发生"的边；不在表里的转移一律拒绝（06 §12 要求测非法转移）。
- */
-const TRANSITIONS = {
-    pending: ['ready', 'cancelled'],
-    ready: ['claimed', 'paused', 'cancelled', 'blocked', 'done'],
-    claimed: ['running', 'ready', 'paused', 'cancelled', 'blocked', 'failed', 'done'],
-    running: ['ready', 'paused', 'blocked', 'done', 'failed', 'cancelled'],
-    paused: ['ready', 'cancelled', 'blocked', 'failed'],
-    blocked: ['ready', 'cancelled'],
-    done: [],            // 终态
-    failed: [],          // 终态
-    cancelled: [],       // 终态
-};
-
-/** 该状态是不是终态（终态不许再动）。 */
-export const isTerminal = (state) => (TRANSITIONS[state] ?? []).length === 0;
-
-/** 转移是否合法。 */
-export function canTransition(from, to) {
-    if (!ALL_STATES.has(from) || !ALL_STATES.has(to)) return false;
-    return (TRANSITIONS[from] ?? []).includes(to);
-}
-
+// 状态集合、终态判断与合法转移已收口到 logic/board/state.js；
+// 旧调用方仍从这里拿 JOB_STATE / isTerminal / canTransition。
 /** 决定 attempts 怎么算的码集合（06 §6 规则②）。 */
 const NO_COUNT_CODES = new Set(['INTERRUPTED', 'PREEMPTED']);
 const COUNT_CODES = new Set(['TIMEOUT', 'STUCK', 'NO_PATH']);
@@ -89,25 +54,7 @@ const DIRECT_BLOCK_CODES = new Set(['NO_ITEM', 'NO_TOOL', 'NO_RECIPE']);
 /** 默认租约时长（06 §6：30 秒）。 */
 export const LEASE_MS = 30 * 1000;
 
-/**
- * **任务板结果码**（写在 `result.code` 上）。
- *
- * ★ 它和 contract 的 ActionResult `CODES` **是两套词汇表**，不要混
- *   （T02/preflight §3 已裁决 `DIED` 属这一类，不进 CODES —— 塞进去会让
- *   `assertResult` 误认它是 ActionResult 码）。
- * ★ 所以这里**具名化**：对象字面量里直接写死一个全大写的 code 字符串，
- *   会被 preflight §3 判成"未注册错误码"，而这些码本就不该进 CODES。
- *   具名常量既不改线上字符串，也不污染那套词表。
- *   （★ 这条注释本身也不能出现那种字面量：preflight 的正则**会扫注释** ——
- *     我第一版就在注释里写了个样本，结果被自己的审计抓成"未注册码 XXX"，已改成散文。）
- */
-export const BOARD_RESULT_CODES = Object.freeze({
-    LEASE_STALE: 'LEASE_STALE',
-    LEASE_EXPIRED: 'LEASE_EXPIRED',
-    DEP_DEAD: 'DEP_DEAD',
-    ORPHAN_PARENT: 'ORPHAN_PARENT',
-});
-
+// 结果码的真源在 model/entity/board_job.js，旧调用方继续从本文件拿到同一对象。
 /** 默认最大尝试次数（★ 与 DDL 的 `DEFAULT` 同源：真的那份在 `model/entity/board_job.js`）。 */
 export const DEFAULT_MAX_ATTEMPTS = boardDao.DEFAULT_MAX_ATTEMPTS;
 
@@ -1283,38 +1230,17 @@ export function expireLeases(db, now = Date.now()) {
 }
 
 /**
- * 设置状态（cancel / pause / resume / 被抢占退回）。
+ * 兼容 facade：旧调用方仍可用 setState(db, id, state, opts)。
  *
- * @returns {{ok:true, job:object} | {ok:false, code:'NO_TARGET'|'INTERNAL', message?}}
+ * 真正的状态机、租约清理和 attemptSeq 守卫在 logic/board/local.js 的
+ * applyBoardSetState()；这里只把旧参数形状转过去，禁止复制第二套逻辑。
  */
 export function setState(db, id, state, opts = {}) {
-    const now = opts.now ?? Date.now();
-    const job = getJob(db, id);
-    if (!job) return { ok: false, code: 'NO_TARGET' };
-    if (!ALL_STATES.has(state)) return { ok: false, code: 'INTERNAL', message: `未知状态 ${state}` };
-    if (!canTransition(job.state, state)) {
-        return { ok: false, code: 'INTERNAL', message: `非法转移 ${job.state} → ${state}` };
-    }
-    const clearLease = [JOB_STATE.READY, JOB_STATE.PAUSED, JOB_STATE.CANCELLED, JOB_STATE.BLOCKED].includes(state);
-    // ★★★ BOARD-003 补洞（2026-11-06 深度检查）：**setState 也要过尝试守卫**。
-    //
-    //   报告的回归项只列了 finish/heartbeat/checkpoint，但这一处同样会**放掉新尝试的租约**：
-    //   `clearLease` 四个状态里有 ready/paused/blocked，全都会把 lease 清成 NULL。
-    //   于是"同名重领之后，**旧尝试**调一次 board:set-state(paused/ready)"就能把
-    //   新尝试的租约摘掉 —— 与"旧 finish 结束新尝试"是同一个洞的另一扇门。
-    //   兼容：不传 attemptSeq（老客户端/控制层离线工具）时行为完全不变。
-    const stGuard = attemptGuardSql(opts.attemptSeq);
-    // R6 #22：合法的起点状态也进 SQL 条件（并发转移时 changes=0，而不是按旧快照硬写）
-    const st = boardDao.setJobStateRow(db, {
-        state, now, id, fromState: job.state, clearLease, guard: stGuard,
-    });
-    if (st.changes === 0) {
-        return {
-            ok: false, code: BOARD_RESULT_CODES.LEASE_STALE,
-            message: '这不是当前尝试（attemptSeq 不匹配）：本次改状态一个字段都没落库',
-        };
-    }
-    return { ok: true, job: getJob(db, id) };
+    return applyBoardSetState({ db }, {
+        id,
+        state,
+        attemptSeq: opts.attemptSeq ?? null,
+    }, { now: opts.now ?? Date.now() });
 }
 
 /**
