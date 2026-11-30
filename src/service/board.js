@@ -14,7 +14,7 @@ import { defineService } from './registry.js';
  *   列出任务。返回 `{jobs, scope}`，过滤语义由具体实现保持。
  * @property {(id: string) => import('../model/dto/board_dto.js').BoardJobView|null} getJob
  *   按 id 读取一张任务；不存在返回 null（不是异常）。
- * @property {(input: {id: string, state: string, reason?: string, attemptSeq?: number|null}) =>
+ * @property {(input: {id: string, state: string, reason?: string, attemptSeq?: number|null}, context?: {now?: number}) =>
  *   {ok: true, job: import('../model/dto/board_dto.js').BoardJobView}
  *   | {ok: false, code: string, message?: string}} setState
  *   修改单张任务的状态；状态机、租约释放与 attemptSeq 守卫由实现层执行。

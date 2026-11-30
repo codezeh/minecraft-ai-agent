@@ -83,10 +83,11 @@ export async function handleGetJob(raw) {
  * 再校验形状并调用 service；状态机本身在 logic 层。
  *
  * @param {unknown} raw
+ * @param {{now?: number}} [context] 可信 adapter/装配点注入的时钟；不读 payload.now
  * @returns {Promise<{ok: true, job: import('../model/dto/board_dto.js').BoardJobView}
  *                 | {ok: false, code: string, detail: string, issues?: {path: string, message: string}[]}>}
  */
-export async function handleSetState(raw) {
+export async function handleSetState(raw, context = {}) {
     const parsed = BoardSetStateRequest.safeParse(raw);
     if (!parsed.success) return validationFailure(parsed);
 
@@ -96,7 +97,7 @@ export async function handleSetState(raw) {
             state: parsed.data.state,
             reason: parsed.data.reason,
             attemptSeq: parsed.data.attemptSeq ?? null,
-        });
+        }, context);
         if (result?.ok === true) return { ok: true, job: result.job };
         return {
             ok: false,

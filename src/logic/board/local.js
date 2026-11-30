@@ -1,7 +1,7 @@
 /**
  * board 域的 local 实现（局域网/本机直连形态）。
  *
- * 读路径在 listJobs/getJob/countJobs；set-state 也在这里执行状态机，
+ * 读路径在 listJobs/getJob/countJobs；set-state 委托给 logic/board/set_state.js，
  * 由 board_store 以兼容 facade 继续暴露旧签名。其余旧写路径仍留在
  * board_store.js，后续按计划逐个迁入，不能在这里复制第二套实现。
  */
@@ -9,16 +9,13 @@
 import { BOARD_STATES } from '../../api/board.js';
 import { BAD_REQUEST } from '../../api/protocol_codes.js';
 import {
-    attemptGuard,
     countJobsByState,
     queryJobRows,
     selectJobById,
-    setJobStateRow,
 } from '../../dao/board.js';
 import { LayerError } from '../../model/errors.js';
-import { BOARD_RESULT_CODES } from '../../model/entity/board_job.js';
 import { mapBoardRow } from './mapper.js';
-import { ALL_STATES, canTransition, clearsLeaseOnState } from './state.js';
+import { applyBoardSetState } from './set_state.js';
 import { getBoardHandle } from './runtime.js';
 
 const VALID_SCOPES = new Set(['mine', 'claimable', 'all']);
@@ -66,55 +63,6 @@ function readJob(handle, id) {
 }
 
 /**
- * 执行一次 set-state（cancel / pause / resume / 被抢占退回）。
- *
- * 这是新旧两个入口共用的唯一业务实现：
- * - controller/service 走 runtime handle；
- * - board_store.setState(db, ...) 作为兼容 facade，传 { db } 进来。
- *
- * attemptSeq 只作为 SQL 条件参与归属校验；旧客户端不传时保持旧行为。
- *
- * @param {{db: object}} handle
- * @param {{id: string, state: string, attemptSeq?: number|null}} input
- * @param {{now?: number}} [opts]
- * @returns {{ok: true, job: object} | {ok: false, code: string, message?: string}}
- */
-export function applyBoardSetState(handle, input = {}, opts = {}) {
-    const id = String(input?.id ?? '');
-    const state = input?.state;
-    const now = opts.now ?? input?.now ?? Date.now();
-    const attemptSeq = input?.attemptSeq ?? opts.attemptSeq ?? null;
-    const job = readJob(handle, id);
-
-    if (!job) return { ok: false, code: 'NO_TARGET' };
-    if (!ALL_STATES.has(state)) {
-        return { ok: false, code: 'INTERNAL', message: `未知状态 ${state}` };
-    }
-    if (!canTransition(job.state, state)) {
-        return { ok: false, code: 'INTERNAL', message: `非法转移 ${job.state} → ${state}` };
-    }
-
-    const updated = setJobStateRow(handle.db, {
-        state,
-        now,
-        id,
-        fromState: job.state,
-        clearLease: clearsLeaseOnState(state),
-        guard: attemptGuard(attemptSeq),
-    });
-
-    if (updated.changes === 0) {
-        return {
-            ok: false,
-            code: BOARD_RESULT_CODES.LEASE_STALE,
-            message: '这不是当前尝试（attemptSeq 不匹配）：本次改状态一个字段都没落库',
-        };
-    }
-
-    return { ok: true, job: readJob(handle, id) };
-}
-
-/**
  * @param {{mode: 'local'|'remote', source: string, reason: string, networkConfig: object|null}} deps
  * @returns {{listJobs: Function, getJob: Function, setState: Function, countJobs: Function}}
  */
@@ -145,11 +93,12 @@ export function createLocalBoardImpl(deps) {
         /**
          * 修改状态；状态机和尝试守卫都在 logic 层。
          * @param {{id: string, state: string, attemptSeq?: number|null}} input
+         * @param {{now?: number}} [context] 可信 adapter/装配点注入的时钟
          * @returns {{ok: true, job: import('../../model/dto/board_dto.js').BoardJobView}
          *          | {ok: false, code: string, message?: string}}
          */
-        setState(input) {
-            return applyBoardSetState(getBoardHandle(), input);
+        setState(input, context = {}) {
+            return applyBoardSetState(getBoardHandle(), input, { now: context?.now });
         },
 
         /**

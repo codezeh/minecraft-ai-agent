@@ -481,8 +481,10 @@ export function attachBoardServer(deps = {}) {
     /**
      * 第二层：**归属校验**（不依赖传输层身份）。
      *
-     * 判据：这张单**正被一条未过期的租约持有**，且持有者不是 `bot` → 拒绝。
-     * 反过来三种情形放行：无租约（ready/paused/终态）、就是自己、租约已过期（残局清理必须能做）。
+     * 判据分两层：
+     *   ① 单有 assignee 且不是 `bot` → 拒绝（agent 只能动自己的单，共享单 assignee=null 仍可清理）；
+     *   ② 这张单**正被一条未过期的租约持有**，且持有者不是 `bot` → 拒绝。
+     * 反过来租约三种情形放行：无租约（ready/paused/终态）、就是自己、租约已过期（残局清理必须能做）。
      *
      * ★ 只对 agent 连接生效：面板/控制层要能取消、暂停、改任意单（那是功能，不是漏洞；
      *   面板侧的鉴权在 t1 的握手门里）。未知角色（离线夹具/老接线）保持旧行为，
@@ -496,6 +498,13 @@ export function attachBoardServer(deps = {}) {
         let job = null;
         try { job = getJob(db, id); } catch { return { ok: true }; }
         if (!job) return { ok: true };                      // 没这张单 → 下游按原逻辑报错
+        const assignee = job.assignee == null ? null : String(job.assignee);
+        if (assignee && assignee !== String(bot)) {
+            return {
+                ok: false, code: 'NO_PERMISSION',
+                reason: `「${id}」指派给「${assignee}」，不能由「${bot}」修改`,
+            };
+        }
         const owner = job.lease?.owner ?? null;
         if (!owner || String(owner) === String(bot)) return { ok: true };
         const until = Number(job.lease?.until ?? 0);
@@ -849,7 +858,7 @@ export function attachBoardServer(deps = {}) {
                 const own = assertJobOwner(socket, who.bot, req.id);
                 if (!own.ok) return ack(cb, { ok: false, code: own.code, reason: own.reason });
 
-                const result = await handleSetState(req);
+                const result = await handleSetState(req, { now: now() });
                 if (!result.ok) {
                     const failure = {
                         ok: false,

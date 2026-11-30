@@ -37,8 +37,8 @@ const fakeImpl = {
         calls.push({ method: 'getJob', id });
         return id === 'missing' ? null : { ...sampleJob, id };
     },
-    setState(input) {
-        calls.push({ method: 'setState', input });
+    setState(input, context) {
+        calls.push({ method: 'setState', input, context });
         if (input.id === 'missing') return { ok: false, code: 'NO_TARGET', message: 'not found' };
         return { ok: true, job: { ...sampleJob, id: input.id, state: input.state } };
     },
@@ -143,7 +143,7 @@ try {
             state: 'paused',
             reason: 'operator pause',
             attemptSeq: 3,
-        });
+        }, { now: 1234 });
         assert.deepStrictEqual(result, {
             ok: true,
             job: { ...sampleJob, id: 'job-1', state: 'paused' },
@@ -151,6 +151,7 @@ try {
         assert.deepStrictEqual(calls[0], {
             method: 'setState',
             input: { id: 'job-1', state: 'paused', reason: 'operator pause', attemptSeq: 3 },
+            context: { now: 1234 },
         });
     });
 

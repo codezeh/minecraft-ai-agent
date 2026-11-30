@@ -41,7 +41,7 @@ import { JSON_COLS, mapBoardRow as rowToJob } from '../../logic/board/mapper.js'
 import { JOB_STATE, ALL_STATES, isTerminal, canTransition } from '../../logic/board/state.js';
 import { BOARD_RESULT_CODES } from '../../model/entity/board_job.js';
 export { JOB_STATE, ALL_STATES, isTerminal, canTransition, BOARD_RESULT_CODES };
-import { applyBoardSetState } from '../../logic/board/local.js';
+import { applyBoardSetState } from '../../logic/board/set_state.js';
 export { rowToJob };
 
 // 状态集合、终态判断与合法转移已收口到 logic/board/state.js；
@@ -1232,7 +1232,7 @@ export function expireLeases(db, now = Date.now()) {
 /**
  * 兼容 facade：旧调用方仍可用 setState(db, id, state, opts)。
  *
- * 真正的状态机、租约清理和 attemptSeq 守卫在 logic/board/local.js 的
+ * 真正的状态机、租约清理和 attemptSeq 守卫在 logic/board/set_state.js 的
  * applyBoardSetState()；这里只把旧参数形状转过去，禁止复制第二套逻辑。
  */
 export function setState(db, id, state, opts = {}) {
