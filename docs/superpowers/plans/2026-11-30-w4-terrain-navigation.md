@@ -17,6 +17,7 @@
 - [x] **W4d: terrain DAO / scan / read / fail**
   - 新建 `src/dao/terrain.js` 收口 schema、连接缓存、SQL、事务原语
   - `logic/terrain/{scan,read,fail}.js` 承接扫描事务、只读查询、fail TTL/缓存
+  - `logic/terrain/lifecycle.js` 统一关库并清理列/失败点缓存；兼容 `closeDb3d()` 不再命中旧数据
   - `terrain3d.js` 保留兼容 re-export
 - [x] **W4e: navigation pure core**
   - 迁出 cost、heap、key codec、heuristic、reconstruct、budget、describe
@@ -27,10 +28,22 @@
   - `walkTo/execStep` 和所有 bot 动作继续留在 agent 层
 - [ ] **W4g: live gate**
   - [x] 真实地形库 `test_nav_opt` / `test_path3d`
-  - [x] W4 离线门禁与导航指纹
-  - [ ] 真机 `request-terrain` base64 解码
+  - [x] W4 离线门禁与导航指纹；`unit_all` 208/208
+  - [x] 隔离服 firstnight 真机回归 53/53：单 bot 行走、跟随、采集 4 块、长任务取消、停服与备份
+  - [ ] 真机 `request-terrain` base64 解码（离线已有源码边界测试，尚缺真实面板闭环）
   - [ ] 真机 S2/S3（会通过 RCON clear/give/fill 改写真实世界，需所有者明确授权）
-  - [ ] 单 bot 行走、深水、隧道、爬升、超时/中断
+  - [ ] 深水、隧道、爬升场景（隔离服尚未覆盖）
+
+## Live gate evidence (2026-11-30)
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/e2e.ps1 -Scenario firstnight
+```
+
+- 运行目录：`data/tmp/e2e/firstnight`（模板世界副本，未触碰 `data/server` 真存档）
+- 结果：**E2E 通过 53/53**；场景脚本内部 39/39，外层停服/冷备/三维度校验/重置全部通过
+- 覆盖：入服、面板状态、单 bot 行走与跟随、真实采集 4 块、长任务取消后无新挖掘、正常停服、世界备份校验
+- 仍有端口/进程清理证据：跑后 25566/25576/18093 无监听、无 java 残留
 
 ## Non-negotiable invariants
 

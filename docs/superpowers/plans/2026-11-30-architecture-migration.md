@@ -398,11 +398,12 @@ Expected: 三者全绿。
 
 ## W4: Terrain and Navigation
 
-> **2026-11-30 状态：W4a-W4f 已完成；W4g 的真机改写场景待授权。**
+> **2026-11-30 状态：W4a-W4f 已完成；W4g 已通过隔离服真机回归，主世界改写与少量专项仍待授权/补测。**
 > request-terrain 已走 controller -> terrain service -> runtime forwarding；agent get-terrain 的视图组装已下沉到
 > logic/terrain/agent.js；失败记忆的 key 不一致已修复并由合成地形单测锁定。
-> terrain DAO/scan/read/fail、navigation 纯核心和 executor 策略已落地并通过离线与真实地图指纹。
-> 真机 S2/S3 与 request-terrain 浏览器闭环仍待执行（会改写真实世界，需明确授权）。
+> terrain DAO/scan/read/fail、navigation 纯核心和 executor 策略已落地并通过离线与真实地图指纹；
+> 隔离服 firstnight 53/53 覆盖单 bot 行走、跟随、采集、取消和停服备份。
+> 仍待执行：主世界 S2/S3（需明确授权）、request-terrain 真实面板 base64 闭环、深水/隧道/爬升专项。
 
 **Target files:** `src/logic/terrain/**`, `src/logic/navigation/**`, `src/dao/terrain.js`, `src/controller/relay_controller.js`.
 
@@ -413,6 +414,8 @@ Expected: 三者全绿。
 - nav/path/terrain 离线测试和真机测试一致。
 
 ## W5: Skills, Atoms, Tasks
+
+> **2026-11-30 状态：只读盘点完成，执行计划见 `docs/superpowers/plans/2026-11-30-w5-skills-atoms-tasks.md`；尚未改业务代码。**
 
 **Target files:** `src/logic/skills/**`, `src/logic/tasks/**`, `src/logic/atoms/**`; `src/agent/library/skills.js` becomes façade.
 
