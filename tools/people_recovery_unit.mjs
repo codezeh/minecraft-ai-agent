@@ -23,6 +23,8 @@ const {
     identityFileOf, readStore, issueCodeAtomic, codesFileOf,
 } = await import('../src/mindcraft/identity_store.js');
 const { identityList } = await import('../src/agent/commands/identity.js');
+const { createLocalIdentityRpc } = await import('./fixtures/identity_rpc.mjs');
+const identityRpc = createLocalIdentityRpc('botS');
 const { LEVEL, canRunCommand } = await import('../src/agent/permissions.js');
 
 let pass = 0; let fail = 0;
@@ -195,11 +197,11 @@ try {
         name: 'botS', command_author: author,
         bot: { username: 'botS', players: { [author]: { uuid: 'uuid-steve' } } },
     });
-    const okMsg = cmd.perform(mkAgent('Steve'), 'eeee ffff gggg');
+    const okMsg = await cmd.perform(mkAgent('Steve'), 'eeee ffff gggg', identityRpc);
     check('R11d ★ 恢复成功（大小写/空格不敏感）', /恢复成功/.test(okMsg), okMsg.slice(0, 40));
     check('R11e 恢复后落了 owner 绑定缓存',
         readStore(identityFileOf('botS')).store.bindings.some((b) => b.level === 'owner' && b.name === 'Steve'));
-    const again = cmd.perform(mkAgent('Steve'), 'EEEE-FFFF-GGGG');
+    const again = await cmd.perform(mkAgent('Steve'), 'EEEE-FFFF-GGGG', identityRpc);
     check('R11f ★ 同一个恢复码不能再用', /无效|过期/.test(again), again.slice(0, 40));
 
     // ── R12 面板接线：身份状态新增人表字段 + 三个新事件（不改旧字段） ──

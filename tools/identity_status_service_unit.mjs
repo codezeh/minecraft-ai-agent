@@ -33,6 +33,7 @@ run('service facade exposes status', () => {
     assert.deepStrictEqual([...IDENTITY_METHODS], [
         'status', 'issueBindingCode', 'bindPlayer', 'unbind',
         'issueRecoveryCode', 'revokeRecoveryCodes', 'relinkAvatar', 'revokeSessionCodes',
+        'claim', 'recover',
     ]);
     assert.deepStrictEqual(Object.keys(identity), [...IDENTITY_METHODS]);
 });

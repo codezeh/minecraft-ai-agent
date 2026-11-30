@@ -3,7 +3,7 @@
  *
  * 存储原语既可由自测直接注入，也可由 composition root 通过 identity/runtime 晚绑定。
  * 目前承接面板的 status / 绑定码 / 直接绑定 / 解绑 / 恢复码 / 改挂，以及断线清码；
- * agent 游戏内命令的 claim/recover 仍保留旧路径，后续用明确 RPC 单独迁移。
+ * agent 游戏内命令的 claim/recover 也通过 service 执行，agent 不再直接写身份文件。
  */
 
 import { getIdentityRuntime } from './runtime.js';
@@ -17,6 +17,13 @@ function reasonOf(error) {
     return String(error?.message ?? error);
 }
 
+/** 人表里的名字匹配（含别名、大小写不敏感），与旧游戏内 claim 口径一致。 */
+function personNameMatches(person, name) {
+    const key = String(name ?? '').trim().toLowerCase();
+    if (!person || !key) return false;
+    if (String(person.name ?? '').toLowerCase() === key) return true;
+    return (person.aliases ?? []).some((a) => String(a ?? '').toLowerCase() === key);
+}
 /** 与旧 mindserver 同语义：真文件锁 + rev，失败重试和写后复核都保留。 */
 function mutateStoreFile(d, file, mutate, { attempts = 4, what = '身份存储', verify = null } = {}) {
     if (typeof mutate !== 'function') return { ok: false, reason: 'no-mutator', result: null };
@@ -266,6 +273,158 @@ export function createLocalIdentityImpl(deps = null) {
             }
         },
 
+        /**
+         * 游戏内 !claim 的唯一写路径。agent 只上报聊天发言人，不直接读写身份文件。
+         * 返回结构化 domain result，玩家话术由 agent 命令层组装。
+         */
+        claim({ agentName, code, playerName, uuid = null }) {
+            const d = runtime();
+            const name = String(agentName ?? '');
+            const whoName = typeof playerName === 'string' ? playerName.trim() : '';
+            const whoUuid = typeof uuid === 'string' && uuid ? uuid : null;
+            const raw = String(code ?? '').trim();
+            if (!whoName) return { ok: false, reason: 'no-agent' };
+            if (!raw) return { ok: false, reason: 'need-code' };
+            try {
+                const ownedNow = d.personForAvatar(d.readPeopleStore(d.peopleFileOf()).store, name);
+                if (ownedNow && !personNameMatches(ownedNow.person, whoName)) {
+                    return { ok: false, reason: 'avatar-taken', ownerName: ownedNow.person.name };
+                }
+
+                const consumed = d.consumeCodeAtomic(d.codesFileOf(name), raw);
+                if (!consumed.ok) {
+                    const why = String(consumed.reason ?? '');
+                    if (why === 'no-codes' || why === 'missing') {
+                        let diagnostic = null;
+                        try {
+                            const diag = d.readStore(d.codesFileOf(name));
+                            diagnostic = diag.ok === true ? null : String(diag.reason ?? 'unknown');
+                        } catch (e) {
+                            diagnostic = reasonOf(e);
+                        }
+                        return { ok: false, reason: 'no-codes', diagnostic };
+                    }
+                    if (why === 'conflict' || why === 'lock-timeout' || why.startsWith('lock')) {
+                        return { ok: false, reason: 'lock-busy', detail: why };
+                    }
+                    if (why === 'invalid' || why === 'empty') return { ok: false, reason: 'invalid' };
+                    return { ok: false, reason: 'code-write-failed', detail: why || 'unknown' };
+                }
+
+                const linked = d.mutatePeople((store) => {
+                    const ens = d.ensurePerson(store, { name: whoName });
+                    const person = ens.result.person;
+                    if (person.state === d.PERSON_STATE.REVOKED) {
+                        return { store, result: { ok: false, reason: 'person-revoked', name: person.name } };
+                    }
+                    const link = d.linkAvatar(ens.store, { avatarName: name, personId: person.id });
+                    if (!link.result.ok) return { store: ens.store, result: { ok: false, reason: link.result.reason } };
+                    return { store: ens.store, result: { ok: true, person } };
+                });
+                if (!linked.ok) {
+                    return { ok: false, reason: 'people-write-failed', detail: linked.reason, consumed: true };
+                }
+                if (linked.result?.ok === false) {
+                    return {
+                        ok: false,
+                        reason: linked.result.reason ?? 'people-write-failed',
+                        ownerName: linked.result.name ?? null,
+                        consumed: true,
+                    };
+                }
+
+                const idOut = mutateStoreFile(d, d.identityFileOf(name), (store) => {
+                    const bound = d.bindFromCode(store, {
+                        code: consumed.record,
+                        uuid: whoUuid,
+                        name: whoName,
+                        level: d.BOUND_LEVEL,
+                    });
+                    return { store: bound.store, result: bound.binding };
+                }, { what: `${name} 的身份表` });
+                if (!idOut.ok) {
+                    return {
+                        ok: false,
+                        reason: 'identity-write-failed',
+                        detail: idOut.reason,
+                        consumed: true,
+                        person: linked.result?.person ?? null,
+                        level: d.BOUND_LEVEL,
+                    };
+                }
+
+                d.recordClaim?.({ uuid: whoUuid, name: whoName });
+                const binding = idOut.result;
+                const weak = typeof d.isWeakBinding === 'function' ? d.isWeakBinding(binding) === true : false;
+                (d.log ?? (() => {}))(`[identity] ${whoName} 已绑定为 ${binding?.level ?? d.BOUND_LEVEL}`
+                    + `（${whoUuid ? `uuid=${whoUuid}` : '没有 uuid（只按名字绑定）'}${weak ? '，弱绑定' : ''}，`
+                    + `面板会话 ${consumed.record?.sessionId ?? '-'}）`);
+                return {
+                    ok: true,
+                    agent: name,
+                    name: whoName,
+                    uuid: whoUuid,
+                    level: binding?.level ?? d.BOUND_LEVEL,
+                    weak,
+                    sessionId: consumed.record?.sessionId ?? null,
+                };
+            } catch (e) {
+                return { ok: false, reason: 'exception', detail: reasonOf(e) };
+            }
+        },
+
+        /** 游戏内 !recover 的唯一写路径；核销、退役、改挂和缓存写入都在服务端完成。 */
+        recover({ agentName, code, playerName, uuid = null }) {
+            const d = runtime();
+            const name = String(agentName ?? '');
+            const whoName = typeof playerName === 'string' ? playerName.trim() : '';
+            const whoUuid = typeof uuid === 'string' && uuid ? uuid : null;
+            const raw = String(code ?? '').trim();
+            if (!whoName) return { ok: false, reason: 'no-agent' };
+            if (!raw) return { ok: false, reason: 'need-code' };
+            try {
+                let why = null;
+                const out = d.mutatePeople((store) => {
+                    const r = d.recoverAvatar(store, { code: raw, avatarName: name, actorName: whoName });
+                    if (!r.result.ok) { why = r.result.reason; return null; }
+                    return { store: r.store, result: r.result };
+                });
+                if (!out.ok) return { ok: false, reason: 'people-write-failed', detail: out.reason };
+                if (out.skipped) return { ok: false, reason: why ?? 'unknown' };
+
+                const person = out.result.person;
+                const idOut = mutateStoreFile(d, d.identityFileOf(name), (store) => {
+                    const bound = d.bindFromCode(store, {
+                        code: null,
+                        uuid: whoUuid,
+                        name: whoName,
+                        level: d.BOUND_LEVEL,
+                    });
+                    return { store: bound.store, result: bound.binding };
+                }, { what: `${name} 的身份表` });
+                d.recordClaim?.({ uuid: whoUuid, name: whoName });
+                if (!idOut.ok) {
+                    return {
+                        ok: false,
+                        reason: 'identity-write-failed',
+                        detail: idOut.reason,
+                        person: { id: person.id, name: person.name },
+                        retired: out.result.retired ?? 0,
+                    };
+                }
+                return {
+                    ok: true,
+                    agent: name,
+                    name: whoName,
+                    uuid: whoUuid,
+                    level: d.BOUND_LEVEL,
+                    person: { id: person.id, name: person.name },
+                    retired: out.result.retired ?? 0,
+                };
+            } catch (e) {
+                return { ok: false, reason: 'exception', detail: reasonOf(e) };
+            }
+        },
         revokeSessionCodes({ sessionId, agentNames = [] }) {
             const d = runtime();
             const { recordIdentityEvent = () => {}, log = () => {} } = d;

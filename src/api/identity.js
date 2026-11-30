@@ -177,6 +177,60 @@ export const IdentityAvatarRelinkSuccess = z.strictObject({
 });
 export const IdentityAvatarRelinkResponse = z.union([IdentityAvatarRelinkSuccess, IdentityFailure]);
 
+/** agent → mindserver：游戏内 !claim。agentName 不由 payload 提供。 */
+export const IdentityClaimRequest = z.strictObject({
+    code: z.string().min(1).max(64),
+    playerName: z.string().min(1).max(64),
+    uuid: z.string().min(1).max(128).nullable(),
+});
+
+export const IdentityRecoverRequest = z.strictObject({
+    code: z.string().min(1).max(128),
+    playerName: z.string().min(1).max(64),
+    uuid: z.string().min(1).max(128).nullable(),
+});
+
+const IdentityRpcPerson = z.strictObject({
+    id: z.string().min(1),
+    name: z.string().min(1),
+});
+
+export const IdentityClaimSuccess = z.strictObject({
+    ok: z.literal(true),
+    agent: z.string().min(1),
+    name: z.string().min(1),
+    uuid: z.string().nullable(),
+    level: z.string().min(1),
+    weak: z.boolean(),
+    sessionId: z.string().nullable(),
+});
+
+export const IdentityRecoverSuccess = z.strictObject({
+    ok: z.literal(true),
+    agent: z.string().min(1),
+    name: z.string().min(1),
+    uuid: z.string().nullable(),
+    level: z.string().min(1),
+    person: IdentityRpcPerson,
+    retired: z.number().int().nonnegative(),
+});
+
+/** RPC 失败的 reason 保留 domain 语义；detail/ownerName 等只用于生成既有话术。 */
+export const IdentityRpcFailure = z.strictObject({
+    ok: z.literal(false),
+    reason: z.string().min(1),
+    detail: z.string().optional(),
+    ownerName: z.string().nullable().optional(),
+    diagnostic: z.string().nullable().optional(),
+    consumed: z.boolean().optional(),
+    person: IdentityRpcPerson.nullable().optional(),
+    level: z.string().optional(),
+    retired: z.number().int().nonnegative().optional(),
+});
+
+export const IdentityClaimResponse = z.union([IdentityClaimSuccess, IdentityRpcFailure]);
+export const IdentityRecoverResponse = z.union([IdentityRecoverSuccess, IdentityRpcFailure]);
+
 export default {
     IDENTITY_LEVELS,
     IdentityStatusRequest,
@@ -195,4 +249,9 @@ export default {
     IdentityAvatarRelinkRequest,
     IdentityAvatarRelinkResponse,
     IdentityFailure,
+    IdentityClaimRequest,
+    IdentityClaimResponse,
+    IdentityRecoverRequest,
+    IdentityRecoverResponse,
+    IdentityRpcFailure,
 };

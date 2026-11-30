@@ -266,7 +266,9 @@ const check = (name, cond, detail = '') => {
     try {
         const store = await import('../src/mindcraft/identity_store.js');
         const { identityList } = await import('../src/agent/commands/identity.js');
+        const { createLocalIdentityRpc } = await import('./fixtures/identity_rpc.mjs');
         const AGENT = 'botT8';
+        const identityRpc = createLocalIdentityRpc(AGENT);
         const cmd = identityList.find((c) => c.name === '!claim');
         const mkAgent = (name, uuid) => ({
             name: AGENT, command_author: name,
@@ -276,13 +278,14 @@ const check = (name, cond, detail = '') => {
 
         // D1 接线：核销必须走原子版（有锁 + rev 乐观锁 + 重试），且不再自己 writeStore(consumed.store)
         const identSrc = readFileSync(path.join(__dirname, '../src/agent/commands/identity.js'), 'utf8');
-        check('D1 !claim 走 consumeCodeAtomic（不再"读→算→写"三步裸跑）',
-            /consumeCodeAtomic\(codesPath, raw\)/.test(identSrc)
+        const identLogicSrc = readFileSync(path.join(__dirname, '../src/logic/identity/local.js'), 'utf8');
+        check('D1 !claim 走 service 的 consumeCodeAtomic（agent 不再直接写码表）',
+            /consumeCodeAtomic\(d\.codesFileOf\(name\), raw\)/.test(identLogicSrc)
             && !/writeStore\(codesPath, consumed\.store\)/.test(identSrc));
 
         // D2 成功路径行为不变：签发 → 核销成功 → 落绑定
         const issued = store.issueCodeAtomic(codesFile(), { code: 'AAAA-BBBB', agent: AGENT, sessionId: 's1' });
-        const okMsg = cmd.perform(mkAgent('Zeh', 'uuid-owner'), 'aaaa bbbb');
+        const okMsg = await cmd.perform(mkAgent('Zeh', 'uuid-owner'), 'aaaa bbbb', identityRpc);
         check('D2 成功路径不变：码核销 + 绑定落盘 + 提示"绑定成功"',
             issued.ok === true && /绑定成功/.test(okMsg)
             && store.readStore(store.identityFileOf(AGENT)).store.bindings.length === 1
@@ -292,8 +295,8 @@ const check = (name, cond, detail = '') => {
         //    （若表已空，consumeCode 会回 no-codes ⇒ 文案是"没有可用的绑定码"——与改前逐字一致）
         store.issueCodeAtomic(codesFile(), { code: 'CCCC-DDDD', agent: AGENT, sessionId: 's2' });
         store.issueCodeAtomic(codesFile(), { code: 'GGGG-HHHH', agent: AGENT, sessionId: 's2b' });
-        cmd.perform(mkAgent('Zeh', 'uuid-owner'), 'CCCC-DDDD');
-        const reuse = cmd.perform(mkAgent('Zeh', 'uuid-owner'), 'CCCC-DDDD');
+        await cmd.perform(mkAgent('Zeh', 'uuid-owner'), 'CCCC-DDDD', identityRpc);
+        const reuse = await cmd.perform(mkAgent('Zeh', 'uuid-owner'), 'CCCC-DDDD', identityRpc);
         check('D3 码单次性不变：重复使用 ⇒ "无效或已被使用"（表非空时）',
             /无效或已被使用/.test(reuse), reuse.slice(0, 40));
 
@@ -302,7 +305,7 @@ const check = (name, cond, detail = '') => {
         const lockPath = `${codesFile()}.lock`;
         closeSync(openSync(lockPath, 'wx'));            // 持锁（fresh mtime ⇒ 不会被当陈旧锁）
         const t0 = Date.now();
-        const busy = cmd.perform(mkAgent('Zeh', 'uuid-owner'), 'EEEE-FFFF');
+        const busy = await cmd.perform(mkAgent('Zeh', 'uuid-owner'), 'EEEE-FFFF', identityRpc);
         const waited = Date.now() - t0;
         const stillThere = store.readStore(codesFile()).store.codes.some((c) => c.code === 'EEEE-FFFF');
         const leftovers = store.readStore(codesFile()).store.codes.length;
@@ -312,7 +315,7 @@ const check = (name, cond, detail = '') => {
         check('D4b 锁忙**没有核销任何码**（失败不改状态：码还在表里，退出锁后仍可用）',
             stillThere === true && leftovers >= 1 && waited >= 1000, `waited=${waited}ms codes=${leftovers}`);
         // 拿到锁之后同一个码必须还能用（证明 D4 是"没做任何事"而不是"吞掉了码"）
-        const retry = cmd.perform(mkAgent('Zeh', 'uuid-owner'), 'EEEE-FFFF');
+        const retry = await cmd.perform(mkAgent('Zeh', 'uuid-owner'), 'EEEE-FFFF', identityRpc);
         check('D4c 退出锁之后同一个码仍可核销（失败路径确实没消耗码）', /绑定成功/.test(retry));
 
         // D5 identity-status 透出 corrupt/backup：实现已下沉到 logic，controller 只调 service。

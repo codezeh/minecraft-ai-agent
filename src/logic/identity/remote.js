@@ -16,6 +16,8 @@ export function createRemoteIdentityImpl(deps) {
         revokeRecoveryCodes() { throw new NotImplementedError('identity/remote.revokeRecoveryCodes', why('revokeRecoveryCodes', deps)); },
         relinkAvatar() { throw new NotImplementedError('identity/remote.relinkAvatar', why('relinkAvatar', deps)); },
         revokeSessionCodes() { throw new NotImplementedError('identity/remote.revokeSessionCodes', why('revokeSessionCodes', deps)); },
+        claim() { throw new NotImplementedError('identity/remote.claim', why('claim', deps)); },
+        recover() { throw new NotImplementedError('identity/remote.recover', why('recover', deps)); },
     };
 }
 

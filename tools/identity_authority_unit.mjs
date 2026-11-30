@@ -24,6 +24,7 @@ const { resolveIdentityAuthority, explainAuthorityReason } = await import('../sr
 const { LEVEL, resolveLevel } = await import('../src/agent/permissions.js');
 const { identityContextOf } = await import('../src/agent/commands/index.js');
 const { identityList } = await import('../src/agent/commands/identity.js');
+const { createLocalIdentityRpc } = await import('./fixtures/identity_rpc.mjs');
 
 let pass = 0; let fail = 0;
 const check = (name, cond, detail = '') => {
@@ -152,11 +153,12 @@ try {
     // ── A11 `!claim` 把人建进 people（否则新装机器 claim 完仍不生效） ──
     const claim = identityList.find((c) => c.name === '!claim');
     const AG = 'botF';
+    const identityRpc = createLocalIdentityRpc(AG);
     issueCodeAtomic(codesFileOf(AG), { code: 'AAAA-BBBB', agent: AG, sessionId: 's1' });
-    const msg = claim.perform({
+    const msg = await claim.perform({
         name: AG, command_author: 'Fay',
         bot: { username: AG, players: { Fay: { uuid: 'uuid-fay' } } },
-    }, 'AAAA-BBBB');
+    }, 'AAAA-BBBB', identityRpc);
     const owned = personForAvatar(
         (await import('../src/mindcraft/people_store.js')).readPeopleStore().store, AG,
     );
@@ -167,10 +169,10 @@ try {
 
     // ── A12 分身已归别人时 `!claim` 拒绝，且**不烧码** ──
     issueCodeAtomic(codesFileOf(AG), { code: 'CCCC-DDDD', agent: AG, sessionId: 's2' });
-    const msg2 = claim.perform({
+    const msg2 = await claim.perform({
         name: AG, command_author: 'Gus',
         bot: { username: AG, players: { Gus: { uuid: 'uuid-gus' } } },
-    }, 'CCCC-DDDD');
+    }, 'CCCC-DDDD', identityRpc);
     const codesLeft = (await import('../src/mindcraft/identity_store.js')).readStore(codesFileOf(AG)).store.codes;
     check('A12 ★ 分身归别人 ⇒ claim 拒绝且码没被核销',
         /已经挂在/.test(msg2) && codesLeft.some((c) => c.code === 'CCCC-DDDD'), msg2.slice(0, 40));

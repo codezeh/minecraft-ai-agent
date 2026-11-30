@@ -204,6 +204,21 @@ export const EVENT_SCHEMAS = new Map([
         summary: '面板把一只 bot 退役后改挂到另一个人；不重写绑定缓存',
         source: "controller/identity_controller.js socket.on('identity-avatar-relink', (agentName, personId, cb))",
     }],
+    // agent → mindserver 的身份写 RPC：agentName 由服务端凭据/通道推导。
+    ['identity-claim', {
+        schema: identityApi.IdentityClaimRequest,
+        response: identityApi.IdentityClaimResponse,
+        direction: 'in',
+        summary: 'agent 用一次性绑定码完成 claim；文件写入只在 mindserver service 内发生',
+        source: "controller/identity_controller.js socket.on('identity-claim', (payload, cb))",
+    }],
+    ['identity-recover', {
+        schema: identityApi.IdentityRecoverRequest,
+        response: identityApi.IdentityRecoverResponse,
+        direction: 'in',
+        summary: 'agent 用一次性恢复码找回分身；核销/退役/改挂由 mindserver service 完成',
+        source: "controller/identity_controller.js socket.on('identity-recover', (payload, cb))",
+    }],
     // federation / event-log 域。
     ['federation:grant-issue', {
         schema: federationApi.FederationGrantIssueRequest,
@@ -338,6 +353,11 @@ export const SCHEMAS = Object.freeze({
     IdentityAvatarRelinkRequest: identityApi.IdentityAvatarRelinkRequest,
     IdentityAvatarRelinkResponse: identityApi.IdentityAvatarRelinkResponse,
     IdentityFailure: identityApi.IdentityFailure,
+    IdentityClaimRequest: identityApi.IdentityClaimRequest,
+    IdentityClaimResponse: identityApi.IdentityClaimResponse,
+    IdentityRecoverRequest: identityApi.IdentityRecoverRequest,
+    IdentityRecoverResponse: identityApi.IdentityRecoverResponse,
+    IdentityRpcFailure: identityApi.IdentityRpcFailure,
     // federation 域
     FederationFailure: federationApi.FederationFailure,
     VisitGrantPublic: federationApi.VisitGrantPublic,

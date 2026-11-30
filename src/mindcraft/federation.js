@@ -9,7 +9,7 @@ import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openGlobalDb, recordEvent, exportRelationsSince, pushRelations } from './global_store.js';
+import { openGlobalDb, readVia, recordEvent, exportRelationsSince, pushRelations } from './global_store.js';
 import { activeKeyOf, signWithAvatarKey } from './people_store.js';
 import { isValidWorldId } from './world_store.js';
 
@@ -78,6 +78,28 @@ function audit(kind, payload, ctx = {}) {
     return r;
 }
 
+/** 只读查询走 global_store.readVia，确保 open/finally close 只有一份实现。 */
+function readOnlyOrEmpty(query, emptyValue) {
+    try {
+        return readVia({ readOnly: true }, query);
+    } catch (e) {
+        // 不存在 = 空查询，不创建目录/库/schema；其它错误保持原抛法。
+        if (e?.code === 'GLOBAL_DB_MISSING') return emptyValue;
+        throw e;
+    }
+}
+
+/** 与 exportRelationsSince 的 normalizeLimit 口径一致；只用于缺库时构造空结果。 */
+function relationLimitOf(raw) {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return 200;
+    return Math.min(Math.floor(n), 2000);
+}
+
+function relationSinceOf(raw) {
+    return Number.isFinite(Number(raw)) ? Math.trunc(Number(raw)) : 0;
+}
+
 // ───────────────────────────────────────────────────────────────────────────
 // ① 访问白名单（凭证核销只认名单内的 guest）
 // ───────────────────────────────────────────────────────────────────────────
@@ -118,11 +140,14 @@ export function isPeerAllowed(peerId) {
     }
 }
 
-/** 列白名单。 */
+/** 列白名单；readOnly=true 时使用真正只读句柄，缺库返回空列表。 */
 export function listAllowedPeers(opts = {}) {
+    const query = (db) => db.prepare(
+        'SELECT peer_id AS peerId, added_at AS addedAt, note FROM peer_allowlist ORDER BY added_at ASC',
+    ).all().map((r) => ({ peerId: String(r.peerId), addedAt: Number(r.addedAt), note: r.note ?? null }));
     try {
-        return openGlobalDb().db.prepare('SELECT peer_id AS peerId, added_at AS addedAt, note FROM peer_allowlist ORDER BY added_at ASC')
-            .all().map((r) => ({ peerId: String(r.peerId), addedAt: Number(r.addedAt), note: r.note ?? null }));
+        if (opts.readOnly === true) return readOnlyOrEmpty(query, []);
+        return query(openGlobalDb().db);
     } catch {
         return [];
     }
@@ -255,18 +280,19 @@ export function previewVisitGrants(opts = {}) {
     if (opts.hostId) { where.push('host_id = ?'); args.push(String(opts.hostId)); }
     if (opts.guestId) { where.push('guest_id = ?'); args.push(String(opts.guestId)); }
     const limit = Number.isFinite(Number(opts.limit)) ? Math.max(1, Math.min(500, Math.trunc(Number(opts.limit)))) : 100;
+    const query = (db) => db.prepare(
+        `SELECT grant_id, host_id, guest_id, issued_at, expires_at, max_uses, used_count, used_at, revoked_at, note
+         FROM visit_grants${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY issued_at DESC LIMIT ?`,
+    ).all(...args, limit).map((r) => ({
+        grantId: String(r.grant_id), hostId: String(r.host_id), guestId: String(r.guest_id),
+        issuedAt: Number(r.issued_at), expiresAt: Number(r.expires_at),
+        maxUses: Number(r.max_uses), usedCount: Number(r.used_count),
+        usedAt: r.used_at == null ? null : Number(r.used_at), revokedAt: r.revoked_at == null ? null : Number(r.revoked_at),
+        note: r.note ?? null,
+    }));
     try {
-        const rows = openGlobalDb().db.prepare(
-            `SELECT grant_id, host_id, guest_id, issued_at, expires_at, max_uses, used_count, used_at, revoked_at, note
-             FROM visit_grants${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY issued_at DESC LIMIT ?`,
-        ).all(...args, limit);
-        return rows.map((r) => ({
-            grantId: String(r.grant_id), hostId: String(r.host_id), guestId: String(r.guest_id),
-            issuedAt: Number(r.issued_at), expiresAt: Number(r.expires_at),
-            maxUses: Number(r.max_uses), usedCount: Number(r.used_count),
-            usedAt: r.used_at == null ? null : Number(r.used_at), revokedAt: r.revoked_at == null ? null : Number(r.revoked_at),
-            note: r.note ?? null,
-        }));
+        if (opts.readOnly === true) return readOnlyOrEmpty(query, []);
+        return query(openGlobalDb().db);
     } catch {
         return [];
     }
@@ -421,16 +447,18 @@ function safeJson(text) {
     try { return JSON.parse(String(text)); } catch { return null; }
 }
 
-/** 列对端。 */
+/** 列对端；readOnly=true 时使用真正只读句柄，缺库返回空列表。 */
 export function listKnownPeers(opts = {}) {
     const limit = Number.isFinite(Number(opts.limit)) ? Math.max(1, Math.min(500, Math.trunc(Number(opts.limit)))) : 100;
+    const query = (db) => db.prepare(
+        `SELECT peer_id, last_addr, first_seen, last_seen, card_seq FROM known_peers ORDER BY last_seen DESC LIMIT ?`,
+    ).all(limit).map((r) => ({
+        peerId: String(r.peer_id), lastAddr: r.last_addr ?? null,
+        firstSeen: Number(r.first_seen), lastSeen: Number(r.last_seen), cardSeq: Number(r.card_seq),
+    }));
     try {
-        return openGlobalDb().db.prepare(
-            `SELECT peer_id, last_addr, first_seen, last_seen, card_seq FROM known_peers ORDER BY last_seen DESC LIMIT ?`,
-        ).all(limit).map((r) => ({
-            peerId: String(r.peer_id), lastAddr: r.last_addr ?? null,
-            firstSeen: Number(r.first_seen), lastSeen: Number(r.last_seen), cardSeq: Number(r.card_seq),
-        }));
+        if (opts.readOnly === true) return readOnlyOrEmpty(query, []);
+        return query(openGlobalDb().db);
     } catch {
         return [];
     }
@@ -452,8 +480,24 @@ export function forgetPeer(peerId) {
 
 /** 拉增量（按 `updated_at >= since`，宁重不漏；对端重复推同一批不会长出新行）。 */
 export function exportRelationDelta(opts = {}) {
-    const out = exportRelationsSince(opts.since ?? 0, { limit: opts.limit });
-    if (opts.sourcePeerId) {
+    const readOnly = opts.readOnly === true;
+    let out;
+    try {
+        out = exportRelationsSince(opts.since ?? 0, { limit: opts.limit, readOnly });
+    } catch (e) {
+        // 只读查询缺库：返回“空查询”，绝不创建目录/库/schema。
+        if (readOnly && e?.code === 'GLOBAL_DB_MISSING') {
+            return {
+                ok: true,
+                cursor: relationSinceOf(opts.since),
+                rows: [],
+                limit: relationLimitOf(opts.limit),
+            };
+        }
+        throw e;
+    }
+    // 审计写入只属于非只读路径；readOnly 即使带 sourcePeerId 也绝不写库。
+    if (!readOnly && opts.sourcePeerId) {
         audit('federation.relations', {
             action: 'export', sourcePeerId: String(opts.sourcePeerId), rows: out.rows.length, cursor: out.cursor,
         });

@@ -10,7 +10,10 @@
  */
 
 export function registerIdentityController(socket, deps) {
-    const { identityService, isPanelConnection, knownAgent, sourceIpOf, takeToken } = deps;
+    const {
+        agentNameOfSocket, credentialAgent, identityService, isAgentIdentity,
+        isPanelConnection, knownAgent, sourceIpOf, takeToken, tokenFromSocket,
+    } = deps;
     const contextOf = () => ({ sourceIp: sourceIpOf(socket) });
 
     socket.on('identity-status', (agentName, callback) => {
@@ -134,6 +137,67 @@ export function registerIdentityController(socket, deps) {
         } catch (e) {
             cb({ ok: false, reason: String(e?.message ?? e) });
         }
+    });
+    /**
+     * agent 通道的 claim/recover RPC。
+     *
+     * 身份名只从“已认证 agent 凭据 + 当前绑定的 agent 通道”推导，绝不接受 payload.agentName。
+     * 这样即使 bot 的聊天内容被提示注入，也无法替另一只 bot 写身份文件。
+     */
+    const boundAgentOf = () => {
+        if (typeof isAgentIdentity !== 'function' || isAgentIdentity(socket) !== true) return null;
+        if (typeof agentNameOfSocket !== 'function') return null;
+        const bound = agentNameOfSocket(socket);
+        if (!bound || knownAgent(bound) !== bound) return null;
+        if (typeof credentialAgent !== 'function' || typeof tokenFromSocket !== 'function') return null;
+        const credentialAgentName = credentialAgent(tokenFromSocket(socket));
+        return credentialAgentName === bound ? bound : null;
+    };
+
+    const handleIdentityRpc = (event, callback, run) => {
+        const cb = typeof callback === 'function' ? callback : () => { };
+        const agentName = boundAgentOf();
+        if (!agentName) { cb({ ok: false, reason: 'agent_only' }); return; }
+        if (!takeToken(socket, event, 10, 60000)) { cb({ ok: false, reason: 'rate_limited' }); return; }
+        try {
+            cb(run(agentName));
+        } catch (e) {
+            cb({ ok: false, reason: 'internal', detail: String(e?.message ?? e).slice(0, 160) });
+        }
+    };
+
+    socket.on('identity-claim', (payload, callback) => {
+        handleIdentityRpc('identity-claim', callback, (agentName) => {
+            if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+                return { ok: false, reason: 'bad_payload' };
+            }
+            const code = typeof payload.code === 'string' ? payload.code.trim().slice(0, 64) : '';
+            const playerName = typeof payload.playerName === 'string' ? payload.playerName.trim().slice(0, 64) : '';
+            const uuid = typeof payload.uuid === 'string' && payload.uuid ? payload.uuid.slice(0, 128) : null;
+            if (!code) return { ok: false, reason: 'need-code' };
+            if (!playerName) return { ok: false, reason: 'no-agent' };
+            return identityService.claim(
+                { agentName, code, playerName, uuid },
+                { sourceIp: sourceIpOf(socket) },
+            );
+        });
+    });
+
+    socket.on('identity-recover', (payload, callback) => {
+        handleIdentityRpc('identity-recover', callback, (agentName) => {
+            if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+                return { ok: false, reason: 'bad_payload' };
+            }
+            const code = typeof payload.code === 'string' ? payload.code.trim().slice(0, 128) : '';
+            const playerName = typeof payload.playerName === 'string' ? payload.playerName.trim().slice(0, 64) : '';
+            const uuid = typeof payload.uuid === 'string' && payload.uuid ? payload.uuid.slice(0, 128) : null;
+            if (!code) return { ok: false, reason: 'need-code' };
+            if (!playerName) return { ok: false, reason: 'no-agent' };
+            return identityService.recover(
+                { agentName, code, playerName, uuid },
+                { sourceIp: sourceIpOf(socket) },
+            );
+        });
     });
 }
 

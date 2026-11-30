@@ -841,6 +841,43 @@ class MindServerProxy {
     }
 
     /**
+     * identity claim/recover 的 agent → mindserver RPC。
+     * 只有 socket 已注册且 connected 时才发；超时/断线都返回结构化失败，绝不让命令层猜。
+     */
+    _identityRequest(event, payload, timeoutMs = 5000) {
+        return new Promise((resolve) => {
+            const socket = this.socket;
+            if (!socket?.connected || !this.connected) {
+                resolve({ ok: false, reason: 'mindserver_unavailable' });
+                return;
+            }
+            let settled = false;
+            let timer = null;
+            const finish = (result) => {
+                if (settled) return;
+                settled = true;
+                if (timer) clearTimeout(timer);
+                resolve(result && typeof result === 'object' ? result : { ok: false, reason: 'bad_ack' });
+            };
+            const once = ackOnce(finish);
+            timer = setTimeout(() => finish({ ok: false, reason: 'timeout' }), timeoutMs);
+            try { timer.unref?.(); } catch { /* 没有 unref 也不影响 */ }
+            try {
+                socket.emit(event, payload, once);
+            } catch (e) {
+                finish({ ok: false, reason: 'emit_error', detail: String(e?.message ?? e) });
+            }
+        });
+    }
+
+    claimIdentity(payload) {
+        return this._identityRequest('identity-claim', payload);
+    }
+
+    recoverIdentity(payload) {
+        return this._identityRequest('identity-recover', payload);
+    }
+    /**
      * ★ R11 CORE-10：记忆摘要（面板"记忆"卡片）。
      * 路径统一走 `botsRootOf()`（`MC_BOTS_ROOT` 才会生效），字节用 UTF-8 口径。
      * @param {(res:any)=>void} callback

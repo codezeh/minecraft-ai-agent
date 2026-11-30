@@ -11,6 +11,8 @@ export const IDENTITY_METHODS = Object.freeze([
     'revokeRecoveryCodes',
     'relinkAvatar',
     'revokeSessionCodes',
+    'claim',
+    'recover',
 ]);
 export const identity = defineService('identity', IDENTITY_METHODS);
 

@@ -105,6 +105,37 @@ try {
         assert.equal(status.bindings.length, 0);
     });
 
+    run('claim consumes the code and writes people + identity cache on the server path', () => {
+        const out = impl.claim({ agentName: AGENT, code: firstCode, playerName: 'Zed', uuid: 'uuid-zed' });
+        assert.equal(out.ok, true);
+        assert.equal(out.level, 'owner');
+        assert.equal(out.weak, false);
+        const status = impl.status({ agentName: AGENT });
+        assert.equal(status.bindings.some((b) => b.uuid === 'uuid-zed'), true);
+        assert.equal(status.peopleTotal, 1);
+        assert.equal(status.pendingCodes.length, 0);
+    });
+
+    run('claim is single-use and never reports success on replay', () => {
+        const out = impl.claim({ agentName: AGENT, code: firstCode, playerName: 'Zed', uuid: 'uuid-zed' });
+        assert.equal(out.ok, false);
+        assert.ok(['invalid', 'no-codes'].includes(out.reason));
+    });
+
+    run('recover consumes a person recovery code and writes the target agent cache', () => {
+        const issued = impl.issueRecoveryCode({ personId }, { sourceIp: '127.0.0.1' });
+        assert.equal(issued.ok, true);
+        const out = impl.recover({
+            agentName: 'botRecover', code: issued.code, playerName: 'Zed', uuid: 'uuid-recover',
+        });
+        assert.equal(out.ok, true);
+        assert.equal(out.person.id, personId);
+        assert.equal(out.retired, 0);
+        const status = impl.status({ agentName: 'botRecover' });
+        assert.equal(status.bindings.some((b) => b.uuid === 'uuid-recover' && b.level === 'owner'), true);
+        assert.equal(status.thisBotPerson.id, personId);
+    });
+
     run('revokeSessionCodes clears only that panel session across supplied agents', () => {
         const issued = impl.issueBindingCode({ agentName: AGENT, sessionId: 'disconnect-me' });
         assert.equal(issued.ok, true);

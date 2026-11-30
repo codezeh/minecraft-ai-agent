@@ -245,7 +245,7 @@ export function closeGlobalDb() {
  * 查询入口统一走这里：`{db}` 用调用方的句柄，`{readOnly:true}` 用完即关（不留给进程），
  * 否则每次查询都会多开一条永不关闭的连接。
  */
-function readVia(opts, fn) {
+export function readVia(opts, fn) {
     if (opts.db) return fn(opts.db);
     if (opts.readOnly === true) {
         const h = openGlobalDb({ readOnly: true });

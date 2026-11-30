@@ -45,6 +45,7 @@ const {
 const { LEVEL, resolveLevel, canRunCommand } = await import('../src/agent/permissions.js');
 // ★ 决策 A：people 是权威 —— 造数据时也要把"这只 bot 归谁"一起造出来，否则（正确地）不授权
 const { mutatePeople, ensurePerson, linkAvatar, retireAvatar } = await import('../src/mindcraft/people_store.js');
+const { createLocalIdentityRpc } = await import('./fixtures/identity_rpc.mjs');
 
 /** 把这只 bot 硬挂到某个人名下（退役旧记录）——模拟 people 权威表里的归属。 */
 function hardLink(agentName, playerName) {
@@ -57,6 +58,7 @@ function hardLink(agentName, playerName) {
 }
 
 const AGENT = 'botA';
+const identityRpc = createLocalIdentityRpc(AGENT);
 
 // ════════════════════════════════════════════════════════════════════════════
 // A. 码与表：短时 / 单次 / 绑会话
@@ -225,11 +227,11 @@ const now = Date.now();
     const wrote = writeStore(codesFileOf(AGENT), issued.store);
     check('C3 码文件写得进去', wrote.ok === true, wrote.file);
 
-    const reject = cmd.perform(mkAgent('Zeh', { uuid: 'uuid-owner' }), 'ZZZZ-ZZZZ');
+    const reject = await cmd.perform(mkAgent('Zeh', { uuid: 'uuid-owner' }), 'ZZZZ-ZZZZ', identityRpc);
     check('C4 错误码 ⇒ 明确失败（不写绑定）',
         /无效|没有可用/.test(reject) && readStore(identityFileOf(AGENT)).store.bindings.length === 0, reject.slice(0, 40));
 
-    const okMsg = cmd.perform(mkAgent('Zeh', { uuid: 'uuid-owner' }), issued.record.code.toLowerCase());
+    const okMsg = await cmd.perform(mkAgent('Zeh', { uuid: 'uuid-owner' }), issued.record.code.toLowerCase(), identityRpc);
     const idStore = readStore(identityFileOf(AGENT)).store;
     check('C5 正确码（小写也认）⇒ 绑定成功并落盘',
         /绑定成功/.test(okMsg) && idStore.bindings.length === 1 && idStore.bindings[0].uuid === 'uuid-owner', okMsg.slice(0, 46));
@@ -240,7 +242,7 @@ const now = Date.now();
     check('C5c 码被核销（单次使用）：码文件里已经没了',
         readStore(codesFileOf(AGENT)).store.codes.length === 0);
 
-    const reuse = cmd.perform(mkAgent('Zeh', { uuid: 'uuid-owner' }), issued.record.code);
+    const reuse = await cmd.perform(mkAgent('Zeh', { uuid: 'uuid-owner' }), issued.record.code, identityRpc);
     check('C6 同一个码再用一次失败（别人捡到也没用）', /无效|没有可用/.test(reuse), reuse.slice(0, 40));
 
     // 绑定之后的定级：走 commands/index.js 的 identityContextOf

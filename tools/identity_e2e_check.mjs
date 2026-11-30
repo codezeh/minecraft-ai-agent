@@ -101,6 +101,23 @@ try {
     check('①-d 码绑定到当前面板会话（socket.id）',
         onDisk.codes.find((c) => c.code === issued.code)?.sessionId === panel.id);
 
+    // agent 通过已认证通道执行 claim；agentName 由服务端从凭据/通道推导。
+    const agentToken = mindserver.issueAgentToken(AGENT);
+    check('③-a 为 agent 签发独立凭据（不能复用面板 token）', typeof agentToken === 'string' && agentToken !== TOKEN);
+    const agentConn = connectClient(port, { mode: 'agent', token: agentToken });
+    clients.push(agentConn);
+    await once(agentConn, 'connect');
+    agentConn.emit('connect-agent-process', AGENT);
+    agentConn.emit('login-agent', AGENT);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const agentIssued = await emitAck(agentConn, 'identity-issue-code', AGENT);
+    check('③ agent 身份连接（auth.token）⇒ 被拒 panel_only（agent 不能给自己发码）',
+        agentIssued?.ok === false && agentIssued?.reason === 'panel_only', JSON.stringify(agentIssued));
+    const agentRpc = {
+        claimIdentity: (payload) => emitAck(agentConn, 'identity-claim', payload),
+        recoverIdentity: (payload) => emitAck(agentConn, 'identity-recover', payload),
+    };
+
     // ── ①-e 拿真码走 !claim，再走 resolveLevel ───────────────────────────
     const PREMIUM_UUID = '069a79f4-44e9-4726-a5be-fca90e38aaf5';   // 非离线派生 ⇒ 强绑定
     const fakeAgent = {
@@ -110,7 +127,7 @@ try {
         prompter: { profile: { permissions: { owner: 'Zeh' } } },
     };
     const claimCmd = getCommand('!claim');
-    const claimMsg = await claimCmd.perform(fakeAgent, issued.code);
+    const claimMsg = await claimCmd.perform(fakeAgent, issued.code, agentRpc);
     check('①-e !claim 用真码成功', /绑定成功/.test(String(claimMsg)), String(claimMsg).slice(0, 60));
 
     const ctx = identityContextOf(fakeAgent);
@@ -120,7 +137,7 @@ try {
     check('①-g 同名但 uuid 不同的冒名者仍 guest（t13 的保护还在）', stranger === LEVEL.OTHER, stranger);
 
     // ── ⑤ 反向：二次使用 ────────────────────────────────────────────────
-    const reuse = await claimCmd.perform(fakeAgent, issued.code);
+    const reuse = await claimCmd.perform(fakeAgent, issued.code, agentRpc);
     check('⑤ 同一个码第二次使用失败（单次使用）', /无效|没有可用/.test(String(reuse)), String(reuse).slice(0, 40));
 
     // ── ② 反向：不带 token 的连接 ───────────────────────────────────────
@@ -134,16 +151,6 @@ try {
         !!anonErr && anonErr?.data?.code === 'AUTH_REQUIRED', String(anonErr?.message ?? anonErr));
     check('②-b 被拒的连接没有连上', anon.connected === false);
 
-    // ── ③ 反向：agent 身份连接不能自己发码 ──────────────────────────────
-    const agentToken = mindserver.issueAgentToken(AGENT);
-    check('③-a 为 agent 签发独立凭据（不能复用面板 token）', typeof agentToken === 'string' && agentToken !== TOKEN);
-    const agentConn = connectClient(port, { mode: 'agent', token: agentToken });
-    clients.push(agentConn);
-    await once(agentConn, 'connect');
-    const agentIssued = await emitAck(agentConn, 'identity-issue-code', AGENT);
-    check('③ agent 身份连接（auth.token）⇒ 被拒 panel_only（agent 不能给自己发码）',
-        agentIssued?.ok === false && agentIssued?.reason === 'panel_only', JSON.stringify(agentIssued));
-
     // ── ④ 反向：过期码不生效 ────────────────────────────────────────────
     const expiredCode = store.makeCode();
     const past = Date.now() - 10 * 60_000;
@@ -151,7 +158,7 @@ try {
         code: expiredCode, agent: AGENT, sessionId: panel.id, now: past, ttlMs: 60_000,
     });
     store.writeStore(store.codesFileOf(AGENT), withExpired.store);
-    const expiredMsg = await claimCmd.perform(fakeAgent, expiredCode);
+    const expiredMsg = await claimCmd.perform(fakeAgent, expiredCode, agentRpc);
     check('④ 过期码 !claim 失败（不会因为"文件里还有"就一直有效）',
         /无效|没有可用/.test(String(expiredMsg)), String(expiredMsg).slice(0, 40));
 } finally {

@@ -30,14 +30,14 @@ import { validateNameFormat } from '../agent/connection_handler.js';
 import {
     identityFileOf, codesFileOf, readStore, writeStore, mutateStore,
     makeCode, addCode, previewStatus, revokeBinding, revokeSessionCodes,
-    bindFromCode,
+    bindFromCode, consumeCodeAtomic, recordClaim, isWeakBinding, BOUND_LEVEL,
     DEFAULT_CODE_TTL_MS,
 } from './identity_store.js';
 // 阶段 2 收尾（决策 A）：people 是权威人表；面板人表 + 恢复码 + 改挂 avatar 都在本文件落地
 import {
     peopleFileOf, readPeopleStore, previewPeople, previewRecoveries, personForAvatar,
     mutatePeople, addRecoveryCode, revokeRecoveryCodes, makeRecoveryCode,
-    retireAvatar, linkAvatar, ensurePerson, DEFAULT_RECOVERY_TTL_MS, PERSON_STATE, AVATAR_STATE,
+    retireAvatar, linkAvatar, ensurePerson, recoverAvatar, DEFAULT_RECOVERY_TTL_MS, PERSON_STATE, AVATAR_STATE,
 } from './people_store.js';
 // OPS-003（2026-11-06）：离线模式 + 监听所有网卡 ⇒ 名字可冒用为主人。启动时给出可见告警。
 import {
@@ -2034,6 +2034,10 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
             revokeBinding,
             revokeSessionCodes,
             bindFromCode,
+            consumeCodeAtomic,
+            recordClaim,
+            isWeakBinding,
+            BOUND_LEVEL,
             DEFAULT_CODE_TTL_MS,
             readPeopleStore,
             peopleFileOf,
@@ -2043,6 +2047,7 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
             mutatePeople,
             ensurePerson,
             linkAvatar,
+            recoverAvatar,
             retireAvatar,
             addRecoveryCode,
             revokeRecoveryCodes,
