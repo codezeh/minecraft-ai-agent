@@ -25,6 +25,8 @@
  * 负责的事件：`request-map`、`request-terrain`、`get-events`、`clear-events`、`get-task-state`、`get-memory`
  */
 
+import { terrain } from '../service/terrain.js';
+
 export function createMapRelayRegistrar(host) {
     const {
         CONTROL_CODE, RESPONSE_OUTBOUND_VALIDATE, ROLE_PANEL, agent_connections, parseEvent,
@@ -82,28 +84,33 @@ function registerMapRelay(socket) {
             callback({ ok: false, code: CONTROL_CODE.BAD_REQUEST, reason: checked.reason });
             return;
         }
-        const agent = agent_connections[agentName];
-        if (!agent || !agent.in_game) {
-            callback({ ok: false, reason: 'agent_not_in_game' });
-            return;
-        }
         try {
-            const terrain = await new Promise((resolve, reject) => {
-                const timer = setTimeout(() => reject(new Error('terrain timeout')), 30000);
-                agent.socket.emit('get-terrain', opts || {}, (t) => { clearTimeout(timer); resolve(t); });
-            });
-            // ★ t33：应答形状**只在开发模式/开关打开时**校验，理由见 RESPONSE_OUTBOUND_VALIDATE。
-            //   注意这里**照发不拦**：应答是 agent 产生的既有数据，拦下来等于把"面板拉不到地形"
-            //   这个旧故障换个说法（而且会让开发模式与生产行为不一致，掩盖真问题）。
-            //   校验的价值在于**有人能在发出去之前看见"契约与实现漂移了"**：
-            //   `ok:true` 但缺 `pos`/`types`/`count` 时，面板的解码器会静默画出空图。
+            const out = await terrain.requestTerrain({ agentName, opts: checked.data });
+            if (out?.kind === 'unknown_agent' || out?.kind === 'agent_offline') {
+                callback({ ok: false, reason: 'agent_not_in_game' });
+                return;
+            }
+            if (out?.kind === 'timeout') {
+                callback({ ok: false, reason: 'terrain timeout' });
+                return;
+            }
+            if (out?.kind === 'emit_error') {
+                callback({ ok: false, reason: out.detail || 'terrain emit error' });
+                return;
+            }
+            if (out?.kind !== 'ack') {
+                callback({ ok: false, reason: `terrain service returned ${out?.kind ?? 'unknown'}` });
+                return;
+            }
+            const terrainResult = out.ack;
+            // ★ t33：应答形状只在开发模式/开关打开时校验，照发不拦。
             if (RESPONSE_OUTBOUND_VALIDATE) {
-                const shape = parseEventResponse('request-terrain', terrain);
+                const shape = parseEventResponse('request-terrain', terrainResult);
                 if (!shape.ok) {
                     console.warn(`[mindserver][dev] request-terrain 应答与契约不一致（已照发，仅告警）：${shape.reason}`);
                 }
             }
-            callback(terrain);
+            callback(terrainResult);
         } catch (e) {
             callback({ ok: false, reason: String(e && e.message || e) });
         }

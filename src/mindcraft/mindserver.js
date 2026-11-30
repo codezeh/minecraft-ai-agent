@@ -103,12 +103,15 @@ import { agentControl } from '../service/agent_control.js';
 import { identity } from '../service/identity.js';
 import { federation } from '../service/federation.js';
 import { events } from '../service/events.js';
+import { terrain } from '../service/terrain.js';
 import { registerService, isRegistered } from '../service/registry.js';
 import { createLocalAgentControlImpl } from '../logic/agent_control/local.js';
 import { createLocalIdentityImpl } from '../logic/identity/local.js';
 import { bindIdentityRuntime } from '../logic/identity/runtime.js';
 import { createLocalFederationImpl } from '../logic/federation/local.js';
 import { createLocalEventsImpl } from '../logic/events/local.js';
+import { createLocalTerrainImpl } from '../logic/terrain/local.js';
+import { bindTerrainRuntime, unbindTerrainRuntime } from '../logic/terrain/runtime.js';
 import { registerChannelController } from '../controller/channel_controller.js';
 import { registerMessagingController } from '../controller/messaging_controller.js';
 import { createMapRelayRegistrar } from '../controller/relay_controller.js';
@@ -116,6 +119,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 /** 复用同一对象，允许同进程测试多次建 controls；运行中不允许换身份后端。 */
 let identityRuntimeBindings = null;
+/** terrain 只持有 agent 通道引用；同进程测试多次建 controls 时复用同一对象。 */
+let terrainRuntimeBindings = null;
 
 // ════════════════════════════════════════════════════════════════════
 // t20-C（R5-收口）：token 文件落盘后**立刻**收口 NTFS DACL
@@ -2083,6 +2088,18 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
     if (!isRegistered(events)) {
         registerService(events, createLocalEventsImpl({ sinceEvents, statsByKind }), { implName: 'events/local' });
     }
+
+    if (!isRegistered(terrain)) {
+        registerService(terrain, createLocalTerrainImpl(), { implName: 'terrain/local' });
+    }
+    if (terrain.__implName() === 'terrain/local') {
+        terrainRuntimeBindings ??= {
+            connections: agent_connections,
+            knownAgent: knownAgentName,
+            timeoutMs: 30000,
+        };
+        bindTerrainRuntime(terrainRuntimeBindings);
+    }
     const app = express();
     server = http.createServer(app);
 
@@ -2688,6 +2705,7 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
     function shutdownOnce(trigger = 'unknown') {
         if (__shuttingDown) { console.log(`[shutdown] 已在关停中，忽略重复触发（${trigger}）`); return; }
         __shuttingDown = true;
+        try { unbindTerrainRuntime(); } catch { /* 已解绑 */ }
         releaseBoardHandle();
         console.log(`[mindserver] 开始关停（触发源：${trigger}）`);
         Promise.resolve()

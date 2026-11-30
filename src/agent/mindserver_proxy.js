@@ -5,6 +5,7 @@ import convoManager from './conversation.js';
 //   方向因此是 conversation → wire ← proxy，单向无环。见 mindserver_wire.js 的注释。
 import { bindSocket, sendBotChat } from './mindserver_wire.js';
 import { botsRootOf, mapDirOf } from './library/bot_paths.js';
+import { buildTerrainView } from '../logic/terrain/agent.js';
 import { setSettings } from './settings.js';
 import { getFullState } from './library/full_state.js';
 // ★ 2026-11-17（用户决策 ②）：面板消息的发言人标识（非玩家名，玩家名只允许 [A-Za-z0-9_]）
@@ -269,62 +270,30 @@ class MindServerProxy {
         //   实测同样 36 万行：**+31MB / 340ms**（旧路径 +132MB / 414ms）。
         this.socket.on('get-terrain', async (opts, callback) => {
             if (typeof opts === 'function') { callback = opts; opts = {}; }
-            const t0 = Date.now();
             try {
-                const bot = this.agent?.bot;
-                if (!bot?.entity) { callback({ ok: false, reason: 'bot_not_spawned' }); return; }
-
                 const t3 = await import('./library/terrain3d.js');
-                const mapDir = mapDirOf(bot);
-                // ★ 真机验收发现：live 工具只设 MC_BOTS_ROOT、不建 <botsRoot>/<name>/map，
-                //   而 node:sqlite 不会建父目录 ⇒ 地形库打不开、[walkTo] 3D 扫描刷屏失败。
-                //   按本仓惯例（history 建 histories、memory_store 建自己的目录）由使用方建。
-                try { mkdirSync(mapDir, { recursive: true }); } catch { /* 建不了就让下面按"读不到"处理 */ }
-                const p = bot.entity.position;
-                const mode = opts?.mode === 'full' ? 'full' : 'around';
-                const lod = Math.min(Math.max(Number(opts?.lod) || 1, 1), 8);
-                const radius = Math.min(Math.max(Number(opts?.radius) || 48, 8), 256);
-
-                let box;
-                if (mode === 'full') {
-                    // 全库：范围给足即可 —— SQL 聚合会算回**真实** bbox，
-                    // 行数另有硬上限（SURF_GRID_MAX_ROWS），不会再把全表塞进内存。
-                    box = { x0: -30000, z0: -30000, x1: 30000, z1: 30000 };
-                } else {
-                    const cx = Math.floor(p.x), cz = Math.floor(p.z);
-                    box = { x0: cx - radius, x1: cx + radius, z0: cz - radius, z1: cz + radius };
-                }
-
-                const grid = await t3.surfGrid(mapDir, { ...box, lod });
-                if (!grid.ok) { callback({ ok: false, reason: grid.reason }); return; }
-
-                // 失败点：只取落在本次 bbox 里的，最多 3000 个。
-                // ★ R11 PERF-05：原来是 `readFails(dir, { ttlMs: Infinity })` —— 每次刷新地图
-                //   都把**整张 fail 表**读进内存拼 Map 再扫到 3000 条为止（O(全表)）。
-                //   现在 TTL/bbox/LIMIT 全交给 SQL，TTL 也是有限值（30 分钟）。
-                let fails = [];
-                try {
-                    fails = t3.readFailsInBox(mapDir, {
-                        x0: grid.bbox.x0, x1: grid.bbox.x1, z0: grid.bbox.z0, z1: grid.bbox.z1,
-                        ttlMs: FAIL_PANEL_TTL_MS, limit: 3000,
-                    }) || [];
-                } catch (_) { /* 失败点拿不到不影响主功能 */ }
-
-                const b = grid.bbox;
+                const view = await buildTerrainView({ bot: this.agent?.bot, opts }, {
+                    mapDirOf,
+                    mkdirSync,
+                    surfGrid: t3.surfGrid,
+                    readFailsInBox: t3.readFailsInBox,
+                    failPanelTtlMs: FAIL_PANEL_TTL_MS,
+                    now: Date.now,
+                });
+                if (!view.ok) { callback({ ok: false, reason: view.reason }); return; }
                 callback({
                     ok: true,
-                    mode,
-                    lod: grid.lod,
-                    // 行数超硬上限时自动抬了 LOD：如实告诉面板，别让它以为拿到的是原分辨率
-                    lodEscalated: grid.lodEscalated,
-                    bbox: b,
-                    origin: grid.origin,
-                    dtype: grid.dtype,
-                    count: grid.count,
-                    pos: Buffer.from(grid.pos.buffer, grid.pos.byteOffset, grid.pos.byteLength).toString('base64'),
-                    types: Buffer.from(grid.types.buffer, grid.types.byteOffset, grid.types.byteLength).toString('base64'),
-                    fails,
-                    ms: Date.now() - t0,
+                    mode: view.mode,
+                    lod: view.lod,
+                    lodEscalated: view.lodEscalated,
+                    bbox: view.bbox,
+                    origin: view.origin,
+                    dtype: view.dtype,
+                    count: view.count,
+                    pos: Buffer.from(view.pos.buffer, view.pos.byteOffset, view.pos.byteLength).toString('base64'),
+                    types: Buffer.from(view.types.buffer, view.types.byteOffset, view.types.byteLength).toString('base64'),
+                    fails: view.fails,
+                    ms: view.ms,
                 });
             } catch (error) {
                 callback({ ok: false, reason: String(error && error.message || error) });

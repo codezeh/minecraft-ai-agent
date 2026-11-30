@@ -524,7 +524,7 @@ export function plan3D(baseDir, from, to, opts = {}) {
                     // 但如果那是唯一通路，她仍然会走（而不是报 NO_PATH 卡死）。
                     if (t === T.SUBMERGED) c += 40;
                     // 失败记忆：走过走不通的格子加价（不封死，留一次机会）
-                    const fh = fails.get(k);
+                    const fh = fails.get(`${cur.x + dx},${ny},${cur.z + dz}`);
                     if (fh) c *= (1 + Math.min(fh, 5));
                     // ★★ 2026-11-03（05 §656-663，补 M6 漏项）：**落点是水面的一律产 `swim`**。
                     //
