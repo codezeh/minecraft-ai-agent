@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { closeDb3d, colKey, decodeColKey } from '../src/dao/terrain.js';
+import { closeDb3d, colKey, decodeColKey } from '../src/agent/library/terrain3d.js';
 import { scanSphere, T, scanOutcome } from '../src/logic/terrain/scan.js';
-import { columnSurfaces, surfGrid, stats3d } from '../src/logic/terrain/read.js';
+import { columnSurfaces, columnSurfacesCached, surfGrid, stats3d } from '../src/logic/terrain/read.js';
 import { readFails, readFailsInBox, recordFail, pruneFails } from '../src/logic/terrain/fail.js';
 
 let pass = 0, fail = 0;
@@ -41,6 +41,26 @@ try {
         assert.equal(decodeColKey(colKey(7, -9)).x, 7);
         assert.equal(decodeColKey(colKey(7, -9)).z, -9);
         assert.equal(T.SOLID, 0);
+    });
+    await run('compat close clears column and fail caches before reopening the same path', async () => {
+        const cacheDir = mkdtempSync(join(tmpdir(), 'terrain-close-'));
+        try {
+            const bot = { blockAt: (p) => (Math.floor(p.y) === 0 ? { name: 'stone' } : { name: 'air' }) };
+            scanSphere(bot, cacheDir, { x: 0, y: 1, z: 0 }, 2);
+            assert.equal(columnSurfacesCached(cacheDir, 0, 0).length > 0, true);
+
+            recordFail(cacheDir, 1, 64, 2, { now: Date.now() });
+            assert.equal(readFails(cacheDir, { ttlMs: 10 * 60 * 1000 }).size, 1);
+
+            closeDb3d(cacheDir);
+            rmSync(join(cacheDir, 'terrain3d.db'), { force: true });
+
+            assert.deepEqual(columnSurfacesCached(cacheDir, 0, 0), []);
+            assert.equal(readFails(cacheDir, { ttlMs: 10 * 60 * 1000 }).size, 0);
+        } finally {
+            closeDb3d(cacheDir);
+            rmSync(cacheDir, { recursive: true, force: true });
+        }
     });
 } finally {
     closeDb3d(dir);

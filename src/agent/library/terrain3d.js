@@ -13,13 +13,20 @@
 
 import { CODES } from './contract.js';
 import { TERRAIN_SCAN_FAILED } from '../../logic/terrain/scan.js';
+import { closeTerrain } from '../../logic/terrain/lifecycle.js';
 
 if (!CODES.includes(TERRAIN_SCAN_FAILED)) CODES.push(TERRAIN_SCAN_FAILED);
 
 export {
     Y_MIN, Y_MAX, colKey, decodeColKey,
-    openDb3d, dbFor, closeDb3d,
+    openDb3d, dbFor,
 } from '../../dao/terrain.js';
+
+export function closeDb3d(baseDir) {
+    closeTerrain(baseDir);
+}
+
+export { closeTerrain };
 
 export {
     T, SCAN_MAX_RADIUS, SCAN_BATCH_COLUMNS, SCAN_REFRESH_ROUNDS,

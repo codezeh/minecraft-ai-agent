@@ -1,5 +1,5 @@
 /** 纯导航代价模型（与旧 path_3d 保持同值）。 */
-export const C3 = Object.freeze({
+export const C3 = {
     flat: 1,
     up1: 2.5,
     up2: 8.5,
@@ -11,7 +11,7 @@ export const C3 = Object.freeze({
     climbPer: 1.5,
     placePer: 3,
     forbidden: Infinity,
-});
+};
 
 export function stepCost(dy) {
     if (dy === 0) return C3.flat;
