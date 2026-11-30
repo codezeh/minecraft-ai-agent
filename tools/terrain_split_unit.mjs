@@ -42,7 +42,7 @@ try {
         assert.equal(decodeColKey(colKey(7, -9)).z, -9);
         assert.equal(T.SOLID, 0);
     });
-    await run('compat close clears column and fail caches before reopening the same path', async () => {
+    await run('compat close clears column and fail caches before reopening the same path', () => {
         const cacheDir = mkdtempSync(join(tmpdir(), 'terrain-close-'));
         try {
             const bot = { blockAt: (p) => (Math.floor(p.y) === 0 ? { name: 'stone' } : { name: 'air' }) };
