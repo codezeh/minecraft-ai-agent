@@ -126,7 +126,7 @@ git push origin HEAD:codex/p1-board-contract-panel
 - Modify: `src/agent/library/board_store.js`
 - Test: `tools/board_mapper_unit.mjs`
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 断言 `mapBoardRow()` 对以下输入与旧 `rowToJob()` 输出逐字段一致：
 
@@ -142,17 +142,17 @@ const row = {
 };
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 Run: `node tools/board_mapper_unit.mjs`
 
 Expected: `mapBoardRow is not defined`。
 
-- [ ] **Step 3: 实现 mapper**
+- [x] **Step 3: 实现 mapper**
 
 把 `rowToJob`、`safeParse`、`mergeProgress` 的纯数据部分迁入 `mapper.js`；`board_store.js` 暂时 re-export 同一函数，保证旧调用不变。
 
-- [ ] **Step 4: 运行测试**
+- [x] **Step 4: 运行测试**
 
 Run: `node tools/board_mapper_unit.mjs`
 
@@ -165,7 +165,7 @@ Expected: PASS。
 - Modify: `src/mindcraft/mindserver.js`
 - Test: `tools/board_runtime_unit.mjs`
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 断言：
 
@@ -175,7 +175,7 @@ Expected: PASS。
 - 重复绑定不同对象抛错
 - `unbindBoardHandle()` 后又变成未就绪
 
-- [ ] **Step 2: 在 `mindserver.js` 打开 board 后绑定**
+- [x] **Step 2: 在 `mindserver.js` 打开 board 后绑定**
 
 ```js
 const boardHandle = openBoard(boardDir);
@@ -184,7 +184,7 @@ bindBoardHandle(boardHandle);
 
 进程退出前调用 `unbindBoardHandle()`。
 
-- [ ] **Step 3: 运行测试**
+- [x] **Step 3: 运行测试**
 
 Run: `node tools/board_runtime_unit.mjs`
 
@@ -196,7 +196,7 @@ Expected: PASS。
 - Modify: `src/dao/board.js`
 - Test: `tools/board_dao_query_unit.mjs`
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 覆盖：
 
@@ -209,11 +209,11 @@ Expected: PASS。
 - `limit` 有界
 - `countJobsByState()` 返回所有 9 个状态的 0 值
 
-- [ ] **Step 2: 在 DAO 实现参数化查询**
+- [x] **Step 2: 在 DAO 实现参数化查询**
 
 新增 `queryJobRows(handle, query)` 和真实 `countJobsByState(handle)`；禁止逻辑层拼 SQL。
 
-- [ ] **Step 3: 运行测试**
+- [x] **Step 3: 运行测试**
 
 Run: `node tools/board_dao_query_unit.mjs`
 
@@ -227,7 +227,7 @@ Expected: PASS。
 - Modify: `src/model/dto/board_dto.js`
 - Test: `tools/board_service_unit.mjs`
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 使用临时 SQLite board，验证：
 
@@ -237,7 +237,7 @@ Expected: PASS。
 - `setState({id,state:'cancelled'})` 返回更新后的 job
 - `countJobs()` 含所有状态 0 值
 
-- [ ] **Step 2: 定义 service 方法清单**
+- [x] **Step 2: 定义 service 方法清单**
 
 ```js
 export const BOARD_METHODS = Object.freeze([
@@ -245,11 +245,11 @@ export const BOARD_METHODS = Object.freeze([
 ]);
 ```
 
-- [ ] **Step 3: 实现 local service**
+- [x] **Step 3: 实现 local service**
 
 `logic/board/local.js` 使用 `runtime.getBoardHandle()`、`dao.queryJobRows()`、`mapper.mapBoardRow()` 和现有状态机纯函数；不得 import `agent/library/**`。
 
-- [ ] **Step 4: 运行测试**
+- [x] **Step 4: 运行测试**
 
 Run: `node tools/board_service_unit.mjs`
 
@@ -261,7 +261,7 @@ Expected: PASS。
 - Modify: `src/controller/board_controller.js`
 - Test: `tools/board_controller_unit.mjs`
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 验证：
 
@@ -270,11 +270,11 @@ Expected: PASS。
 - service 抛错映射为 `INTERNAL`
 - 成功/失败 union 形状符合 `api/board.js`
 
-- [ ] **Step 2: 实现 handleListJobs / handleGetJob / handleSetState**
+- [x] **Step 2: 实现 handleListJobs / handleGetJob / handleSetState**
 
 controller 不直接访问 SQLite，不 import logic/dao。
 
-- [ ] **Step 3: 运行测试**
+- [x] **Step 3: 运行测试**
 
 Run: `node tools/board_controller_unit.mjs`
 
@@ -287,7 +287,7 @@ Expected: PASS。
 - Test: `tools/board_cmd_unit.mjs`
 - Test: `tools/board_contract_unit.mjs`
 
-- [ ] **Step 1: 先写接线断言**
+- [x] **Step 1: 先写接线断言**
 
 断言 `board_server.js` 的三个 handler 都调用 controller：
 
@@ -297,7 +297,7 @@ handleGetJob
 handleSetState
 ```
 
-- [ ] **Step 2: 保留协议适配，删除重复业务**
+- [x] **Step 2: 保留协议适配，删除重复业务**
 
 handler 只做：
 
@@ -306,7 +306,7 @@ handler 只做：
 - `ack(cb, result)`
 - 副作用的 `changed()` 保持在协议边界
 
-- [ ] **Step 3: 跑全链路 board 测试**
+- [x] **Step 3: 跑全链路 board 测试**
 
 Run:
 
@@ -325,10 +325,10 @@ Expected: 全绿。
 - Modify: `src/agent/library/board_server.js`
 - Docs: `docs/arch/p0-contract.md`
 
-- [ ] **Step 1: 删除已被 service/controller 取代的重复函数**
-- [ ] **Step 2: 只保留兼容 façade，不允许双写**
-- [ ] **Step 3: 更新契约文档**
-- [ ] **Step 4: 执行完整门禁**
+- [x] **Step 1: 删除已被 service/controller 取代的重复函数**
+- [x] **Step 2: 只保留兼容 façade，不允许双写**
+- [x] **Step 3: 更新契约文档**
+- [x] **Step 4: 执行完整门禁**
 
 Run:
 
@@ -339,6 +339,19 @@ node scripts/compat-lock.mjs --verify
 ```
 
 Expected: 三者全绿。
+
+
+### Task W1.8: 追加收口 board:add
+
+**Files:**
+- Create: `src/logic/board/add.js`
+- Modify: `src/api/board.js`, `src/api/index.js`, `src/controller/board_controller.js`, `src/service/board.js`, `src/logic/board/local.js`, `src/logic/board/remote.js`, `src/agent/library/board_server.js`, `src/agent/library/board_store.js`
+- Test: `tools/board_add_route_unit.mjs`, `tools/board_add_guard_unit.mjs`, `tools/board_contract_unit.mjs`, `tools/board_controller_unit.mjs`, `tools/board_service_unit.mjs`
+
+- [x] `board:add` 经 `controller → service → logic/board/add.js → dao` 落库
+- [x] adapter 保留技能/参数校验、身份、限流与未终结单上限
+- [x] 契约、生成类型、spy-service 接线测试与真实全链路测试补齐
+- [x] 全量 `scripts/test-all.ps1` 通过
 
 ---
 
