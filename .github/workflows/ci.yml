@@ -60,7 +60,13 @@ jobs:
       - name: Install mindcraft dependencies
         working-directory: mindcraft
         shell: pwsh
-        run: npm ci
+        run: |
+          # CI only runs offline tests. Native viewer dependencies (gl/canvas)
+          # have no Windows Node 24 prebuild; skip their install scripts and
+          # apply the patches that the gates actually verify.
+          npm ci --ignore-scripts
+          npx --no-install patch-package
+          node tools/verify_patches.mjs
 
       - name: Install web dependencies
         working-directory: web
