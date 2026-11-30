@@ -53,6 +53,7 @@ import { execFile } from 'child_process';
 // 板放 agent 里别的 bot 看不见；放这里就只有一个写者，省掉多进程锁）。
 import { openBoard } from '../agent/library/board_store.js';
 import { attachBoardServer } from '../agent/library/board_server.js';
+import { bindBoardHandle, getBoardHandle, unbindBoardHandle } from '../logic/board/runtime.js';
 // ★ t4（2026-11-20）：「有副作用的快捷指令」的作业状态。服务端只在**接单**时判一次
 //   （要在 ack 里带回 jobId），作业的真相留在执行它的 agent 子进程里 ——
 //   所以这里只 import 协议叶子（纯函数/常量），**不**持有作业登记处。
@@ -2267,7 +2268,22 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
     // 失败**绝不许**阻止 mindserver 启动：板是可选能力，没有它 agent 照样能聊天/走/挖。
     // 所以整块 try 住，出错就把 board 留成 null，`board:*` 事件自然没人应答
     // （client 侧会收到 ack 超时 → TIMEOUT → agent 保持 board=null 走降级）。
+    // `boardHandle` 是 openBoard() 返回的数据句柄；`boardServerHandle` 是事件适配器的 stop 句柄。
     let boardHandle = null;
+    let boardServerHandle = null;
+
+    const releaseBoardHandle = () => {
+        if (boardHandle === null) return;
+        try {
+            if (getBoardHandle() === boardHandle) unbindBoardHandle();
+        } catch {
+            // 已由其它关停路径解绑；这里只清本实例的引用，不碰别的实例。
+        }
+        boardHandle = null;
+    };
+    server.once('close', releaseBoardHandle);
+    process.once('exit', releaseBoardHandle);
+
     try {
         // ★ R6 #1：板库目录必须**显式点名**。openBoard() 的默认值曾是 bots/_board（生产库），
         //   于是任何无参调用（含 tools/*_live.mjs 的 DELETE FROM jobs）都会直接清线上任务与预占。
@@ -2275,13 +2291,15 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
         //   ★ 阶段 3（ADR D6）：目录改由**存档维度**给出 —— `_worlds/<world_id>/_board`，
         //     旧 `bots/_board/board.sqlite` 在这里**幂等**迁移过来（先备份 + 旧位置留 MIGRATED-TO.txt）。
         const board = openBoard(prepareBoardDirForCurrentWorld());
+        bindBoardHandle(board);
+        boardHandle = board;
         if (board.rebuilt) {
             console.log(`[任务板] 库损坏已重建空库${board.backup ? `（坏文件留在 ${board.backup}）` : ''}`);
         }
         // 注册表与参数校验器从 agent 侧借（**同一份**真相：服务端校验和 !do 用的是同一个解析器）
         const reg = compositeRegistry;
         const registry = new Map((reg.SKILL_NAMES ?? []).map((n) => [n, reg.getSkill(n)?.manifest ?? {}]));
-        boardHandle = attachBoardServer({
+        boardServerHandle = attachBoardServer({
             io,
             db: board.db,
             // 队伍/账本属于哪一档，**只看库落在哪**：worldIdOfBoardDb 是唯一反解入口（解析不出就抛）
@@ -2300,6 +2318,7 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
         });
         console.log(`[任务板] 已启用（${registry.size} 个技能可派单，库 ${board.path}）`);
     } catch (e) {
+        releaseBoardHandle();
         // ★★★ T30 第3条：这里**必须说清"库文件还在"**。
         //   以前 `openBoard` 把任何异常都当库损坏 → 改名/删除后建空库，日志只写
         //   "库损坏已重建空库"；于是"另一个进程持锁 10 秒"这种**可恢复**的问题
@@ -2656,6 +2675,7 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
     function shutdownOnce(trigger = 'unknown') {
         if (__shuttingDown) { console.log(`[shutdown] 已在关停中，忽略重复触发（${trigger}）`); return; }
         __shuttingDown = true;
+        releaseBoardHandle();
         console.log(`[mindserver] 开始关停（触发源：${trigger}）`);
         Promise.resolve()
             .then(() => mindcraft.shutdownAndWait?.({ graceMs: 5000, killGraceMs: 3000, exitAfter: true }))

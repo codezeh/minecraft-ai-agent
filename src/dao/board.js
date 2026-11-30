@@ -28,12 +28,11 @@
  * ══ 未迁移的部分（**故意的**，见 docs/audit-r11/fix-probe-rest.md）══
  * · 跨表事务：`reserve` / `mergeSharedChest` / `createTeam` / `joinTeam` / `leaveTeam` /
  *   `addTeamChest` 的事务壳仍在 `board_store`；本文件只提供事务里的**单条语句**。
- * · 行 → 对象映射（`rowToJob` / `sharedRowToObj` / `teamRowToObj`）与 JSON 解析：属于 DTO 口径，
- *   仍在 `board_store`（下一步 P3 再往 `model/dto` 收，别在这里解析 JSON）。
+ * · 行 → 对象映射：纯 jobs 行映射已收口到 `logic/board/mapper.js`；
+ *   shared/team 行映射仍由 `board_store` 负责。DAO 只返回原始行，不在这里解析 JSON。
  * · `terrain3d.js` 的 SQL：属于地形模块，本单**不碰**（任务书明令）。
  */
 import { BOARD_JOB_COLUMNS, BOARD_DEFAULT_MAX_ATTEMPTS } from '../model/entity/board_job.js';
-import { NotImplementedError } from '../model/errors.js';
 
 /**
  * `jobs` 表可安全拼进 SQL 的列清单（来自 model/entity，**不是**这里手写的字面量）。
@@ -800,46 +799,80 @@ export const STATE_GUARD = ' AND state=?';
 // ═══════════════════════════════════════════════════════════════════════════
 // 八、P1 骨架留下的对外签名（`dao/index.js` 的出口）
 //
-// ★ 这两个是 P1（t32）骨架期定的**签名契约**，一直没人接。P2 落地时：
-//   · `findJobs` 现在**真实现**了（复用上面 `selectJobRows`，不新增 SQL）；
-//   · `countJobsByState` 仍抛 NotImplemented —— 它要一条 **新的** `GROUP BY` 语句，
-//     不属于"搬家"范围（本单的纪律是 SQL 文本零变化），留给 P3 连同 DTO 一起收。
+// ★ P1 骨架签名在 W1 收口：
+//   · `queryJobRows` 是统一查询入口，`findJobs` 保留兼容并转调；
+//   · `countJobsByState` 用真实 GROUP BY 返回原始计数，补 0 由 logic 负责。
 // ═══════════════════════════════════════════════════════════════════════════
 
+const JOB_QUERY_LIMIT_DEFAULT = 200;
+const JOB_QUERY_LIMIT_MAX = 500;
+
+/** 与 board_store.normalizeListLimit 同口径：非法/过小回默认，过大夹到 500。 */
+function normalizeJobQueryLimit(raw) {
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return JOB_QUERY_LIMIT_DEFAULT;
+    const int = Math.trunc(n);
+    if (int < 1) return JOB_QUERY_LIMIT_DEFAULT;
+    return Math.min(int, JOB_QUERY_LIMIT_MAX);
+}
+
 /**
- * 按条件取任务行（P1 契约签名：`handle` 是 `{db}`）。
+ * 按过滤条件取任务行（P1 契约签名；所有调用方值都只走绑定参数）。
  *
  * @param {{db: object}} handle
- * @param {{state?: string, assignee?: string, limit?: number}} query
- * @returns {Array<object>} 原始行（列见 `JOB_COLUMNS`；JSON 列仍是库内 TEXT）
+ * @param {{
+ *   states?: string[], assignee?: string, claimableFor?: string,
+ *   skill?: string, openOnly?: boolean, limit?: number
+ * }} query
+ * @returns {Array<object>} 原始行（JSON 列仍是库内 TEXT）
  */
-export function findJobs(handle, query = {}) {
+export function queryJobRows(handle, query = {}) {
     const db = handle?.db;
     const where = [];
     const params = [];
-    if (query.state) { where.push('state = ?'); params.push(query.state); }
+
+    const states = Array.isArray(query.states) ? query.states : [];
+    if (states.length) {
+        where.push(`state IN (${states.map(() => '?').join(',')})`);
+        params.push(...states);
+    }
     if (query.assignee) { where.push('assignee = ?'); params.push(query.assignee); }
-    const limit = Number.isFinite(Number(query.limit)) && Number(query.limit) > 0 ? Math.trunc(Number(query.limit)) : 200;
-    return selectJobRows(db, { where, params, limit });
+    if (query.claimableFor) {
+        where.push('(assignee IS NULL OR assignee = ?)');
+        params.push(query.claimableFor);
+    }
+    if (query.skill) { where.push('skill = ?'); params.push(query.skill); }
+    if (query.openOnly) where.push("state NOT IN ('done','failed','cancelled')");
+
+    return selectJobRows(db, { where, params, limit: normalizeJobQueryLimit(query.limit) });
+}
+
+/**
+ * 兼容旧签名：`state` 是单状态快捷入口，其余过滤复用 queryJobRows。
+ *
+ * @param {{db: object}} handle
+ * @param {{state?: string, states?: string[], assignee?: string, limit?: number}} query
+ * @returns {Array<object>} 原始行
+ */
+export function findJobs(handle, query = {}) {
+    const states = query.state ? [query.state] : query.states;
+    return queryJobRows(handle, { ...query, states });
 }
 
 /**
  * 按 state 分组计数（P1 契约签名）。
  *
- * ★ 返回**包含 0 的状态**是 logic 的责任（契约要求所有已知状态都在）——
- *   若在这里补 0，就等于把"已知状态清单"这个业务知识偷偷搬进了 SQL 层。
+ * 返回库里真实存在的 state 计数；已知状态的 0 值补齐属于 logic 的业务知识，
+ * 不在 DAO 里写第二份状态清单。
  *
  * @param {{db: object}} handle
  * @returns {Record<string, number>}
- * @throws {NotImplementedError} 需要一条新的 `GROUP BY` 语句（P3）
  */
 export function countJobsByState(handle) {
-    throw new NotImplementedError(
-        'dao.countJobsByState',
-        '需要一条新的 SELECT state, COUNT(*) ... GROUP BY state（本单 P2 只搬现役语句，'
-        + '不新增 SQL）。现状：按单状态计数可用 countJobsByStateRow(db, state) 逐状态取。'
-        + `句柄：${handle && handle.db ? '已给' : '未给'}`,
-    );
+    const rows = handle?.db.prepare(
+        'SELECT state, COUNT(*) AS n FROM jobs GROUP BY state',
+    ).all();
+    return Object.fromEntries(rows.map((row) => [row.state, Number(row.n)]));
 }
 
 export default {
@@ -873,5 +906,5 @@ export default {
     selectTeamMemberSeat, updateTeamMemberRole, deleteTeamChestsOfTeam, deleteTeamRow,
     selectTeamsByWorld, countTeamChestsRow, selectTeamChestDup, insertTeamChestRow, selectTeamChests,
     // 片段 / 契约
-    attemptGuard, LEASE_OWNER_GUARD, STATE_GUARD, findJobs, countJobsByState,
+    attemptGuard, LEASE_OWNER_GUARD, STATE_GUARD, queryJobRows, findJobs, countJobsByState,
 };

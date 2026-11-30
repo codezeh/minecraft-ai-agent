@@ -197,10 +197,12 @@ const statesOf = (db, ids) => ids.map((id) => getJob(db, id)?.state);
         //   变异体在临时目录里，相对路径解析不到 → 同样改写成**绝对 file:// URL**
         //   （指向**真实**的 dao 文件：变异只针对 board_store 的判据，不该连带改 dao）。
         const daoUrl = pathToFileURL(join(process.cwd(), 'src', 'dao', 'board.js')).href;
+        const mapperUrl = pathToFileURL(join(process.cwd(), 'src', 'logic', 'board', 'mapper.js')).href;
         writeFileSync(f, src
             .replace(/from '\.\/bot_paths\.js'/g, `from '${libDir}/bot_paths.js'`)
             .replace(/from '\.\/board_claims\.js'/g, `from '${libDir}/board_claims.js'`)
-            .replace(/from '\.\.\/\.\.\/dao\/board\.js'/g, `from '${daoUrl}'`), 'utf8');
+            .replace(/from '\.\.\/\.\.\/dao\/board\.js'/g, `from '${daoUrl}'`)
+            .replace(/from '\.\.\/\.\.\/logic\/board\/mapper\.js'/g, `from '${mapperUrl}'`), 'utf8');
         // ★ 动态 import 的相对路径是**相对本模块文件**（tools/），不是 cwd →
         //   必须用 `pathToFileURL` 转绝对 URL，否则会去找 tools/tmp/...
         return { spec: pathToFileURL(f).href, dbDir: join(d, 'db') };

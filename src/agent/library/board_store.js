@@ -36,6 +36,9 @@ import { claimsConflict, normalizeClaimKeys, parseClaimKey, attemptSeqOfJob } fr
 //   纪律：SQL 文本零变化 —— 搬迁前后用 `node tools/board_dao_parity.mjs --sql-trace`
 //   抓"实际执行的 SQL 集合"逐条比对（迁移前 sha256 见 docs/audit-r11/fix-probe-rest.md）。
 import * as boardDao from '../../dao/board.js';
+// 纯行映射已收口到 logic/board/mapper.js；旧导出名保持不变。
+import { JSON_COLS, mapBoardRow as rowToJob } from '../../logic/board/mapper.js';
+export { rowToJob };
 
 /** 任务单状态（06 §4 原表，别自造）。 */
 export const JOB_STATE = Object.freeze({
@@ -498,34 +501,6 @@ export function openBoard(dir, opts = {}) {
 // ───────────────────────────────────────────────────────────────────────────
 // 行 ↔ 对象
 // ───────────────────────────────────────────────────────────────────────────
-
-const JSON_COLS = new Set(['args', 'requires', 'claims', 'progress', 'checkpoint', 'result', 'dependsOn', 'interrupted']);
-
-/** DB 行 → 任务单对象（字段名与 06 §4 一致）。 */
-export function rowToJob(row) {
-    if (!row) return null;
-    const job = {};
-    for (const [k, v] of Object.entries(row)) {
-        if (JSON_COLS.has(k)) {
-            job[k] = v == null ? null : safeParse(v);
-        } else if (k === 'repeat_ms') {
-            job.repeat = v == null ? null : { everyMs: v };
-        } else if (k === 'lease_owner' || k === 'lease_until') {
-            // 合并成 06 §4 的 lease:{owner,until}
-            job.lease = job.lease ?? { owner: null, until: null };
-            if (k === 'lease_owner') job.lease.owner = v ?? null;
-            else job.lease.until = v ?? null;
-        } else {
-            job[k] = v;
-        }
-    }
-    if (!job.lease) job.lease = { owner: null, until: null };
-    return job;
-}
-
-function safeParse(s) {
-    try { return JSON.parse(s); } catch { return null; }
-}
 
 const j = (v) => (v == null ? null : JSON.stringify(v));
 

@@ -8,4 +8,4 @@
 
 // P2 起 board DAO 的实体在 `./board.js`（`board_dao.js` 只是同一份的兼容 re-export）。
 // P3 收口时把这一行直接改成 `./board.js` 并删掉兼容文件。
-export { findJobs, countJobsByState, JOB_COLUMNS } from './board_dao.js';
+export { queryJobRows, findJobs, countJobsByState, JOB_COLUMNS } from './board_dao.js';
