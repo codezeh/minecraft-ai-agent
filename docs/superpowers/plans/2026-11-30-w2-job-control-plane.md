@@ -559,11 +559,11 @@ git -C mindcraft commit -m "refactor(agent): route lifecycle controls through se
 - Generated: `mindcraft/web-dist/**`
 - Modify: `compat.lock.json`
 
-- [ ] **Step 1: Update architecture facts**
+- [x] **Step 1: Update architecture facts**
 
 Record that `panel_job_server.js` is now a thin attach wrapper, `job:*` contracts are registered, `agent_control` is registered in the composition root, and `create-agent/stop-all-agents` remain outside this wave.
 
-- [ ] **Step 2: Run the W2A/W2B focused suite**
+- [x] **Step 2: Run the W2A/W2B focused suite**
 
 ```powershell
 node tools/unit_all.mjs panel_job
@@ -573,7 +573,7 @@ node tools/unit_all.mjs job
 
 Expected: all PASS.
 
-- [ ] **Step 3: Rebuild artifacts and lock the two repositories**
+- [x] **Step 3: Rebuild artifacts and lock the two repositories**
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -SkipDocker
@@ -587,7 +587,7 @@ node scripts/compat-lock.mjs --stamp
 
 Commit `compat.lock.json` only after the child web-dist commit is clean.
 
-- [ ] **Step 4: Run the full gates**
+- [x] **Step 4: Run the full gates**
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-all.ps1
@@ -597,7 +597,7 @@ node scripts/compat-lock.mjs --verify
 
 Expected: all PASS. If `test-all` exposes fixture isolation failures after the runtime binding changes, fix the fixture’s `unbindBoardHandle`/service reset rather than weakening the binding guard.
 
-- [ ] **Step 5: Update the parent migration plan**
+- [x] **Step 5: Update the parent migration plan**
 
 Mark only W2A/W2B tasks complete. Do not mark W3-W8 complete. Commit:
 
