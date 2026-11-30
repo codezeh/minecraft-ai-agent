@@ -25,3 +25,7 @@ patches/* -text
 *.woff binary
 *.woff2 binary
 *.ttf binary
+
+# 源码/测试按 LF 存检出：compat.lock 的协议快照按字节计算 sha256。
+*.js text eol=lf
+*.mjs text eol=lf
