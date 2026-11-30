@@ -1,28 +1,28 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-11-30T07:21:38Z",
+  "verifiedAt": "2026-11-30T07:58:43Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "367862b97d52e04955f07b49e89277302c1017b9",
-    "short": "367862b",
+    "commit": "eea3767c5fba6fa477bd6df18e7e2b2437808101",
+    "short": "eea3767",
     "branch": "codex/p1-board-contract",
-    "subject": "chore(compat): stamp CI-stable test fixtures",
+    "subject": "docs(arch): record board contract migration status",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
     "untrackedCount": 0,
     "untrackedSample": [],
-    "uiSourceHash": "sha256:4f0d4ca9ecafa3f13838bdab2398544132609f67fb34b990d074dc5db9d92a51",
+    "uiSourceHash": "sha256:78dd7654957056173b3e5bdbae7b09f333b5b661074c18b0a0987302c5b598f4",
     "uiSourceFiles": 50
   },
   "mindcraft": {
-    "commit": "def31ef14f4d122610216ae6092cf305dddac627",
-    "short": "def31ef",
+    "commit": "eab1c66749aa5e933d7d4d352b602bae857bbd45",
+    "short": "eab1c66",
     "branch": "codex/p1-board-contract",
-    "subject": "test(ci): remove local-machine prerequisites",
+    "subject": "fix(board): reject mixed runtime handles and keep ack parity",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -80,7 +80,7 @@
     "sources": [
       {
         "path": "mindcraft/src/agent/library/board_server.js",
-        "sha256": "ca2d488b8ccb95a81abedb5ba43b403ce91dec7825f0d890c4f9d632e7e58e82"
+        "sha256": "ac884aaa89f70772461c885e033e3bfedc244c2826c370afd5b1cdca7c07c93d"
       },
       {
         "path": "mindcraft/src/agent/library/panel_job_server.js",
@@ -192,7 +192,7 @@
       },
       {
         "path": "web/src/stores/board.ts",
-        "sha256": "e7760ec552184c547e7ab6d99c62c3189435c6b17d34e48f2bb0816b2f543c42"
+        "sha256": "d1c5557cff2b5cfd6a70e53cd88ee188cc30c8312bf6e4d9cd149ba1c4c828bc"
       },
       {
         "path": "web/src/stores/clock.ts",
@@ -278,7 +278,7 @@
           "web/src/stores/board.ts:348",
           "web/src/stores/board.ts:351"
         ],
-        "serverHandler": "mindcraft/src/agent/library/board_server.js:681",
+        "serverHandler": "mindcraft/src/agent/library/board_server.js:701",
         "serverHandlerCount": 1
       },
       {
@@ -287,7 +287,7 @@
         "uiSites": [
           "web/src/stores/board.ts:161"
         ],
-        "serverHandler": "mindcraft/src/agent/library/board_server.js:842",
+        "serverHandler": "mindcraft/src/agent/library/board_server.js:862",
         "serverHandlerCount": 1
       },
       {
