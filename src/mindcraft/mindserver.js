@@ -2340,6 +2340,7 @@ export function createMindServer(host_public = false, port = 8080, mindcraft = N
             ROLE_PANEL,
             takeToken,
             isAgentIdentity,
+            agentNameOfSocket,
             // ★ 控制面错误码的**唯一真源**：本文件的 CONTROL_CODE。面板作业的 ack 用它，
             //   不另造一份码值（`tools/preflight.mjs` 的错误码审计就是在拦"第二套码表"）。
             CONTROL_CODE,

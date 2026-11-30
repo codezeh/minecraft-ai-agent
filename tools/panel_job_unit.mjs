@@ -599,12 +599,13 @@ const quiet = (fn) => async () => {
 // ══════════════════════════════════════════════════════════════════════════
 {
     /** 假 socket：记下注册的 handler，`emit` 会**派发给自己注册的 handler**（等同真 socket 的方向） */
-    const makeSocket = (role) => {
+    const makeSocket = (role, agentName = null) => {
         const handlers = new Map();
         const emitted = [];
         return {
             socket: {
                 role,
+                agentName,
                 id: `sock-${role}`,
                 handshake: { address: '127.0.0.1' },
                 on: (ev, fn) => handlers.set(ev, fn),
@@ -620,7 +621,7 @@ const quiet = (fn) => async () => {
     };
 
     const panel = makeSocket('panel');
-    const agentSock = makeSocket('agent');
+    const agentSock = makeSocket('agent', 'botA');
     let connectHandler = null;
     const broadcast = [];
     const io = {
@@ -636,6 +637,7 @@ const quiet = (fn) => async () => {
         ROLE_PANEL: 'panel',
         takeToken: () => true,
         isAgentIdentity: (s) => s?.role === 'agent',
+        agentNameOfSocket: (s) => s?.agentName ?? null,
         requestTimeoutMs: 30,
         // ★ 控制面码表由装配点注入（真源是 mindserver 的 CONTROL_CODE）。
         //   用例里给一份同形的假件，顺手证明"不注入就起不来"（见下面 ⑥-0）。
