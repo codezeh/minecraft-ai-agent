@@ -106,9 +106,8 @@ export async function handleJobRetry(socket, args, ack, context) {
 
 export function handleJobState(agentName, view, context) {
     if (context.isAgentIdentity?.(context.socket) !== true) return null;
-    const bound = typeof context.agentNameOfSocket === 'function'
-        ? context.agentNameOfSocket(context.socket)
-        : agentName;
+    if (typeof context.agentNameOfSocket !== 'function') return null;
+    const bound = context.agentNameOfSocket(context.socket);
     if (!bound || String(agentName) !== String(bound)) return null;
     const result = context.jobService.publishState({ agentName: bound, view });
     if (result?.kind !== 'frame') return null;

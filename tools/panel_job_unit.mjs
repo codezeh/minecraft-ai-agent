@@ -722,6 +722,11 @@ const quiet = (fn) => async () => {
             && last?.[2]?.state === 'failed' && last?.[2]?.reason === '附近没有可安全到达的树'
             && !('evil' in (last?.[2] ?? {})),
             JSON.stringify(last));
+
+        const spoofBefore = broadcast.length;
+        agentSock.handlers.get('job:state')('botDead', frame);
+        check('★ ⑥ agent 不能冒充另一个已注册 bot 推送 job:state',
+            broadcast.length === spoofBefore, 'broadcast=' + (broadcast.length - spoofBefore));
         check('⑥ jobWireFrame 丢掉非白名单字段，但没有 id 的帧不收',
             jobWireFrame({ state: 'x' }) === null && !('evil' in jobWireFrame(frame)));
     }

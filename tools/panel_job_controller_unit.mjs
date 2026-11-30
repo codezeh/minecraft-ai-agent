@@ -70,6 +70,17 @@ await run('service semantic errors map to stable control codes', async () => {
     }
 });
 
+await run('job state is bound to the server-resolved agent name', async () => {
+    calls = [];
+    const base = ctx({ isAgentIdentity: () => true, agentNameOfSocket: () => 'alpha', socket: agent });
+    assert.deepStrictEqual(handleJobState('alpha', { id: 'job-1' }, base), {
+        agentName: 'alpha', frame: { id: 'job-1', state: 'running' },
+    });
+    assert.equal(handleJobState('beta', { id: 'job-1' }, base), null);
+    assert.equal(handleJobState('alpha', { id: 'job-1' }, ctx({ isAgentIdentity: () => false })), null);
+    assert.equal(calls.length, 1);
+});
+
 console.log('============================================');
 console.log(`${pass}/${pass + fail} 个用例通过`);
 console.log('============================================');
