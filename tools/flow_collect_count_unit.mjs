@@ -319,9 +319,9 @@ const digStepsOf = (plan) => (plan.data?.steps ?? []).filter((s) => s.atom === '
 }
 
 // ══════════════════════════════════════════════════════════════════════════
-// ⑫ 可达门禁只数半径内的 dig 阶段目标：clear 清障和整树带出的半径外树枝都不算。
+// ⑫ 可达门禁按 surveyed tree root 计数：roots 在半径内的树枝即使目标 log
+//    自身略超出 32 格仍算；clear 清障与 root 在半径外的 synthetic target 不算。
 //    假世界：x=24 的树根连接一条 x=24..36 的树枝；中心在 (0,64,0)。
-//    x=33..36 是真实 target dig step，但在半径 32 外。
 // ══════════════════════════════════════════════════════════════════════════
 {
     const logs = [];
@@ -348,17 +348,23 @@ const digStepsOf = (plan) => (plan.data?.steps ?? []).filter((s) => s.atom === '
     const clearDigs = steps.filter((s) => s.atom === 'digBlock' && s.phase === 'clear');
     const targetDigs = steps.filter((s) => s.atom === 'digBlock' && s.phase === 'dig');
     const outsideTargets = targetDigs.filter((s) => Math.hypot(s.pos.x - center.x, s.pos.y - center.y, s.pos.z - center.z) > 32);
-    const reachableCount = countReachableDigTargets(steps, center, 32);
-    const expectedInRadius = new Set(targetDigs
-        .filter((s) => Math.hypot(s.pos.x - center.x, s.pos.y - center.y, s.pos.z - center.z) <= 32)
-        .map((s) => `${s.pos.x},${s.pos.y},${s.pos.z}`)).size;
+    const syntheticRootOutside = {
+        phase: 'dig', atom: 'digBlock',
+        pos: { x: 1, y: 64, z: 0 },
+        root: { x: 40, y: 64, z: 0 },
+    };
+    const reachableCount = countReachableDigTargets([...steps, syntheticRootOutside], center, 32);
+    const targetKeys = new Set(targetDigs.map((s) => `${s.pos.x},${s.pos.y},${s.pos.z}`));
+    const rootsPresent = targetDigs.length > 0 && targetDigs.every((s) => s.root);
+    const rootsInRadius = targetDigs.every((s) => s.root
+        && Math.hypot(s.root.x - center.x, s.root.y - center.y, s.root.z - center.z) <= 32);
     if (plan.ok && clearDigs.length > 0 && outsideTargets.length > 0
-        && reachableCount === expectedInRadius && reachableCount < targetDigs.length) {
-        okCase('★ ⑫ clear 清障与半径外树枝都不计入 reachableCount',
-            `reachable=${reachableCount}/${targetDigs.length} clear=${clearDigs.length} outside=${outsideTargets.length}`);
+        && rootsPresent && rootsInRadius && reachableCount === targetKeys.size) {
+        okCase('★ ⑫ near-root 树枝按 root 计入；clear 与 root-outside synthetic 不计',
+            `reachable=${reachableCount}/${targetDigs.length} clear=${clearDigs.length} outsideLogs=${outsideTargets.length}`);
     } else {
-        badCase('⑫ reachableCount 被 clear 或半径外目标污染',
-            { ok: plan.ok, code: plan.code, reachableCount, expectedInRadius, target: targetDigs.length, clear: clearDigs.length, outside: outsideTargets.length, skipped: plan.data?.skipped });
+        badCase('⑫ root-based reachability 语义不正确',
+            { ok: plan.ok, code: plan.code, reachableCount, expected: targetKeys.size, target: targetDigs.length, clear: clearDigs.length, outsideLogs: outsideTargets.length, rootsPresent, rootsInRadius });
     }
 }
 

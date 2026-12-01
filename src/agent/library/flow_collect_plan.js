@@ -32,8 +32,9 @@ import { planClearObstacles } from './flow_clear.js';
 import { ok, fail } from './contract.js';
 
 /**
- * 只统计真正的采集目标步骤：必须是 dig 阶段、digBlock、且位置在当前扫描半径内。
- * clear 阶段的清障步骤和被整树扫描带进来的半径外树枝都不算可达目标。
+ * 只统计真正的采集目标步骤：必须是 dig 阶段、digBlock，且所属 surveyed tree root
+ * 在当前扫描半径内。目标 log 自身可以略超出半径；clear 清障步骤不算。
+ * root 缺失时退回 step.pos，兼容外部构造的步骤。
  *
  * @param {Array<object>} steps planCollect 产出的步骤
  * @param {{x:number,y:number,z:number}} center 当前扫描中心；内部先向下取整，
@@ -50,9 +51,10 @@ export function countReachableDigTargets(steps, center, radius) {
     const targets = new Set();
     for (const step of steps ?? []) {
         if (step?.phase !== 'dig' || step?.atom !== 'digBlock' || !step.pos) continue;
-        const dx = step.pos.x - cx;
-        const dy = step.pos.y - cy;
-        const dz = step.pos.z - cz;
+        const anchor = step.root ?? step.pos;
+        const dx = anchor.x - cx;
+        const dy = anchor.y - cy;
+        const dz = anchor.z - cz;
         if (![dx, dy, dz].every(Number.isFinite) || Math.hypot(dx, dy, dz) > radius) continue;
         targets.add(`${Math.floor(step.pos.x)},${Math.floor(step.pos.y)},${Math.floor(step.pos.z)}`);
     }
@@ -243,6 +245,7 @@ export function planCollect(bot, opts = {}) {
                 args: { target: { kind: 'block', pos } },
                 expect: 'gone',
                 pos,
+                root: seedPos,
                 group,
                 onFail: [
                     { code: 'INTERRUPTED', action: 'abort' },
