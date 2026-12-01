@@ -578,6 +578,7 @@ export async function execStep(bot, step, opts = {}) {
         onEvent({
             type: 'swim-step', x: step.x, y: step.y, z: step.z,
             ok: r.ok, code: r.code ?? 'OK', costMs: r.data?.costMs ?? null,
+            message: r.message ?? null,
         });
         if (!r.ok) return r;
         return ok({ swum: true, ...(r.data ?? {}) });

@@ -1,7 +1,7 @@
 // 主世界真实地形验收：S2（砍 8 个橡木）+ S3（3×3 平台）。
 // 用独立 probe 账号，不干扰 deepseek；只测代码在真实地形的成功率。
 // 选点：在几个锚点里找橡木最多的那个，避免落在你房子/仓库上。
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import mineflayer from 'mineflayer';
 import pf from 'mineflayer-pathfinder';
@@ -23,9 +23,47 @@ function check(name, cond, detail = '') {
 
 const bot = mineflayer.createBot({ host: '127.0.0.1', port: 25565, username: 'probe', auth: 'offline', version: '1.21.8' });
 bot.loadPlugin(pf.pathfinder);
-bot.on('error', (e) => { console.log('BOT_ERROR', e.message); process.exit(1); });
+
+const errText = (e) => String(e?.message ?? e).slice(0, 160);
 let STAGE = 'init';
-bot.on('kicked', (r) => { console.log('KICKED during stage:', STAGE, JSON.stringify(r).slice(0, 160)); process.exit(2); });
+let shuttingDown = false;
+let finalizing = null;
+
+function finalize(code, reason) {
+    if (finalizing) return finalizing;
+    shuttingDown = true;
+    bot.interrupt_code = true;
+    try { bot.pathfinder?.stop(); } catch { /* best-effort stop */ }
+    finalizing = (async () => {
+        try {
+            await RC('deop probe');
+            console.log(`[cleanup] deop probe reason=${reason}`);
+        } catch (e) {
+            console.warn(`[cleanup] deop probe failed reason=${reason}: ${errText(e)}`);
+        }
+        try { bot.quit(); } catch { /* best-effort quit */ }
+        console.log(`[cleanup] exit=${code} reason=${reason}`);
+        process.exitCode = code;
+        setTimeout(() => process.exit(code), 100).unref();
+    })();
+    return finalizing;
+}
+
+function requestShutdown(code, reason) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[shutdown] code=${code} reason=${reason}`);
+    void finalize(code, reason);
+}
+
+bot.on('error', (e) => {
+    console.log('BOT_ERROR', e.message);
+    requestShutdown(1, `bot-error: ${errText(e)}`);
+});
+bot.on('kicked', (r) => {
+    console.log('KICKED during stage:', STAGE, JSON.stringify(r).slice(0, 160));
+    requestShutdown(2, `kicked during ${STAGE}`);
+});
 
 const ANCHORS = [
     [-150, 70, -230],
@@ -55,10 +93,12 @@ function withTimeout(promise, ms) {
     ]);
 }
 
-bot.once('spawn', async () => {
+async function runTest() {
     await sleep(2500);
+    if (shuttingDown) return;
     await RC('op probe');
     await RC('gamemode survival probe');
+    if (shuttingDown) return;
     bot.interrupt_code = false;
 
     // ---- 选点：从出生点出发，不传送（tp 在真实地形下反复被踢）。
@@ -77,10 +117,29 @@ bot.once('spawn', async () => {
     const traceFile = process.env.W4G_S2_TRACE
         || join(process.cwd(), 'data', 'tmp', `w4g-s2-trace-${Date.now()}.jsonl`);
     const trace = [];
-    const onEvent = (e) => {
-        const row = { at: Date.now(), ...e };
+    let traceAppendOk = false;
+    try {
+        mkdirSync(dirname(traceFile), { recursive: true });
+        writeFileSync(traceFile, '');
+        traceAppendOk = true;
+    } catch (e) {
+        console.error(`[s2] trace-init-failed path=${traceFile} ${errText(e)}`);
+    }
+    const onEvent = (event = {}) => {
+        const row = { ...event, at: Date.now() };
+        if (row.pos == null && Number.isFinite(row.x) && Number.isFinite(row.y) && Number.isFinite(row.z)) {
+            row.pos = { x: row.x, y: row.y, z: row.z };
+        }
         trace.push(row);
-        console.log(`[s2-trace] ${JSON.stringify(row)}`);
+        const line = JSON.stringify(row);
+        console.log(`[s2-trace] ${line}`);
+        if (!traceAppendOk) return;
+        try {
+            appendFileSync(traceFile, `${line}\n`);
+        } catch (e) {
+            traceAppendOk = false;
+            console.error(`[s2] trace-append-failed path=${traceFile} ${errText(e)}`);
+        }
     };
     const before = countItem(bot, 'oak_log');
     const t2 = Date.now();
@@ -95,10 +154,11 @@ bot.once('spawn', async () => {
     } finally {
         try {
             mkdirSync(dirname(traceFile), { recursive: true });
-            writeFileSync(traceFile, trace.map((e) => JSON.stringify(e)).join('\n') + '\n');
-            console.log(`[s2] trace=${traceFile}`);
+            const body = trace.length ? `${trace.map((e) => JSON.stringify(e)).join('\n')}\n` : '';
+            writeFileSync(traceFile, body);
+            console.log(`[s2] trace=${traceFile} rows=${trace.length}`);
         } catch (e) {
-            console.error(`[s2] trace-write-failed path=${traceFile} ${String(e?.message ?? e).slice(0, 160)}`);
+            console.error(`[s2] trace-write-failed path=${traceFile} ${errText(e)}`);
         }
     }
     const dt2 = Date.now() - t2;
@@ -110,6 +170,7 @@ bot.once('spawn', async () => {
     // ---- S3：3×3 平台
     // 真实地形里通常没有现成的 3×3 空地；按方案用 RCON 在 bot 附近造一个
     // **地面已核验为实心**的受控场地，再验证放置链，而不是靠选点运气。
+    if (shuttingDown) return;
     const p0 = bot.entity.position.floored();
     const spot = { x: p0.x + 2, y: p0.y, z: p0.z + 2 };
     await RC(`fill ${spot.x - 1} ${spot.y} ${spot.z - 1} ${spot.x + 1} ${spot.y + 2} ${spot.z + 1} air`);
@@ -138,6 +199,15 @@ bot.once('spawn', async () => {
         `报数=${r3.data?.placed}/9 实测=${verified}/9 用时=${(dt3 / 1000).toFixed(1)}s 空地=${okCells}/9 code=${r3.code} ${r3.message ?? ''} failed=${JSON.stringify(r3.data?.failed ?? [])}`);
     await RC('clear probe');
     console.log(`\n合计 ${passed} PASS / ${failed} FAIL`);
-    bot.quit();
-    process.exit(failed ? 1 : 0);
+}
+
+bot.once('spawn', async () => {
+    try {
+        await runTest();
+    } catch (e) {
+        failed++;
+        console.error('TEST_ERROR', errText(e));
+    } finally {
+        if (!shuttingDown) await finalize(failed ? 1 : 0, 'spawn-finally');
+    }
 });
