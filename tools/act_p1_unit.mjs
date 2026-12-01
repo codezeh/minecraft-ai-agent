@@ -443,41 +443,64 @@ function assertResult(name, r) {
     } else badCase('swimStep 非水 → NO_TARGET', { code: r.code });
 }
 
-// ── 25. swimStep：进格立即松前进，只按 jump 原地上浮 ─────────────────
+// ── 25. swimStep：进格松前进、残余速度出格后能重新收心 ─────────────────
 {
     const seen = new Set();
     const bot = makeFakeBot({
-        // 目标格的水柱：脚下/头格是水，出水后头格变空气。
         world: worldOf([[1, 61, 0, 'water'], [1, 62, 0, 'water']]),
         unloaded: 'air',
-        stubs: { lookAt: async () => {} },
     });
     const target = { x: 1, y: 62, z: 0 };
-    bot.entity.position = new Vec3(0.5, 61.2, 0.5); // 目标中心在 x=1.5；起始仍在西侧
+    bot.entity.position = new Vec3(0.5, 61.2, 0.5); // 目标中心在 x=1.5
 
     let bothDuringApproach = false;
     let forwardOffBeforeSurface = false;
     let jumpOnlyWhileSubmerged = false;
-    let maxX = bot.entity.position.x;
+    let forwardRestarts = 0;
+    let sawJumpOnlyOutsideCell = false;
+    let forwardWasOn = false;
+    let residualInjected = false;
+    let vx = 0;
+    let maxDist = 0;
+    let lookX = 1.5;
 
-    // 用真实观察到的相对速度模拟：前进远快于上浮。旧实现等出水时会冲过整格。
+    bot.lookAt = (point) => { lookX = point.x; return Promise.resolve(); };
     const physics = setInterval(() => {
         const p = bot.entity.position;
-        if (bot.__controls.has('forward')) p.x += 0.15;
+        if (bot.__controls.has('forward')) {
+            const dir = Math.sign(lookX - p.x) || 1;
+            vx = dir * (dir > 0 ? 0.35 : 0.2);
+        }
+        p.x += vx;
+        if (!bot.__controls.has('forward')) vx *= 0.5; // 水阻：残余速度快速衰减但不会瞬停
         if (bot.__controls.has('jump')) p.y = Math.min(62.1, p.y + 0.025);
-        maxX = Math.max(maxX, p.x);
+        const dist = Math.hypot(p.x - 1.5, p.z - 0.5);
+        maxDist = Math.max(maxDist, dist);
+        if (!bot.__controls.has('forward') && bot.__controls.has('jump') && dist > 0.5) {
+            sawJumpOnlyOutsideCell = true;
+        }
     }, 10);
 
     bot.setControlState = (k, v) => {
         if (v) {
             seen.add(k);
+            if (k === 'forward' && !forwardWasOn && residualInjected) forwardRestarts++;
+            forwardWasOn = forwardWasOn || k === 'forward';
             bot.__controls.set(k, true);
             if (bot.__controls.get('forward') && bot.__controls.get('jump')) bothDuringApproach = true;
             if (!bot.__controls.get('forward') && bot.__controls.get('jump') && bot.entity.position.y < 62) {
                 jumpOnlyWhileSubmerged = true;
             }
         } else {
-            if (k === 'forward' && bot.entity.position.y < 62) forwardOffBeforeSurface = true;
+            if (k === 'forward') {
+                forwardWasOn = false;
+                if (bot.entity.position.y < 62) forwardOffBeforeSurface = true;
+                // 第一次接近停在目标格后，注入真实现场观察到的残余水速。
+                if (!residualInjected && Math.hypot(bot.entity.position.x - 1.5, bot.entity.position.z - 0.5) <= 0.5) {
+                    vx = 0.55;
+                    residualInjected = true;
+                }
+            }
             bot.__controls.delete(k);
         }
     };
@@ -485,32 +508,74 @@ function assertResult(name, r) {
 
     let r;
     try {
-        r = await swimStep(bot, { pos: target }, { timeoutMs: 800 });
+        r = await swimStep(bot, { pos: target }, { timeoutMs: 1000 });
     } finally {
         clearInterval(physics);
     }
     const controlsReleased = bot.__controls.size === 0;
-    // 模拟步长 0.15、20ms 轮询；允许越过格心一点，但绝不能继续冲到对岸。
-    const bounded = maxX <= 1.75;
+    const recentered = residualInjected && sawJumpOnlyOutsideCell && forwardRestarts >= 1;
+    const bounded = maxDist <= 2.5 && Math.hypot(bot.entity.position.x - 1.5, bot.entity.position.z - 0.5) <= 0.5;
     if (assertResult('swimStep 分阶段', r) && r.ok && bothDuringApproach && forwardOffBeforeSurface
-        && jumpOnlyWhileSubmerged && bounded && controlsReleased) {
-        okCase('swimStep 进格立即松前进，只按 jump 原地上浮', JSON.stringify({
-            seen: [...seen], maxX: +maxX.toFixed(2), forwardOffBeforeSurface, jumpOnlyWhileSubmerged,
+        && jumpOnlyWhileSubmerged && recentered && bounded && controlsReleased) {
+        okCase('swimStep 松前进后残余速度出格，能重新收心并原地出水', JSON.stringify({
+            seen: [...seen], maxDist: +maxDist.toFixed(2), forwardRestarts, sawJumpOnlyOutsideCell,
         }));
     } else {
         badCase('swimStep 分阶段', {
-            code: r?.code, seen: [...seen], maxX: +maxX.toFixed(2), forwardOffBeforeSurface,
-            jumpOnlyWhileSubmerged, bounded, controlsReleased,
+            code: r?.code, seen: [...seen], maxDist: +maxDist.toFixed(2), forwardOffBeforeSurface,
+            jumpOnlyWhileSubmerged, recentered, bounded, controlsReleased,
         });
     }
 }
 
+// ── 25b. swimStep：远目标 → NO_TARGET，且零输入 ───────────────────────
+{
+    const bot = makeFakeBot({
+        feet: { x: 0, y: 61, z: 0 },
+        world: worldOf([[10, 61, 0, 'water'], [10, 62, 0, 'water']]),
+        unloaded: 'air',
+    });
+    const before = { x: bot.entity.position.x, y: bot.entity.position.y, z: bot.entity.position.z };
+    let lookCalls = 0;
+    bot.lookAt = () => { lookCalls++; return Promise.resolve(); };
+    const r = await swimStep(bot, { pos: { x: 10, y: 61, z: 0 } }, { timeoutMs: 300 });
+    const unchanged = bot.entity.position.x === before.x && bot.entity.position.y === before.y && bot.entity.position.z === before.z;
+    if (assertResult('swimStep 远目标', r) && !r.ok && r.code === 'NO_TARGET'
+        && bot.__controls.size === 0 && lookCalls === 0 && unchanged) {
+        okCase('swimStep 远目标 → NO_TARGET，零控制键/零转向/零移动', r.message);
+    } else {
+        badCase('swimStep 远目标 → NO_TARGET，零副作用', {
+            code: r.code, controls: [...bot.__controls.keys()], lookCalls, unchanged,
+        });
+    }
+}
+
+// ── 25c. swimStep：lookAt 抛错 → 原样失败，按任何移动键之前返回 ─────────
+{
+    const bot = makeFakeBot({
+        feet: { x: 0, y: 61, z: 0 },
+        world: worldOf([[1, 61, 0, 'water'], [1, 62, 0, 'water']]),
+        unloaded: 'air',
+        stubs: { lookAt: () => { throw new Error('look failed'); } },
+    });
+    const before = { x: bot.entity.position.x, y: bot.entity.position.y, z: bot.entity.position.z };
+    const r = await swimStep(bot, { pos: { x: 1, y: 61, z: 0 } }, { timeoutMs: 300 });
+    const unchanged = bot.entity.position.x === before.x && bot.entity.position.y === before.y && bot.entity.position.z === before.z;
+    if (assertResult('swimStep lookAt 失败', r) && !r.ok && r.code === 'INTERNAL'
+        && bot.__controls.size === 0 && unchanged) {
+        okCase('swimStep lookAt 失败 → INTERNAL，零移动键/零位移', r.message);
+    } else {
+        badCase('swimStep lookAt 失败 → 不移动', {
+            code: r.code, controls: [...bot.__controls.keys()], unchanged,
+        });
+    }
+}
 // ── 26. swimStep：进不去 → TIMEOUT（一直在试但没到，不是 BLOCKED）──
 {
     const bot = makeFakeBot({
         feet: { x: 0, y: 63, z: 0 },
         // t74：水只在目标那格；其余未加载
-        world: worldOf([[5, 62, 0, 'water']]),
+        world: worldOf([[1, 62, 0, 'water']]),
         unloaded: 'null',
         stubs: {
             setControlState: () => {},
@@ -518,7 +583,7 @@ function assertResult(name, r) {
         },
     });
     // 位置永远不动 → until 不成立
-    const r = await swimStep(bot, { pos: { x: 5, y: 62, z: 0 } }, { timeoutMs: 300 });
+    const r = await swimStep(bot, { pos: { x: 1, y: 62, z: 0 } }, { timeoutMs: 300 });
     if (assertResult('swimStep 超时', r) && !r.ok && r.code === 'TIMEOUT') {
         okCase('swimStep 没进格 → TIMEOUT（一直试没到，不是 BLOCKED）', `${r.data?.costMs}ms`);
     } else badCase('swimStep 超时 → TIMEOUT', { code: r.code });

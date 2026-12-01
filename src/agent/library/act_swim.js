@@ -1,7 +1,7 @@
 /**
  * 动作：水面过河的单步（M6 P1）。**严格照 05_navigation.md 末节「水面过河：单独的 swim 步」实现。**
  *
- *   swimStep(cell)  相邻一格是水面 → lookAt 格心（水平）→ 有界接近 → 原地浮出水面
+ *   swimStep(cell)  同一格或水平正交相邻一格是水面 → lookAt 格心 → 有界接近 → 原地浮出水面
  *
  * 规范原文逐条对应（05 末节）：
  *   ① "落点是 T.WATER 的边一律是 swim（水面上四邻移动、从岸上下水都算）"
@@ -39,7 +39,7 @@ const SWIM_APPROACH_XZ = 0.2;
 const SWIM_OVERSHOOT_WINDOW_XZ = SWIM_ARRIVE_XZ + 0.75;
 const SWIM_OVERSHOOT_DELTA_XZ = 0.1;
 
-/** 无论如何都不允许 swimStep 把角色送到目标格心 2.5 格以外。 */
+/** 硬上限：无论起点如何，swimStep 都不允许把角色送到目标格心 2.5 格以外。 */
 const SWIM_MAX_TARGET_DRIFT_XZ = 2.5;
 
 /**
@@ -71,7 +71,7 @@ function headAboveWater(bot) {
  * @param {object} opts { timeoutMs = 8000 }
  * @returns ActionResult
  *   ok        → data: { cell, from, to, costMs }
- *   NO_TARGET 目标格无效 / 那格不是水 —— 与 BLOCKED 的区别：BLOCKED 是"要做但做不成"，
+ *   NO_TARGET 目标格无效 / 那格不是水 / 不是同格或水平正交相邻格 —— 与 BLOCKED 的区别：BLOCKED 是"要做但做不成"，
  *             这里是"给错了地方"（本动作只处理水面）
  *   TIMEOUT   在时限内没能在目标格内浮上水面 —— 与 BLOCKED 的区别：
  *             BLOCKED 是"立刻做不了"（被挡住），TIMEOUT 是"一直在尝试但没到"
@@ -90,21 +90,30 @@ export async function swimStep(bot, cell, opts = {}) {
         return fail('NO_TARGET', '目标格无效');
     }
     const target = { x: Math.floor(raw.x), y: Math.floor(raw.y), z: Math.floor(raw.z) };
+    const p0 = bot.entity?.position;
+    if (!p0 || !Number.isFinite(p0.x) || !Number.isFinite(p0.y) || !Number.isFinite(p0.z)) {
+        return fail('NO_TARGET', '读不到当前脚位，无法确认目标是否相邻', { cell: target });
+    }
+    const feetCell = { x: Math.floor(p0.x), y: Math.floor(p0.y), z: Math.floor(p0.z) };
+    const horizontalSteps = Math.abs(target.x - feetCell.x) + Math.abs(target.z - feetCell.z);
+    if (horizontalSteps > 1) {
+        return fail('NO_TARGET', `目标不是同一格或水平相邻格（曼哈顿距离=${horizontalSteps}）`, {
+            cell: target, feetCell, horizontalSteps,
+        });
+    }
+    const from = { x: p0.x, y: p0.y, z: p0.z };
+
     const blk = bot.blockAt?.(new Vec3(target.x, target.y, target.z), false);
     // 目标格必须是水（05：swim 只走 T.WATER 的边）。读不到方块就不拦（未加载时不该误判）
     if (blk && !/water/.test(blk.name)) {
-        return fail('NO_TARGET', `目标格不是水面（${blk.name}）`, { block: blk.name, cell: target });
+        return fail('NO_TARGET', `目标格不是水面（${blk.name}）`, { block: blk.name, cell: target, feetCell });
     }
-
-    const p0 = bot.entity?.position;
-    const from = p0 ? { x: p0.x, y: p0.y, z: p0.z } : null;
     const cx = target.x + 0.5;
     const cz = target.z + 0.5;
     const horizontalDistance = (p) => p ? Math.hypot(p.x - cx, p.z - cz) : Infinity;
     const inTarget = (p) => horizontalDistance(p) <= SWIM_ARRIVE_XZ;
     const atTargetSurface = (p) => p != null && inTarget(p) && headAboveWater(bot);
-    const initialDistance = horizontalDistance(p0);
-    const maxDriftXZ = Math.max(SWIM_MAX_TARGET_DRIFT_XZ, initialDistance + 0.75);
+    const maxDriftXZ = SWIM_MAX_TARGET_DRIFT_XZ;
 
     const sampleTo = () => {
         const p = bot.entity?.position;
@@ -142,8 +151,8 @@ export async function swimStep(bot, cell, opts = {}) {
         if (!inTarget(p)) {
             // 朝格心水平转头。修正时若已经冲过头，这次转向会自然朝回游。
             const eyeY = p.y + 1.0;
-            await lookAtPoint(bot, { x: cx, y: eyeY, z: cz }, { force: true });
-            if (bot?.interrupt_code) return fail('INTERRUPTED', '被取消了');
+            const looked = await lookAtPoint(bot, { x: cx, y: eyeY, z: cz }, { force: true });
+            if (!looked.ok) return looked;
 
             let closest = dist;
             let stoppedForOvershoot = false;

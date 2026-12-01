@@ -8,7 +8,8 @@
  * 因此本脚本：
  *   A. 保留齐平单步岸->水为诊断 PASS（原 brief key code）。
  *   B. 用 bench_deepwater 同几何（6 宽 × 4 深河），从西岸直接连续调用 swimStep 跨 6 个水格，
- *      逐步记录 from/to/computedInCell/atSurface/cost/result；当前实现应至少出现一条 swim TIMEOUT => 退出 1。
+ *      逐步记录 from/to/computedInCell/atSurface/cost/result。**GREEN 合同**：六步都必须 OK，
+ *      最终位于各自格内且在水面；任一步越格、未出水或失败都会让脚本退出 1。
  */
 import mineflayer from 'mineflayer';
 import Vec3 from 'vec3';
@@ -92,7 +93,7 @@ try {
             `x=${ap ? ap.x.toFixed(2) : 'null'}`);
     }
 
-    // ── B. 深水同几何：连续 swimStep 跨 6 宽河（期望 RED）────────────────
+    // ── B. 深水同几何：连续 swimStep 跨 6 宽河（GREEN 回归合同）──────────
     {
         const G = -61, S = -60;
         const river = await rentArena(RC, 'default', { halfSize: 26, y0: -64, y1: 64, groundY: G });

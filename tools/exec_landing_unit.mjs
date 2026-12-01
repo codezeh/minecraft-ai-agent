@@ -15,6 +15,7 @@
  * 输出：PASS <用例> / FAIL <用例> <实际>，全过退出码 0。
  */
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import Vec3 from 'vec3';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execStep } from '../src/agent/library/executor.js';
@@ -149,18 +150,86 @@ const types = (ev) => ev.map((e) => e.type).join(',');
     check('dig 目标实际是水 → NO_PATH（不是 NO_TOOL/UNSAFE）', r.code === 'NO_PATH' && r.data?.reason === 'liquid-dig' && !bot.__moved,
         `code=${r.code} reason=${r.data?.reason} moved=${bot.__moved}`);
 }
+
+// 8. 水->岸 clamber：成功、超时、中断、lookAt 失败都必须直达、松键、不垫柱/清水。
+function makeWaterExitBot({ lookAt } = {}) {
+    const stubs = {
+        lookAt: lookAt ?? (() => Promise.resolve()),
+        pathfinder: {
+            setMovements: () => {}, setGoal: () => {}, stop: () => {}, isMoving: () => false,
+            goto(goal) {
+                // 故意只 resolve、不挪位置：模拟 pathfinder 在贴岸水里提前成功。
+                bot.__goals.push(goal);
+                return Promise.resolve(true);
+            },
+        },
+    };
+    const bot = makeFakeBot({
+        world: worldOf([[0, 60, 0, 'stone'], [1, 61, 0, 'stone']]),
+        feet: { x: 0, y: 61, z: 0 }, posOffset: 0.5, gotoOffset: 0.5,
+        unloaded: 'air', registry: REG, diggable: (name) => name !== 'bedrock',
+        stubs,
+    });
+    bot.entity.position = new Vec3(0.5, 61.1, 0.5);
+    bot.entity.isInWater = true;
+    return bot;
+}
+
+async function runWaterExit(kind) {
+    const bot = makeWaterExitBot(kind === 'look-fail' ? { lookAt: () => { throw new Error('look failed'); } } : {});
+    const events = [];
+    const before = { x: bot.entity.position.x, y: bot.entity.position.y, z: bot.entity.position.z };
+    let timer = null;
+    if (kind === 'success') {
+        timer = setInterval(() => {
+            if (bot.__controls.get('forward') && bot.__controls.get('jump')) {
+                bot.entity.position = new Vec3(1.5, 62, 0.5);
+                bot.entity.isInWater = false;
+            }
+        }, 10);
+    } else if (kind === 'interrupt') {
+        timer = setTimeout(() => { bot.interrupt_code = true; }, 30);
+    }
+    let r;
+    try {
+        r = await execStep(bot, { action: 'jump', x: 1, y: 61, z: 0 }, { onEvent: (e) => events.push(e) });
+    } finally {
+        if (kind === 'success') clearInterval(timer);
+        else if (kind === 'interrupt') clearTimeout(timer);
+    }
+    const badPath = events.filter((e) => e.type === 'pillar-attempt' || e.type === 'clear-feet');
+    return { r, bot, events, badPath, before };
+}
+
+{
+    const { r, bot, badPath } = await runWaterExit('success');
+    check('水->岸 clamber 成功且键全松、无 pillar/clear-feet',
+        r.ok && bot.entity.isInWater === false && bot.__controls.size === 0 && badPath.length === 0,
+        `code=${r.code} inWater=${bot.entity.isInWater} controls=${bot.__controls.size} bad=${types(badPath)}`);
+}
+
+{
+    const { r, bot, badPath } = await runWaterExit('timeout');
+    check('水->岸 clamber 超时 → TIMEOUT，键全松，无 pillar/clear-feet',
+        r.code === 'TIMEOUT' && bot.__controls.size === 0 && badPath.length === 0,
+        `code=${r.code} controls=${bot.__controls.size} bad=${types(badPath)}`);
+}
+
+{
+    const { r, bot, badPath } = await runWaterExit('interrupt');
+    check('水->岸 clamber 中断 → INTERRUPTED，键全松，无 pillar/clear-feet',
+        r.code === 'INTERRUPTED' && bot.__controls.size === 0 && badPath.length === 0,
+        `code=${r.code} controls=${bot.__controls.size} bad=${types(badPath)}`);
+}
+
+{
+    const { r, bot, badPath, before } = await runWaterExit('look-fail');
+    const unchanged = bot.entity.position.x === before.x && bot.entity.position.y === before.y && bot.entity.position.z === before.z;
+    check('水->岸 lookAt 失败 → 原样失败，零移动键/零位移、无 pillar/clear-feet',
+        r.code === 'INTERNAL' && bot.__controls.size === 0 && unchanged && badPath.length === 0,
+        `code=${r.code} controls=${bot.__controls.size} unchanged=${unchanged} bad=${types(badPath)}`);
+}
+
 console.log('============================================');
 console.log(`${pass}/${pass + fail} 个用例通过`);
-// 7. dig 目标实际是水 → 明确 NO_PATH，不报 NO_TOOL，也不移动
-{
-    const bot = makeFakeBot({
-        world: worldOf([[0, 63, 0, 'stone'], [1, 63, 0, 'water']]),
-        feet: { x: 0, y: 64, z: 0 }, posOffset: 0.5, gotoOffset: 0.5,
-        unloaded: 'air', registry: REG, diggable: (name) => name !== 'bedrock',
-    });
-    const r = await execStep(bot, { action: 'dig', x: 1, y: 63, z: 0 }, {});
-    check('dig 目标实际是水 → NO_PATH（不是 NO_TOOL/UNSAFE）', r.code === 'NO_PATH' && r.data?.reason === 'liquid-dig' && !bot.__moved,
-        `code=${r.code} reason=${r.data?.reason} moved=${bot.__moved}`);
-}
-console.log('============================================');
 process.exit(fail === 0 ? 0 : 1);

@@ -686,7 +686,7 @@ export async function execStep(bot, step, opts = {}) {
             y: bot.entity.position.y + 1.0,
             z: targetCellZ + 0.5,
         }, { force: true });
-        if (!looked.ok && looked.code === 'INTERRUPTED') return looked;
+        if (!looked.ok) return looked;
         const climbed = await holdKey(bot, ['forward', 'jump'], {
             until: () => {
                 const q = bot.entity.position;

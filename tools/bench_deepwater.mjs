@@ -14,7 +14,7 @@
  *
  * 判据：
  *   · **≥9/10 通过**（05 §665）
- *   · `execActions['swim-step']` 出现次数 > 0（真的走了 swim 分支，不是绕过去）
+ *   · 至少 ≥9 轮有 **成功** `swim-step`（不是绕过去/垫过去）\n *   · 失败 `swim-step` 事件必须为 **0**（失败事件不能冒充“真游过”）
  *   · `pillar-attempt` / `clear-feet` 应为 **0**（深水不该靠垫柱子/清脚下水过河）
  *   · **反向对照**：若 `swim` 步被误拦，必须能看到 `unsafe-landing` 事件及其 reason
  *     （真正的闸是 `executor.js:343` 的 `landing.t===T.WATER && !isSwim`，
@@ -38,6 +38,7 @@ import { installPositionGuard } from '../src/sim/position_guard.js';
 import { walkTo } from '../src/agent/library/executor.js';
 import { scanSphere, closeDb3d } from '../src/agent/library/terrain3d.js';
 import { plan3D } from '../src/agent/library/path_3d.js';
+import { classifySwimStepEvent, summarizeDeepwaterSwim } from './deepwater_metrics.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const RC = (c) => rcon(c, { port: 25576 });
@@ -242,9 +243,14 @@ for (let round = 1; round <= ROUNDS; round++) {
     // ── 真跑 ────────────────────────────────────────────────────────
     const execActions = {};
     const unsafeEvents = [];
+    let swimOkSteps = 0;
+    let swimFailedSteps = 0;
     const countEvent = (e) => {
         if (!e || !e.type) return;
         execActions[e.type] = (execActions[e.type] ?? 0) + 1;
+        const swimResult = classifySwimStepEvent(e);
+        if (swimResult === 'ok') swimOkSteps++;
+        else if (swimResult === 'failed') swimFailedSteps++;
         if (String(e.type).startsWith('unsafe')) unsafeEvents.push({ type: e.type, why: e.why ?? null, action: e.action ?? null });
     };
     const t0 = Date.now();
@@ -271,6 +277,8 @@ for (let round = 1; round <= ROUNDS; round++) {
         ms, moved: +moved.toFixed(1), remain: +remain.toFixed(1),
         execActions,
         swimSteps: execActions['swim-step'] ?? 0,
+        swimOkSteps,
+        swimFailedSteps,
         pillarAttempt: execActions['pillar-attempt'] ?? 0,
         clearFeet: execActions['clear-feet'] ?? 0,
         unsafeEvents,
@@ -280,7 +288,8 @@ for (let round = 1; round <= ROUNDS; round++) {
 
     const flag = row.ok ? 'PASS' : 'FAIL';
     console.log(`  ${flag} deep-water #${round} code=${row.code} ${ms}ms `
-        + `swim-step=${row.swimSteps} pillar=${row.pillarAttempt} clear-feet=${row.clearFeet} `
+        + `swim-step=${row.swimSteps} swim-ok=${row.swimOkSteps} swim-fail=${row.swimFailedSteps} `
+        + `pillar=${row.pillarAttempt} clear-feet=${row.clearFeet} `
         + `moved=${row.moved} 剩${row.remain}`
         + (unsafeEvents.length ? ` ⚠unsafe=${JSON.stringify(unsafeEvents.slice(0, 2))}` : ''));
 }
@@ -290,7 +299,8 @@ for (let round = 1; round <= ROUNDS; round++) {
 // ══════════════════════════════════════════════════════════════════════════
 const n = rows.length;
 const passed = rows.filter((r) => r.ok).length;
-const withSwim = rows.filter((r) => r.swimSteps > 0).length;
+const totalSwimRounds = rows.filter((r) => r.swimSteps > 0).length;
+const swimSummary = summarizeDeepwaterSwim(rows);
 const withPillar = rows.filter((r) => r.pillarAttempt > 0).length;
 const withClear = rows.filter((r) => r.clearFeet > 0).length;
 const msList = rows.map((r) => r.ms).sort((a, b) => a - b);
@@ -299,7 +309,10 @@ const median = msList.length ? msList[Math.floor(msList.length / 2)] : 0;
 console.log('\n════════ 深水游泳汇总（05 §665）════════');
 console.log(`  轮数(有效) ${n} / 计划 ${ROUNDS}｜作废 ${flakes.length}｜通过 ${passed}｜要求 ≥${WANT_PASS}`);
 console.log(`  中位耗时 ${median}ms`);
-console.log(`  走过 swim 分支的轮数 ${withSwim}/${n}`);
+console.log(`  出现 swim-step 事件的轮数 ${totalSwimRounds}/${n}（总事件 ${swimSummary.totalSwimEvents}）`);
+console.log(`  有成功 swim-step 的轮数 ${swimSummary.withSuccessfulSwim}/${n}`);
+console.log(`  有失败 swim-step 的轮数 ${swimSummary.withFailedSwim}/${n}`);
+console.log(`  失败 swim-step 事件 ${swimSummary.failedSwimEvents}（应为 0）`);
 console.log(`  出现 pillar-attempt 的轮数 ${withPillar}/${n}（应为 0）`);
 console.log(`  出现 clear-feet 的轮数 ${withClear}/${n}（应为 0）`);
 if (flakes.length) console.log('  作废轮明细: ' + JSON.stringify(flakes));
@@ -312,7 +325,10 @@ const chk = (name, cond, detail) => {
 };
 console.log('');
 chk(`★ 05 §665：${ROUNDS} 轮 ≥${WANT_PASS} 过`, passed >= WANT_PASS, `${passed}/${n}`);
-chk('真的走了 swim 分支（swim-step>0，不是绕过去/垫过去）', withSwim >= WANT_PASS, `${withSwim}/${n} 轮有 swim-step`);
+chk('真的走了成功的 swim 分支（swim-ok>0，不是绕过去/垫过去）',
+    swimSummary.withSuccessfulSwim >= WANT_PASS, `${swimSummary.withSuccessfulSwim}/${n} 轮有成功 swim-step`);
+chk('没有失败的 swim-step 事件（失败事件不能冒充真游过）',
+    swimSummary.failedSwimEvents === 0, `${swimSummary.failedSwimEvents} 个失败事件，${swimSummary.withFailedSwim} 轮`);
 chk('深水不该靠垫柱子（pillar-attempt 应为 0）', withPillar === 0, `${withPillar} 轮出现 pillar-attempt`);
 chk('深水不该靠清脚下水（clear-feet 应为 0）', withClear === 0, `${withClear} 轮出现 clear-feet`);
 chk('没有被落点闸误拦（无 unsafe-landing/swim 被拒）',
