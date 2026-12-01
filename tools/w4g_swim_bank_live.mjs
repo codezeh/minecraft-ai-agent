@@ -3,9 +3,12 @@
  *
  * 只跑隔离测试服（25566 / RCON 25576），用 arena.mjs 租远处场地，不碰主世界。
  *
- * 用途（Task 1）：先固定真实 S2 水岸失败样本。当前 act_swim.swimStep 只处理
- * 「相邻水面格」这一步；从低岸进入水面（drop）与从水面回到岸边的过渡会在真机
- * 上失败 —— 本脚本把这两种方向各自固化成 PASS/FAIL 断言，任一方向失败即非 0 退出。
+ * 2026-12-01 裁决：齐平单步岸->水在当前实现上会过（深水横渡 10/10 同源），不能当失败样本。
+ * 真正缺陷是「跨水中的连续 swim 步」中途 TIMEOUT（deepwater 每轮先出现 swim(...) TIMEOUT 再重规划绕开）。
+ * 因此本脚本：
+ *   A. 保留齐平单步岸->水为诊断 PASS（原 brief key code）。
+ *   B. 用 bench_deepwater 同几何（6 宽 × 4 深河），从西岸直接连续调用 swimStep 跨 6 个水格，
+ *      逐步记录 from/to/inCell/cost/result；当前实现应至少出现一条 swim TIMEOUT => 退出 1。
  */
 import mineflayer from 'mineflayer';
 import pf from 'mineflayer-pathfinder';
@@ -41,44 +44,77 @@ await RC('difficulty peaceful');
 await RC('gamerule doMobSpawning false').catch(() => '');
 await RC('time set day').catch(() => '');
 
-const bankY = -60;
-const waterY = -61;
-const arena = await rentArena(RC, 'actions', {
-    halfSize: 16, y0: -64, y1: 64, groundY: -65,
-});
-const bx = arena.x, bz = arena.z;
+const arenas = [];
+const fmt = (v) => v == null ? 'null' : (Number.isFinite(v) ? Number(v).toFixed(2) : String(v));
 
 try {
-    // ── bank -> water surface：低岸进入水面 ──
-    // 1 高的岸：脚下站 -60，岸边方块在 -61；水面在 -61，水底在 -64
-    await fillSafe(RC, bx - 2, -64, bz - 3, bx + 6, -58, bz + 3, 'air');
-    await fillSafe(RC, bx - 2, -65, bz - 3, bx + 6, -65, bz + 3, 'stone');
-    await fillSafe(RC, bx, -61, bz - 1, bx, -61, bz + 1, 'stone');
-    await fillSafe(RC, bx + 1, -64, bz - 1, bx + 4, -61, bz + 1, 'water');
+    // ── A. 齐平单步岸 -> 水（诊断 PASS，原 brief key code）────────────────
+    {
+        const bankY = -60;
+        const waterY = -61;
+        const arena = await rentArena(RC, 'actions', {
+            halfSize: 16, y0: -64, y1: 64, groundY: -65,
+        });
+        arenas.push(arena);
+        const bx = arena.x, bz = arena.z;
 
-    const placed = await tpSafe(RC, bot, NAME, bx, bankY, bz);
-    chk('bank 场景：bot 到位', placed, `target=${bx},${bankY},${bz}`);
-    await sleep(500);
+        await fillSafe(RC, bx - 2, -64, bz - 3, bx + 6, -58, bz + 3, 'air');
+        await fillSafe(RC, bx - 2, -65, bz - 3, bx + 6, -65, bz + 3, 'stone');
+        await fillSafe(RC, bx, -61, bz - 1, bx, -61, bz + 1, 'stone');
+        await fillSafe(RC, bx + 1, -64, bz - 1, bx + 4, -61, bz + 1, 'water');
 
-    const entered = await swimStep(bot, { x: bx + 1, y: waterY, z: bz });
-    chk('swimStep 从岸边进入低水面', entered.ok === true,
-        `code=${entered.code ?? 'OK'} message=${entered.message ?? ''}`);
-    chk('入水后水平进格', Math.abs(bot.entity.position.x - (bx + 1.5)) <= 0.75,
-        `x=${bot.entity.position.x.toFixed(2)}`);
+        const placed = await tpSafe(RC, bot, NAME, bx, bankY, bz);
+        chk('A bank 场景：bot 到位', placed, `target=${bx},${bankY},${bz}`);
+        await sleep(400);
 
-    // ── water surface -> bank：从水面游向岸边 ──
-    // 把 bot 放到离岸两格的水面（bx+2），再游一步回到岸边的水面格（bx+1）。
-    const inWater = await tpSafe(RC, bot, NAME, bx + 2, bankY, bz);
-    chk('water 场景：bot 入水到位', inWater, `target=${bx + 2},${bankY},${bz}`);
-    await sleep(500);
+        const entered = await swimStep(bot, { x: bx + 1, y: waterY, z: bz });
+        chk('A swimStep 从岸边进入低水面', entered.ok === true,
+            `code=${entered.code ?? 'OK'} cost=${entered.data?.costMs ?? '-'}ms`);
+        chk('A 入水后水平进格', Math.abs(bot.entity.position.x - (bx + 1.5)) <= 0.75,
+            `x=${bot.entity.position.x.toFixed(2)}`);
+    }
 
-    const back = await swimStep(bot, { x: bx + 1, y: waterY, z: bz });
-    chk('swimStep 从水面回到岸边', back.ok === true,
-        `code=${back.code ?? 'OK'} message=${back.message ?? ''}`);
-    chk('回岸水平进格', Math.abs(bot.entity.position.x - (bx + 1.5)) <= 0.75,
-        `x=${bot.entity.position.x.toFixed(2)}`);
+    // ── B. 深水同几何：连续 swimStep 跨 6 宽河（期望 RED）────────────────
+    {
+        const G = -61, S = -60;
+        const river = await rentArena(RC, 'default', { halfSize: 16, y0: -64, y1: 64, groundY: G });
+        arenas.push(river);
+        const RX = river.x, RZ = river.z;
+
+        // 与 bench_deepwater 相同：6 宽 × 4 深
+        const RIVER_W = 6, RIVER_D = 4;
+        const x0 = RX - Math.floor(RIVER_W / 2);   // RX-3
+        const x1 = x0 + RIVER_W - 1;               // RX+2
+        await fillSafe(RC, RX - 26, S, RZ - 26, RX + 26, S + 24, RZ + 26, 'air');
+        await fillSafe(RC, RX - 26, G, RZ - 26, RX + 26, G, RZ + 26, 'stone');
+        await fillSafe(RC, RX - 26, G - 6, RZ - 26, RX + 26, G - 6, RZ + 26, 'bedrock');
+        await fillSafe(RC, x0, G - (RIVER_D - 1), RZ - 26, x1, G, RZ + 26, 'air');
+        await fillSafe(RC, x0, G - RIVER_D, RZ - 26, x1, G - RIVER_D, RZ + 26, 'stone');
+        await fillSafe(RC, x0, G - (RIVER_D - 1), RZ - 26, x1, G, RZ + 26, 'water');
+
+        const westX = x0 - 1;   // RX-4（西岸，石头地面）
+        const placed = await tpSafe(RC, bot, NAME, westX, S, RZ);
+        chk('B 河岸：bot 到位', placed, `target=${westX},${S},${RZ}`);
+        await sleep(400);
+
+        // 直接连续 swimStep 跨 6 个水格（不经过 walkTo / pathfinder）
+        for (let i = 0; i < RIVER_W; i++) {
+            const tx = x0 + i;
+            const before = { x: bot.entity.position.x, y: bot.entity.position.y, z: bot.entity.position.z };
+            const step = await swimStep(bot, { x: tx, y: G, z: RZ }, { timeoutMs: 8000 });
+            const after = { x: bot.entity.position.x, y: bot.entity.position.y, z: bot.entity.position.z };
+            const from = step.data?.from ?? before;
+            const to = step.data?.to ?? after;
+            const inCell = step.data?.inCell;
+            const cost = step.data?.costMs;
+            chk(`B swimStep 跨河 #${i + 1} 目标(${tx},${G})`, step.ok === true,
+                `code=${step.code ?? 'OK'} cost=${cost ?? '-'}ms inCell=${inCell == null ? '-' : inCell} `
+                + `from=(${fmt(from.x)},${fmt(from.y)},${fmt(from.z)}) to=(${fmt(to.x)},${fmt(to.y)},${fmt(to.z)}) `
+                + `msg=${step.message ?? ''}`);
+        }
+    }
 } finally {
-    try { await arena.release(); } catch { /* cleanup best effort */ }
+    for (const a of arenas.reverse()) { try { await a.release(); } catch { /* cleanup best effort */ } }
     try { bot.quit(); } catch { /* ignore */ }
     await sleep(500);
     console.log(`W4g swim bank: ${pass} PASS / ${fail} FAIL`);
