@@ -7,6 +7,7 @@ import mineflayer from 'mineflayer';
 import pf from 'mineflayer-pathfinder';
 import { rcon } from './rcon.mjs';
 import { collect } from '../src/agent/library/flow_collect.js';
+import { planCollect } from '../src/agent/library/flow_collect_plan.js';
 import { placePlatform } from '../src/agent/library/flow_platform.js';
 import { countItem, blockAt, findBlocks } from '../src/agent/library/query_perceive.js';
 import { mapDirOf } from '../src/agent/library/bot_paths.js';
@@ -65,13 +66,14 @@ bot.on('kicked', (r) => {
     requestShutdown(2, `kicked during ${STAGE}`);
 });
 
+const S2_RADIUS = 32;
 const ANCHORS = [
     [-150, 70, -230],
     [-220, 70, -120],
     [80, 70, -260],
 ];
 
-async function tp(x, y, z) {
+async function tp(x, y, z, label = `tp@${x},${y},${z}`) {
     // RCON 传送是服务端权威位置；位置和区块稳定后再扫描，避免数到旧区块。
     await RC(`tp probe ${x} ${y} ${z}`);
 
@@ -90,12 +92,16 @@ async function tp(x, y, z) {
     }
     if (stableSamples < 3) throw new Error(`tp 位置稳定超时 (${x},${y},${z})`);
 
+    await waitForChunksOrThrow(label);
+    await sleep(500);
+}
+
+async function waitForChunksOrThrow(label) {
     try {
         await withTimeout(bot.waitForChunksToLoad(), 15000);
     } catch (e) {
-        console.warn(`        [tp] 区块稳定警告 (${x},${y},${z}): ${errText(e)}`);
+        throw new Error(`${label} 区块加载失败: ${errText(e)}`);
     }
-    await sleep(500);
 }
 
 function withTimeout(promise, ms) {
@@ -108,48 +114,7 @@ function withTimeout(promise, ms) {
 async function runTest() {
     await sleep(2500);
     if (shuttingDown) return;
-    await RC('op probe');
-    await RC('gamemode survival probe');
-    if (shuttingDown) return;
-    bot.interrupt_code = false;
 
-    // ---- 选点：出生点优先；不足 8 个时按固定锚点顺序重试。
-    STAGE = 'scan';
-    const mapDir = mapDirOf(bot);
-    let survey = surveyArea(bot, 32);
-    let targetCount = findBlocks(bot, 'oak_log', 32, 400).length;
-    let site = `spawn@${bot.entity.position.floored()}`;
-    console.log(`        出生点 ${bot.entity.position.floored()}，半径 32 内 oak_log: ${targetCount}；地形扫描=${survey?.summary ? 'ok' : 'unknown'}`);
-
-    for (const [x, y, z] of ANCHORS) {
-        if (targetCount >= 8) break;
-        console.log(`        S2 场地不足，尝试锚点 (${x},${y},${z})`);
-        try {
-            await tp(x, y, z);
-            if (shuttingDown) return;
-            survey = surveyArea(bot, 32);
-            targetCount = findBlocks(bot, 'oak_log', 32, 400).length;
-            site = `anchor@${x},${y},${z}`;
-            console.log(`        锚点 (${x},${y},${z}) 半径 32 内 oak_log: ${targetCount}；地形扫描=${survey?.summary ? 'ok' : 'unknown'}`);
-        } catch (e) {
-            console.log(`        [tp 警告] 锚点 (${x},${y},${z}) 失败: ${errText(e)}`);
-        }
-    }
-    if (shuttingDown) return;
-
-    check('S2 场地：32 格内至少 8 个橡木目标', targetCount >= 8,
-        `count=${targetCount} site=${site} radius=32`);
-    if (targetCount < 8) {
-        check('S2 场地：可达目标不足，停止', false, `count=${targetCount} site=${site}`);
-        return;
-    }
-
-    // ---- S2：砍 8 个橡木（8 分钟判据）
-    STAGE='s2-setup';
-    await RC('clear probe');
-    await RC('give probe iron_axe 1');
-    await RC('give probe dirt 64');
-    await sleep(800);
     const traceFile = process.env.W4G_S2_TRACE
         || join(process.cwd(), 'data', 'tmp', `w4g-s2-trace-${Date.now()}.jsonl`);
     const trace = [];
@@ -177,18 +142,7 @@ async function runTest() {
             console.error(`[s2] trace-append-failed path=${traceFile} ${errText(e)}`);
         }
     };
-    const before = countItem(bot, 'oak_log');
-    const t2 = Date.now();
-    STAGE='s2-collect';
-    let r2;
-    try {
-        r2 = await collect(bot, 'oak_log', 8, {
-            deadlineMs: 8 * 60 * 1000,
-            radius: 32,
-            mapDir,
-            onEvent,
-        });
-    } finally {
+    const flushTrace = () => {
         try {
             mkdirSync(dirname(traceFile), { recursive: true });
             const body = trace.length ? `${trace.map((e) => JSON.stringify(e)).join('\n')}\n` : '';
@@ -197,12 +151,152 @@ async function runTest() {
         } catch (e) {
             console.error(`[s2] trace-write-failed path=${traceFile} ${errText(e)}`);
         }
+    };
+
+    let bestSite = null;
+    const scanSite = (site) => {
+        onEvent({ type: 'site-start', site, radius: S2_RADIUS });
+        let survey;
+        try {
+            survey = surveyArea(bot, S2_RADIUS);
+        } catch (e) {
+            const message = errText(e);
+            onEvent({ type: 'scan-error', site, radius: S2_RADIUS, message });
+            console.warn(`        [scan] ${site} 扫描异常: ${message}`);
+            return null;
+        }
+        if (!survey || survey.scanError) {
+            const message = survey?.scanError ?? 'surveyArea returned no result';
+            onEvent({ type: 'scan-error', site, radius: S2_RADIUS, message });
+            console.warn(`        [scan] ${site} 扫描失败: ${message}`);
+            return null;
+        }
+
+        const rawCount = findBlocks(bot, 'oak_log', S2_RADIUS, 400).length;
+        onEvent({ type: 'raw-count', site, radius: S2_RADIUS, count: rawCount });
+
+        let plan;
+        try {
+            plan = planCollect(bot, {
+                blockNames: ['oak_log'],
+                want: 8,
+                radius: S2_RADIUS,
+                maxTargets: 8,
+            });
+        } catch (e) {
+            plan = { ok: false, code: 'PLANNER_ERROR', message: errText(e), data: {} };
+        }
+
+        const targetKeys = new Set();
+        if (plan.ok) {
+            for (const step of plan.data?.steps ?? []) {
+                if (step.atom !== 'digBlock' || !step.pos) continue;
+                targetKeys.add(`${Math.floor(step.pos.x)},${Math.floor(step.pos.y)},${Math.floor(step.pos.z)}`);
+            }
+        }
+        const reachableCount = targetKeys.size;
+        const plannerCode = plan.code ?? 'OK';
+        const plannerMessage = plan.message ?? '';
+        const result = { site, rawCount, reachableCount, plannerCode, plannerMessage };
+        onEvent({
+            type: 'reachable-count', site, radius: S2_RADIUS, count: reachableCount,
+            planned: plan.data?.planned ?? null, code: plannerCode, message: plannerMessage || null,
+        });
+        onEvent({
+            type: 'target-count', site, radius: S2_RADIUS, raw: rawCount,
+            reachable: reachableCount, code: plannerCode, ok: reachableCount >= 8,
+        });
+        console.log(`        ${site} 半径 ${S2_RADIUS} 内 raw=${rawCount} reachable=${reachableCount} planner=${plannerCode}`);
+        return result;
+    };
+    const considerSite = (result) => {
+        if (!result) return null;
+        if (!bestSite || result.reachableCount > bestSite.reachableCount) bestSite = result;
+        return bestSite;
+    };
+
+    try {
+        onEvent({ type: 's2-start', radius: S2_RADIUS, anchors: ANCHORS.length });
+        await waitForChunksOrThrow('initial-scan');
+        if (shuttingDown) return;
+        await RC('op probe');
+        await RC('gamemode survival probe');
+        if (shuttingDown) return;
+        bot.interrupt_code = false;
+
+        // ---- 选点：出生点优先；不足 8 个时按固定锚点顺序重试。
+        STAGE = 'scan';
+        const mapDir = mapDirOf(bot);
+        considerSite(scanSite('spawn'));
+
+        for (const [x, y, z] of ANCHORS) {
+            if (shuttingDown) return;
+            if (bestSite?.reachableCount >= 8) break;
+            const site = `anchor@${x},${y},${z}`;
+            onEvent({ type: 'anchor-attempt', site, x, y, z });
+            console.log(`        S2 可达目标不足，尝试锚点 (${x},${y},${z})`);
+            try {
+                await tp(x, y, z, site);
+                if (shuttingDown) return;
+                considerSite(scanSite(site));
+            } catch (e) {
+                const message = errText(e);
+                onEvent({ type: 'tp-error', site, message });
+                console.log(`        [tp 警告] 锚点 (${x},${y},${z}) 失败: ${message}`);
+            }
+            if (shuttingDown) return;
+        }
+
+        const finalReachable = bestSite?.reachableCount ?? 0;
+        const finalRaw = bestSite?.rawCount ?? 0;
+        const finalSite = bestSite?.site ?? 'none';
+        const finalCode = bestSite?.plannerCode ?? 'SCAN_FAILED';
+        const finalMessage = bestSite?.plannerMessage ?? '没有成功的地形扫描';
+        check(`S2 场地：${S2_RADIUS} 格内至少 8 个可达橡木目标`, finalReachable >= 8,
+            `reachable=${finalReachable} raw=${finalRaw} site=${finalSite} radius=${S2_RADIUS} planner=${finalCode}`);
+        if (finalReachable < 8) {
+            onEvent({
+                type: 'target-count', site: finalSite, radius: S2_RADIUS, raw: finalRaw,
+                reachable: finalReachable, code: finalCode, ok: false, message: finalMessage || null,
+            });
+            if (finalCode === 'NO_TARGET') {
+                check('S2 场地：规划器 NO_TARGET，无可达目标，停止', false,
+                    `site=${finalSite} raw=${finalRaw} message=${finalMessage}`);
+            } else {
+                check('S2 场地：可达目标不足，停止', false,
+                    `reachable=${finalReachable} raw=${finalRaw} site=${finalSite} code=${finalCode} ${finalMessage}`);
+            }
+            return;
+        }
+        onEvent({
+            type: 'target-count', site: finalSite, radius: S2_RADIUS, raw: finalRaw,
+            reachable: finalReachable, code: finalCode, ok: true,
+        });
+
+        // ---- S2：砍 8 个橡木（8 分钟判据）
+        STAGE='s2-setup';
+        await RC('clear probe');
+        await RC('give probe iron_axe 1');
+        await RC('give probe dirt 64');
+        await sleep(800);
+        const before = countItem(bot, 'oak_log');
+        const t2 = Date.now();
+        STAGE='s2-collect';
+        let r2;
+        r2 = await collect(bot, 'oak_log', 8, {
+            deadlineMs: 8 * 60 * 1000,
+            radius: S2_RADIUS,
+            mapDir,
+            onEvent,
+        });
+        const dt2 = Date.now() - t2;
+        const gained = countItem(bot, 'oak_log') - before;
+        const honest2 = r2.ok && r2.data?.count === gained;
+        check(`S2 主世界砍 8 橡木（真实地形）`, honest2 && gained >= 8,
+            `报数=${r2.data?.count} 实际=${gained} 用时=${(dt2 / 1000).toFixed(1)}s code=${r2.code} ${r2.message ?? ''}`);
+    } finally {
+        flushTrace();
     }
-    const dt2 = Date.now() - t2;
-    const gained = countItem(bot, 'oak_log') - before;
-    const honest2 = r2.ok && r2.data?.count === gained;
-    check(`S2 主世界砍 8 橡木（真实地形）`, honest2 && gained >= 8,
-        `报数=${r2.data?.count} 实际=${gained} 用时=${(dt2 / 1000).toFixed(1)}s code=${r2.code} ${r2.message ?? ''}`);
 
     // ---- S3：3×3 平台
     // 真实地形里通常没有现成的 3×3 空地；按方案用 RCON 在 bot 附近造一个
