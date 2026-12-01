@@ -28,7 +28,7 @@
 - `mindcraft/src/agent/library/executor.js` — `execStep`/`walkTo` 的数据库与 bot 适配层。
 - `mindcraft/src/agent/library/act_swim.js` — 单步入水、浮出水面和岸边过渡。
 - `mindcraft/tools/w4g_swim_bank_live.mjs` — 新增隔离服水岸回归。
-- `mindcraft/tools/w4g_s2_trace_live.mjs` — 新增 S2 事件 trace，不改变生产行为。
+- `mindcraft/tools/test_real_terrain.mjs` 内的 S2 `onEvent`/JSONL trace；无独立 trace 脚本。
 - `mindcraft/tools/test_real_terrain.mjs` — 主世界 S2/S3 验收与场地选择。
 - `scripts/e2e.ps1` — 将水岸回归接入 `w4g` 隔离场景。
 - `mindcraft/tools/navigation_core_unit.mjs`、`mindcraft/tools/exec_landing_unit.mjs` — 纯逻辑回归。
