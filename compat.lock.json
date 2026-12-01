@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-11-30T14:00:31Z",
+  "verifiedAt": "2026-12-01T07:10:34Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "b95112d7f81270bc2c041be3040b70c5e12870a8",
-    "short": "b95112d",
+    "commit": "e0da63c44679f3c4d45dbff30b9d5c486b174fd5",
+    "short": "e0da63c",
     "branch": "codex/p1-board-contract",
-    "subject": "docs(w5): record baseline and task policy migration",
+    "subject": "docs(w4g): record safe live gate and S2 blocker",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -19,10 +19,10 @@
     "uiSourceFiles": 50
   },
   "mindcraft": {
-    "commit": "efec8dee0ae9e199387ec1260bb847c0e3c17e46",
-    "short": "efec8de",
+    "commit": "a22c0ec98c2495977dd834d1a5beaa57460f2aa6",
+    "short": "a22c0ec",
     "branch": "codex/p1-board-contract",
-    "subject": "test(w5): freeze skill catalog and task policy baselines",
+    "subject": "test(w4g): add live terrain and request-terrain gates",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
