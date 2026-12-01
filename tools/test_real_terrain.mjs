@@ -1,6 +1,8 @@
 // 主世界真实地形验收：S2（砍 8 个橡木）+ S3（3×3 平台）。
 // 用独立 probe 账号，不干扰 deepseek；只测代码在真实地形的成功率。
 // 选点：在几个锚点里找橡木最多的那个，避免落在你房子/仓库上。
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import mineflayer from 'mineflayer';
 import pf from 'mineflayer-pathfinder';
 import { rcon } from './rcon.mjs';
@@ -72,10 +74,33 @@ bot.once('spawn', async () => {
     await RC('give probe iron_axe 1');
     await RC('give probe dirt 64');
     await sleep(800);
+    const traceFile = process.env.W4G_S2_TRACE
+        || join(process.cwd(), 'data', 'tmp', `w4g-s2-trace-${Date.now()}.jsonl`);
+    const trace = [];
+    const onEvent = (e) => {
+        const row = { at: Date.now(), ...e };
+        trace.push(row);
+        console.log(`[s2-trace] ${JSON.stringify(row)}`);
+    };
     const before = countItem(bot, 'oak_log');
     const t2 = Date.now();
     STAGE='s2-collect';
-    const r2 = await collect(bot, 'oak_log', 8, { deadlineMs: 8 * 60 * 1000, mapDir });
+    let r2;
+    try {
+        r2 = await collect(bot, 'oak_log', 8, {
+            deadlineMs: 8 * 60 * 1000,
+            mapDir,
+            onEvent,
+        });
+    } finally {
+        try {
+            mkdirSync(dirname(traceFile), { recursive: true });
+            writeFileSync(traceFile, trace.map((e) => JSON.stringify(e)).join('\n') + '\n');
+            console.log(`[s2] trace=${traceFile}`);
+        } catch (e) {
+            console.error(`[s2] trace-write-failed path=${traceFile} ${String(e?.message ?? e).slice(0, 160)}`);
+        }
+    }
     const dt2 = Date.now() - t2;
     const gained = countItem(bot, 'oak_log') - before;
     const honest2 = r2.ok && r2.data?.count === gained;
