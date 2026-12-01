@@ -73,7 +73,7 @@ function headAboveWater(bot) {
  *   ok        → data: { cell, from, to, costMs }
  *   NO_TARGET 目标格无效 / 那格不是水 / 不是同格或水平正交相邻格 —— 与 BLOCKED 的区别：BLOCKED 是"要做但做不成"，
  *             这里是"给错了地方"（本动作只处理水面）
- *   TIMEOUT   在时限内没能在目标格内浮上水面 —— 与 BLOCKED 的区别：
+ *   TIMEOUT   在时限内没能在目标格内浮上水面 / 转向失败 / 当前位置不可用 —— 与 BLOCKED 的区别：
  *             BLOCKED 是"立刻做不了"（被挡住），TIMEOUT 是"一直在尝试但没到"
  *   INTERRUPTED 被取消
  *
@@ -92,7 +92,11 @@ export async function swimStep(bot, cell, opts = {}) {
     const target = { x: Math.floor(raw.x), y: Math.floor(raw.y), z: Math.floor(raw.z) };
     const p0 = bot.entity?.position;
     if (!p0 || !Number.isFinite(p0.x) || !Number.isFinite(p0.y) || !Number.isFinite(p0.z)) {
-        return fail('NO_TARGET', '读不到当前脚位，无法确认目标是否相邻', { cell: target });
+        return fail('TIMEOUT', '读不到当前脚位，无法确认目标是否相邻', {
+            cell: target,
+            reason: 'no-position',
+            costMs: Date.now() - t0,
+        });
     }
     const feetCell = { x: Math.floor(p0.x), y: Math.floor(p0.y), z: Math.floor(p0.z) };
     const horizontalSteps = Math.abs(target.x - feetCell.x) + Math.abs(target.z - feetCell.z);
@@ -152,7 +156,19 @@ export async function swimStep(bot, cell, opts = {}) {
             // 朝格心水平转头。修正时若已经冲过头，这次转向会自然朝回游。
             const eyeY = p.y + 1.0;
             const looked = await lookAtPoint(bot, { x: cx, y: eyeY, z: cz }, { force: true });
-            if (!looked.ok) return looked;
+            if (!looked.ok) {
+                if (looked.code === 'INTERRUPTED') return looked;
+                return fail('TIMEOUT', `转向失败：${looked.message ?? looked.code ?? '未知错误'}`, {
+                    cell: target,
+                    from,
+                    to: sampleTo(),
+                    reason: 'look-failed',
+                    lookCode: looked.code ?? 'INTERNAL',
+                    lookMessage: looked.message ?? '',
+                    lookData: looked.data ?? null,
+                    costMs: Date.now() - t0,
+                });
+            }
 
             let closest = dist;
             let stoppedForOvershoot = false;

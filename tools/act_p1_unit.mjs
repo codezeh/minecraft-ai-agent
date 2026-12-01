@@ -550,7 +550,7 @@ function assertResult(name, r) {
     }
 }
 
-// ── 25c. swimStep：lookAt 抛错 → 原样失败，按任何移动键之前返回 ─────────
+// ── 25c. swimStep：lookAt 抛错 → TIMEOUT 合同码，按任何移动键之前返回 ───
 {
     const bot = makeFakeBot({
         feet: { x: 0, y: 61, z: 0 },
@@ -561,12 +561,35 @@ function assertResult(name, r) {
     const before = { x: bot.entity.position.x, y: bot.entity.position.y, z: bot.entity.position.z };
     const r = await swimStep(bot, { pos: { x: 1, y: 61, z: 0 } }, { timeoutMs: 300 });
     const unchanged = bot.entity.position.x === before.x && bot.entity.position.y === before.y && bot.entity.position.z === before.z;
-    if (assertResult('swimStep lookAt 失败', r) && !r.ok && r.code === 'INTERNAL'
-        && bot.__controls.size === 0 && unchanged) {
-        okCase('swimStep lookAt 失败 → INTERNAL，零移动键/零位移', r.message);
+    if (assertResult('swimStep lookAt 失败', r) && !r.ok && r.code === 'TIMEOUT'
+        && r.data?.reason === 'look-failed' && r.data?.lookCode === 'INTERNAL'
+        && r.data?.lookMessage === 'look failed' && bot.__controls.size === 0 && unchanged) {
+        okCase('swimStep lookAt 失败 → TIMEOUT(look-failed)，零移动键/零位移', r.message);
     } else {
-        badCase('swimStep lookAt 失败 → 不移动', {
-            code: r.code, controls: [...bot.__controls.keys()], unchanged,
+        badCase('swimStep lookAt 失败 → TIMEOUT(look-failed)', {
+            code: r.code, reason: r.data?.reason, lookCode: r.data?.lookCode,
+            lookMessage: r.data?.lookMessage, controls: [...bot.__controls.keys()], unchanged,
+        });
+    }
+}
+
+// ── 25d. swimStep：读不到当前位 → TIMEOUT(no-position)，零输入 ─────────
+{
+    const bot = makeFakeBot({
+        feet: { x: 0, y: 61, z: 0 },
+        world: worldOf([[1, 61, 0, 'water'], [1, 62, 0, 'water']]),
+        unloaded: 'air',
+    });
+    bot.entity.position = null;
+    let lookCalls = 0;
+    bot.lookAt = () => { lookCalls++; return Promise.resolve(); };
+    const r = await swimStep(bot, { pos: { x: 1, y: 61, z: 0 } }, { timeoutMs: 300 });
+    if (assertResult('swimStep 无当前位置', r) && !r.ok && r.code === 'TIMEOUT'
+        && r.data?.reason === 'no-position' && bot.__controls.size === 0 && lookCalls === 0) {
+        okCase('swimStep 无当前位置 → TIMEOUT(no-position)，零控制键/零转向', r.message);
+    } else {
+        badCase('swimStep 无当前位置 → TIMEOUT(no-position)', {
+            code: r.code, reason: r.data?.reason, controls: [...bot.__controls.keys()], lookCalls,
         });
     }
 }
