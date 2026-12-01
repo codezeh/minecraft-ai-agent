@@ -32,6 +32,8 @@
                模型回复走本地固定 stub（tools/fixtures/mock_llm.mjs，无 API key），
                所以这条测的是**游戏与任务行为**，不是模型这次答得怎么样。
                驱动脚本：mindcraft/tools/e2e_first_contact_live.mjs（步骤 1~4）+ 本脚本（步骤 5）。
+    w4g     —— W4g 隔离服真机项：隧道、梯子攀爬、10 轮深水横渡
+
     idle    —— **空闲不自造板单**（驱动的体验修复：挂机时她不再自己按"缺什么"造板单去挖矿）。
                起真 agent 后**不派任何指令**，各观察 60 秒，**双向断言**：
                  · 默认（MC_IDLE_SELF_JOBS 未设）→ 板上 0 张、自造 0 张、agent.log 里
@@ -69,7 +71,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('claims', 'restart', 'chest', 'firstnight', 'idle', 'all')]
+    [ValidateSet('claims', 'restart', 'chest', 'firstnight', 'w4g', 'idle', 'all')]
     [string]$Scenario = 'restart',
     [switch]$KeepRun,
     [switch]$SkipReset,
@@ -792,6 +794,44 @@ function Test-FirstNightManifestWorlds {
 # 隔离：运行目录 data/tmp/e2e/idle（模板世界副本），端口 25566/25576/18093；
 #       MC_BOTS_ROOT / MC_WORLD_DIR 都指向运行目录 —— 不碰 data/server 的真存档。
 # ══════════════════════════════════════════════════════════════════
+function Invoke-W4gScenario {
+    param([string]$RunDir, [string]$Java)
+
+    $tunnelScript = Join-Path $MindDir 'tools/w4g_tunnel_climb_live.mjs'
+    $waterScript = Join-Path $MindDir 'tools/bench_deepwater.mjs'
+    if (-not (Test-Path -LiteralPath $tunnelScript)) { Stop-E2E "找不到 $tunnelScript" 'mindcraft 仓库不完整。' }
+    if (-not (Test-Path -LiteralPath $waterScript)) { Stop-E2E "找不到 $waterScript" 'mindcraft 仓库不完整。' }
+
+    $env:MC_BOTS_ROOT = Join-Path $RunDir 'bots'
+    $env:MC_WORLD_DIR = Join-Path $RunDir 'world'
+    $env:RCON_PORT = '25576'
+
+    $server = Start-TestServer -RunDir $RunDir -Java $Java
+    try {
+        if (-not (Wait-ServerReady -Log $server.Log -TimeoutSec $BootTimeoutSec)) {
+            Stop-E2E '起服超时（w4g）' "看 $($server.Log)"
+        }
+        if (-not (Test-RconReady)) { Stop-E2E 'RCON 未就绪（w4g）' '检查 server.properties 的 enable-rcon / rcon.password。' }
+        Add-Result 'w4g：起服就绪（Done ( + RCON 可用）' $true "日志 $($server.Log)"
+
+        Invoke-Rcon -Command 'difficulty peaceful' | Out-Null
+        Invoke-Rcon -Command 'gamerule doMobSpawning false' | Out-Null
+        Invoke-Rcon -Command 'gamerule doDaylightCycle false' | Out-Null
+        Invoke-Rcon -Command 'time set day' | Out-Null
+        Invoke-Rcon -Command 'kill @e[type=!player]' -AllowFail | Out-Null
+        Add-Result 'w4g：场地已静默（peaceful + 关刷怪 + 白天）' $true ''
+
+        Invoke-LiveScript -Script $tunnelScript -LogName 'scenario-w4g-tunnel-climb.log' -RunDir $RunDir `
+            -Title 'w4g 隧道 + 梯子攀爬真机'
+
+        Invoke-LiveScript -Script $waterScript -LogName 'scenario-w4g-deepwater.log' -RunDir $RunDir `
+            -Title 'w4g 深水横渡真机' -ExtraArgs @('10')
+    }
+    finally {
+        $stopped = Stop-TestServer -Server $server
+        Add-Result 'w4g：停服（优雅退出）' $stopped 'RCON stop → java 进程退出'
+    }
+}
 function Invoke-IdleScenario {
     param([string]$RunDir, [string]$Java)
 
@@ -982,6 +1022,9 @@ try {
         }
         elseif ($sc -eq 'restart') {
             Invoke-RestartScenario -RunDir $runDir -Java $Java -RconPassword $rconPass
+        }
+        elseif ($sc -eq 'w4g') {
+            Invoke-W4gScenario -RunDir $runDir -Java $Java
         }
         elseif ($sc -eq 'firstnight') {
             # t7 真机回归：入服 / 跟随 / 采集核对背包 / 取消 / 停服 + 冷备三维度校验
