@@ -26,27 +26,28 @@
 - [x] **W4f: executor strategy**
   - 只抽脚位/面位换算、到达判断、规划错误映射、停滞判断
   - `walkTo/execStep` 和所有 bot 动作继续留在 agent 层
-- [ ] **W4g: live gate**
-  - [x] 隔离服 `request-terrain` 真实面板闭环：`e2e_first_contact_live` 在 `!survey(32)` 后解码 base64，firstnight **55/55**，`count=3205 / dtype=int16 / pos=types=3205`
-  - [x] 隔离服隧道 + 梯子攀爬：`w4g` 场景 **5/5**，隧道前进 1.08 格、梯子 ΔY=4.06
-  - [x] 隔离服深水横渡：10/10 通过，10/10 有 `swim-step`，无 pillar/clear-feet
-  - [x] 主世界 S3 受控 3×3 平台：曾通过 9/9（RCON 造场、实测 9 格）
-  - [ ] 主世界 S2 砍 8 橡木：**未通过**。2026-12-01 带 64 dirt 垫脚复跑仍只拿到 **7/8**，516s `TIMEOUT`；更早样本为 6/8、5/8、3/8
-  - [ ] W4g 整体仍不能标记完成：真实水岸仍出现 `swim(...) TIMEOUT` / `NO_TARGET`，需继续修导航或明确接受该真实地形失败
-## Live gate evidence (2026-12-01)
+- [x] **W4g: live gate**
+  - [x] 隔离服 `request-terrain` 真实面板闭环：`!survey(32)` 后解码 base64，firstnight **55/55**，`count=3205 / dtype=int16 / pos=types=3205`
+  - [x] 隔离服 `w4g`：**44/44**；隧道/梯子通过，深水 **10/10**，60 个成功 `swim-step`、0 个失败 `swim-step`、pillar/clear-feet 均为 0
+  - [x] 主世界 S2：**8/8，204.9s**；场地 raw=41 个橡木、8 个可达目标（32 格扫描/规划半径）
+  - [x] 主世界 S3：5×5 受控场地准备，3×3 平台 **9/9** 核验通过
+  - [x] W4g 整体完成；此前 7/8 / 516s 的失败现场已被“连续 swim 有界化 + 对角 8 邻域 + 树根可达门禁”修复
+### Live gate evidence (2026-12-01 final)
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/e2e.ps1 -Scenario firstnight
+node tools/unit_all.mjs                 # 212/212, 5 skipped
+npm run gate                            # PASS
+npm run lint:tools                      # PASS
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/e2e.ps1 -Scenario w4g
-node tools/test_real_terrain.mjs
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/e2e.ps1 -Scenario firstnight
+node tools/test_real_terrain.mjs        # S2 8/8 204.9s; S3 9/9
 ```
 
-- 隔离服 firstnight：**55/55**；面板 `request-terrain` 解码 `count=3205`，base64 长度与 dtype 对齐
-- 隔离服 w4g：**27/27**；隧道、梯子、深水 10/10
-- 主世界 S2：**未通过**，带 64 dirt 复跑 **7/8 / 516s / TIMEOUT**；现场仍有 `swim(...) TIMEOUT`、`NO_TARGET`
-- 主世界 S3：受控 3×3 场地曾 **9/9**；本轮 S3 受远处造场影响出现 OUT_OF_REACH，不能把它当成稳定通过
-- 主世界测试前冷备：`data/backups/w4g-pre/world-20261201-131020`，`verify-world-backup.ps1` **138/138**
-- 测试后主世界已从该冷备恢复；测试服/主服均无残留 java
+- 最终隔离服：`w4g 44/44`，`firstnight 55/55`
+- 最终主世界 trace：`data/tmp/w4g-s2-final-trace.jsonl`（191 行）；S2 报数=8、实际=8、code=OK
+- 最终 S3：`3×3` 平台报数=9/9、实测=9/9；5×5 清空+草方块底板
+- 最终冷备：`data/backups/w4g-final-live/world-20261201-201004`，`verify-world-backup.ps1` **153/153**
+- 测试后已从该冷备恢复 `world` / `world_nether` / `world_the_end`；确认 **0 java 进程、25565/25575 无监听、probe 不在 ops/whitelist**
 ## Non-negotiable invariants
 
 - `scanSphere` 单事务；失败必须 ROLLBACK 且不拿旧地图继续规划。
