@@ -312,14 +312,14 @@ async function runTest() {
         flushTrace();
     }
 
-    // ---- S3：3×3 平台
-    // 真实地形里通常没有现成的 3×3 空地；按方案用 RCON 在 bot 附近造一个
-    // **地面已核验为实心**的受控场地，再验证放置链，而不是靠选点运气。
+    // ---- S3：5×5 受控场地内验证 3×3 平台
+    // 真实地形里通常没有现成的 3×3 空地；按方案用 RCON 在 bot 附近清出 5×5 并铺满草地，
+    // **地面已核验为实心**后再验证放置链，而不是靠选点运气。
     if (shuttingDown) return;
     const p0 = bot.entity.position.floored();
     const spot = { x: p0.x + 2, y: p0.y, z: p0.z + 2 };
-    await RC(`fill ${spot.x - 1} ${spot.y} ${spot.z - 1} ${spot.x + 1} ${spot.y + 2} ${spot.z + 1} air`);
-    await RC(`fill ${spot.x - 1} ${spot.y - 1} ${spot.z - 1} ${spot.x + 1} ${spot.y - 1} ${spot.z + 1} grass_block`);
+    await RC(`fill ${spot.x - 2} ${spot.y} ${spot.z - 2} ${spot.x + 2} ${spot.y + 2} ${spot.z + 2} air`);
+    await RC(`fill ${spot.x - 2} ${spot.y - 1} ${spot.z - 2} ${spot.x + 2} ${spot.y - 1} ${spot.z + 2} grass_block`);
     await sleep(1000);
     let okCells = 0, floorCells = 0;
     for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
