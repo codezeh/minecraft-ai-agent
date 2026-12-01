@@ -550,6 +550,59 @@ function assertResult(name, r) {
     }
 }
 
+// ── 25e. swimStep：对角 8-neighbor 目标能真的斜向游进并出水 ────────────
+{
+    const bot = makeFakeBot({
+        world: worldOf([[1, 61, 1, 'water'], [1, 62, 1, 'water']]),
+        unloaded: 'air',
+    });
+    const target = { x: 1, y: 61, z: 1 };
+    bot.entity.position = new Vec3(0.5, 61.2, 0.5);
+    const start = { x: bot.entity.position.x, z: bot.entity.position.z };
+    let lookPoint = null;
+    let bothKeys = false;
+    bot.lookAt = (point) => {
+        lookPoint = { x: point.x, z: point.z };
+        return Promise.resolve();
+    };
+    const baseSetControl = bot.setControlState;
+    bot.setControlState = (key, on) => {
+        baseSetControl(key, on);
+        if (bot.__controls.get('forward') && bot.__controls.get('jump')) bothKeys = true;
+    };
+
+    const physics = setInterval(() => {
+        const p = bot.entity.position;
+        if (bot.__controls.get('forward') && lookPoint) {
+            p.x += Math.sign(lookPoint.x - p.x) * 0.2;
+            p.z += Math.sign(lookPoint.z - p.z) * 0.2;
+        }
+        if (bot.__controls.get('jump')) p.y = Math.min(62.1, p.y + 0.025);
+    }, 10);
+
+    let r;
+    try {
+        r = await swimStep(bot, { pos: target }, { timeoutMs: 1000 });
+    } finally {
+        clearInterval(physics);
+    }
+    const p = bot.entity.position;
+    const dist = p ? Math.hypot(p.x - 1.5, p.z - 1.5) : Infinity;
+    const movedDiagonal = p && p.x - start.x >= 0.5 && p.z - start.z >= 0.5;
+    if (assertResult('swimStep 对角目标', r) && r.ok && lookPoint
+        && lookPoint.x === 1.5 && lookPoint.z === 1.5
+        && bothKeys && movedDiagonal && dist <= SWIM_ARRIVE_XZ
+        && p.y >= 62 && bot.__controls.size === 0) {
+        okCase('swimStep 对角 8-neighbor → 斜向位移、进格并出水', JSON.stringify({
+            lookPoint, to: { x: +p.x.toFixed(2), y: +p.y.toFixed(2), z: +p.z.toFixed(2) },
+        }));
+    } else {
+        badCase('swimStep 对角 8-neighbor', {
+            code: r.code, lookPoint, bothKeys, movedDiagonal, dist,
+            pos: p ? { x: p.x, y: p.y, z: p.z } : null, controls: [...bot.__controls.keys()],
+        });
+    }
+}
 // ── 25c. swimStep：lookAt 抛错 → TIMEOUT 合同码，按任何移动键之前返回 ───
 {
     const bot = makeFakeBot({

@@ -1,7 +1,7 @@
 /**
  * 动作：水面过河的单步（M6 P1）。**严格照 05_navigation.md 末节「水面过河：单独的 swim 步」实现。**
  *
- *   swimStep(cell)  同一格或水平正交相邻一格是水面 → lookAt 格心 → 有界接近 → 原地浮出水面
+ *   swimStep(cell)  同一格或任意水平 8-neighbor 是水面 → lookAt 格心 → 有界接近 → 原地浮出水面
  *
  * 规范原文逐条对应（05 末节）：
  *   ① "落点是 T.WATER 的边一律是 swim（水面上四邻移动、从岸上下水都算）"
@@ -71,7 +71,7 @@ function headAboveWater(bot) {
  * @param {object} opts { timeoutMs = 8000 }
  * @returns ActionResult
  *   ok        → data: { cell, from, to, costMs }
- *   NO_TARGET 目标格无效 / 那格不是水 / 不是同格或水平正交相邻格 —— 与 BLOCKED 的区别：BLOCKED 是"要做但做不成"，
+ *   NO_TARGET 目标格无效 / 那格不是水 / 超出同格或水平 8-neighbor —— 与 BLOCKED 的区别：BLOCKED 是"要做但做不成"，
  *             这里是"给错了地方"（本动作只处理水面）
  *   TIMEOUT   在时限内没能在目标格内浮上水面 / 转向失败 / 当前位置不可用 —— 与 BLOCKED 的区别：
  *             BLOCKED 是"立刻做不了"（被挡住），TIMEOUT 是"一直在尝试但没到"
@@ -99,10 +99,12 @@ export async function swimStep(bot, cell, opts = {}) {
         });
     }
     const feetCell = { x: Math.floor(p0.x), y: Math.floor(p0.y), z: Math.floor(p0.z) };
-    const horizontalSteps = Math.abs(target.x - feetCell.x) + Math.abs(target.z - feetCell.z);
-    if (horizontalSteps > 1) {
-        return fail('NO_TARGET', `目标不是同一格或水平相邻格（曼哈顿距离=${horizontalSteps}）`, {
-            cell: target, feetCell, horizontalSteps,
+    const dxSteps = Math.abs(target.x - feetCell.x);
+    const dzSteps = Math.abs(target.z - feetCell.z);
+    const chebyshevSteps = Math.max(dxSteps, dzSteps);
+    if (chebyshevSteps > 1) {
+        return fail('NO_TARGET', `目标超出同一格或水平 8-neighbor（Chebyshev 距离=${chebyshevSteps}）`, {
+            cell: target, feetCell, dxSteps, dzSteps, chebyshevSteps,
         });
     }
     const from = { x: p0.x, y: p0.y, z: p0.z };
