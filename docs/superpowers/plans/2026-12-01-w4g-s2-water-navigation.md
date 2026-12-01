@@ -332,9 +332,16 @@ trace: data/tmp/w4g-s2-final-trace.jsonl (191 rows)
 
 已将 `docs/superpowers/plans/2026-11-30-w4-terrain-navigation.md` 的 W4g 勾为完成，并写入最终证据：S2 8/8（8 分钟）、S3 9/9、request-terrain 55/55、w4g 44/44。
 
-- [ ] **Step 4: stamp、提交、推送**
+- [x] **Step 4: stamp、提交、推送**
 
-`compat.lock.json` 已按 child `a4bd2d8` stamp；本地 docs/lock 提交后，推送父仓 `codex/p1-board-contract-panel` 与子仓 `mine/codex/p1-board-contract`，再检查 `compat-lock --verify`。
+`compat.lock.json` 已按 child `a4bd2d8` stamp，`compat-lock --verify` 通过。已推送：
+
+```text
+child:  a4bd2d8  mine/codex/p1-board-contract
+parent: 6bab2c9  origin/codex/p1-board-contract-panel
+```
+
+本勾选为推送后的 docs-only 收尾提交。
 ## Self-Review
 
 - 覆盖性：Task 1 固定水岸，Task 2 修水岸，Task 3 记录 S2 trace，Task 4 对齐可达目标，Task 5 稳定 S3，Task 6 全量验收。
