@@ -799,8 +799,10 @@ function Invoke-W4gScenario {
 
     $tunnelScript = Join-Path $MindDir 'tools/w4g_tunnel_climb_live.mjs'
     $waterScript = Join-Path $MindDir 'tools/bench_deepwater.mjs'
+    $bankScript   = Join-Path $MindDir 'tools/w4g_swim_bank_live.mjs'
     if (-not (Test-Path -LiteralPath $tunnelScript)) { Stop-E2E "找不到 $tunnelScript" 'mindcraft 仓库不完整。' }
     if (-not (Test-Path -LiteralPath $waterScript)) { Stop-E2E "找不到 $waterScript" 'mindcraft 仓库不完整。' }
+    if (-not (Test-Path -LiteralPath $bankScript)) { Stop-E2E "找不到 $bankScript" 'mindcraft 仓库不完整。' }
 
     $env:MC_BOTS_ROOT = Join-Path $RunDir 'bots'
     $env:MC_WORLD_DIR = Join-Path $RunDir 'world'
@@ -826,6 +828,9 @@ function Invoke-W4gScenario {
 
         Invoke-LiveScript -Script $waterScript -LogName 'scenario-w4g-deepwater.log' -RunDir $RunDir `
             -Title 'w4g 深水横渡真机' -ExtraArgs @('10')
+
+        Invoke-LiveScript -Script $bankScript -LogName 'scenario-w4g-swim-bank.log' -RunDir $RunDir `
+            -Title 'w4g 低岸水边过渡真机'
     }
     finally {
         $stopped = Stop-TestServer -Server $server
