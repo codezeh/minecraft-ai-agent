@@ -7,6 +7,8 @@ import { rcon } from './rcon.mjs';
 import { collect } from '../src/agent/library/flow_collect.js';
 import { placePlatform } from '../src/agent/library/flow_platform.js';
 import { countItem, blockAt, findBlocks } from '../src/agent/library/query_perceive.js';
+import { mapDirOf } from '../src/agent/library/bot_paths.js';
+import { surveyArea } from '../src/agent/library/skills.js';
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const RC = (c) => rcon(c, { port: 25575 });
@@ -60,17 +62,20 @@ bot.once('spawn', async () => {
     // ---- 选点：从出生点出发，不传送（tp 在真实地形下反复被踢）。
     // 出生点本来就在森林里，直接扫附近的树。
     STAGE = 'scan';
-    console.log(`        出生点 ${bot.entity.position.floored()}，半径 64 内 oak_log: ${findBlocks(bot, 'oak_log', 64, 200).length}`);
+    const mapDir = mapDirOf(bot);
+    const survey = surveyArea(bot, 32);
+    console.log(`        出生点 ${bot.entity.position.floored()}，半径 64 内 oak_log: ${findBlocks(bot, 'oak_log', 64, 200).length}；地形扫描=${survey?.summary ? 'ok' : 'unknown'}`);
 
     // ---- S2：砍 8 个橡木（8 分钟判据）
     STAGE='s2-setup';
     await RC('clear probe');
     await RC('give probe iron_axe 1');
+    await RC('give probe dirt 64');
     await sleep(800);
     const before = countItem(bot, 'oak_log');
     const t2 = Date.now();
     STAGE='s2-collect';
-    const r2 = await collect(bot, 'oak_log', 8, { deadlineMs: 8 * 60 * 1000 });
+    const r2 = await collect(bot, 'oak_log', 8, { deadlineMs: 8 * 60 * 1000, mapDir });
     const dt2 = Date.now() - t2;
     const gained = countItem(bot, 'oak_log') - before;
     const honest2 = r2.ok && r2.data?.count === gained;
@@ -78,53 +83,34 @@ bot.once('spawn', async () => {
         `报数=${r2.data?.count} 实际=${gained} 用时=${(dt2 / 1000).toFixed(1)}s code=${r2.code} ${r2.message ?? ''}`);
 
     // ---- S3：3×3 平台
-    // 真实地形里通常没有现成的 3×3 空地，按方案「场景可以用 RCON 造」的纪律：
-    // 附近挑一个地面最平的中心，清掉 9 格上方，再铺。这才是公平的放置测试。
-    let spot = null;
-    let bestScore = -1;
+    // 真实地形里通常没有现成的 3×3 空地；按方案用 RCON 在 bot 附近造一个
+    // **地面已核验为实心**的受控场地，再验证放置链，而不是靠选点运气。
     const p0 = bot.entity.position.floored();
-    for (let dx = -6; dx <= 6; dx++) {
-        for (let dz = -6; dz <= 6; dz++) {
-            const cx = p0.x + dx, cz = p0.z + dz;
-            const ground = blockAt(bot, { x: cx, y: p0.y - 1, z: cz });
-            const solidGround = ground && !['air', 'water', 'lava', 'oak_leaves'].includes(ground.name);
-            if (!solidGround) continue;
-            let score = 0;
-            for (let ax = -1; ax <= 1; ax++) for (let az = -1; az <= 1; az++) {
-                const g2 = blockAt(bot, { x: cx + ax, y: p0.y - 1, z: cz + az });
-                const solid2 = g2 && !['air', 'water', 'lava', 'oak_leaves'].includes(g2.name);
-                if (!solid2) continue;
-                score++;   // 地面越连续越好
-            }
-            if (score > bestScore) { bestScore = score; spot = { x: cx, y: p0.y, z: cz }; }
-        }
+    const spot = { x: p0.x + 2, y: p0.y, z: p0.z + 2 };
+    await RC(`fill ${spot.x - 1} ${spot.y} ${spot.z - 1} ${spot.x + 1} ${spot.y + 2} ${spot.z + 1} air`);
+    await RC(`fill ${spot.x - 1} ${spot.y - 1} ${spot.z - 1} ${spot.x + 1} ${spot.y - 1} ${spot.z + 1} grass_block`);
+    await sleep(1000);
+    let okCells = 0, floorCells = 0;
+    for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+        const air = blockAt(bot, { x: spot.x + dx, y: spot.y, z: spot.z + dz });
+        const floor = blockAt(bot, { x: spot.x + dx, y: spot.y - 1, z: spot.z + dz });
+        if (air && ['air', 'cave_air', 'short_grass', 'tall_grass'].includes(air.name)) okCells++;
+        if (floor && floor.name === 'grass_block') floorCells++;
     }
-    if (!spot) {
-        check('S3 主世界 3×3 平台', false, '附近找不到像样的地面');
-    } else {
-        // 清出 3×3 × 2 格高的空间（树叶/草），并保证地面实心
-        await RC(`fill ${spot.x - 1} ${spot.y} ${spot.z - 1} ${spot.x + 1} ${spot.y + 1} ${spot.z + 1} air`);
-        await RC(`fill ${spot.x - 1} ${spot.y - 1} ${spot.z - 1} ${spot.x + 1} ${spot.y - 1} ${spot.z + 1} grass_block`);
-        await sleep(600);
-        let okCells = 0;
-        for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
-            const b = blockAt(bot, { x: spot.x + dx, y: spot.y, z: spot.z + dz });
-            if (b && ['air', 'cave_air', 'short_grass', 'tall_grass'].includes(b.name)) okCells++;
-        }
-        await RC('give probe oak_planks 64');
-        await sleep(500);
-        const t3 = Date.now();
-        STAGE='s3-place';
-        const r3 = await placePlatform(bot, 'oak_planks', spot);
-        const dt3 = Date.now() - t3;
-        let verified = 0;
-        for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
-            if (blockAt(bot, { x: spot.x + dx, y: spot.y, z: spot.z + dz })?.name === 'oak_planks') verified++;
-        }
-        check('S3 主世界 3×3 平台（9 格核验）', r3.ok && verified === 9,
-            `报数=${r3.data?.placed}/9 实测=${verified}/9 用时=${(dt3 / 1000).toFixed(1)}s 空地=${okCells}/9 code=${r3.code} ${r3.message ?? ''}`);
+    check('S3 场地：3×3 地面已核验（空中读数只作诊断）', floorCells === 9,
+        `air=${okCells}/9 floor=${floorCells}/9 center=${spot.x},${spot.y},${spot.z}`);
+    await RC('give probe oak_planks 64');
+    await sleep(500);
+    const t3 = Date.now();
+    STAGE='s3-place';
+    const r3 = await placePlatform(bot, 'oak_planks', spot);
+    const dt3 = Date.now() - t3;
+    let verified = 0;
+    for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+        if (blockAt(bot, { x: spot.x + dx, y: spot.y, z: spot.z + dz })?.name === 'oak_planks') verified++;
     }
-
+    check('S3 主世界 3×3 平台（9 格核验）', r3.ok && verified === 9,
+        `报数=${r3.data?.placed}/9 实测=${verified}/9 用时=${(dt3 / 1000).toFixed(1)}s 空地=${okCells}/9 code=${r3.code} ${r3.message ?? ''} failed=${JSON.stringify(r3.data?.failed ?? [])}`);
     await RC('clear probe');
     console.log(`\n合计 ${passed} PASS / ${failed} FAIL`);
     bot.quit();

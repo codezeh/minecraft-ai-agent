@@ -699,6 +699,74 @@ chk('步骤2b 任务结束后她真的停手（4 秒内位移 < 2 格）', moved
     `位移=${round1(movedAfterStop)} 格`);
 
 // ══════════════════════════════════════════════════════════════════
+// 5c) request-terrain（W4g）：真实面板 -> controller/service -> agent -> base64
+// ══════════════════════════════════════════════════════════════════
+async function requestTerrainOnce(opts) {
+    return await new Promise((resolve) => {
+        let done = false;
+        const timer = setTimeout(() => {
+            if (done) return;
+            done = true;
+            resolve({ ok: false, code: 'ACK_TIMEOUT' });
+        }, 20000);
+        panel.emit('request-terrain', BOT, opts, (res) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            resolve(res && typeof res === 'object' ? res : { ok: false, code: 'BAD_ACK' });
+        });
+    });
+}
+
+const surveyAck = await panelSay('!survey(32)');
+chk('步骤2c 面板触发 !survey(32) 生成地形库', !!surveyAck.ok, JSON.stringify(surveyAck));
+await waitIdle(60000);
+
+let terrain = null;
+for (let i = 0; i < 30; i++) {
+    terrain = await requestTerrainOnce({ mode: 'around', radius: 48, lod: 1 });
+    if (terrain.ok || terrain.reason !== 'no_terrain_data') break;
+    await sleep(1000);
+}
+
+const terrainPosBytes = terrain?.pos ? Buffer.from(terrain.pos, 'base64') : Buffer.alloc(0);
+const terrainTypeBytes = terrain?.types ? Buffer.from(terrain.types, 'base64') : Buffer.alloc(0);
+const terrainBytesPerValue = terrain?.dtype === 'int32' ? 4 : 2;
+const terrainPosCount = terrainPosBytes.length > 0 && terrainPosBytes.length % (terrainBytesPerValue * 3) === 0
+    ? terrainPosBytes.length / (terrainBytesPerValue * 3) : -1;
+const terrainTypeCount = terrainTypeBytes.length;
+let terrainOutside = 0;
+if (terrainPosCount > 0) {
+    const copy = terrainPosBytes.buffer.slice(terrainPosBytes.byteOffset, terrainPosBytes.byteOffset + terrainPosBytes.byteLength);
+    const terrainValues = terrain.dtype === 'int32' ? new Int32Array(copy) : new Int16Array(copy);
+    const b = terrain.bbox ?? {};
+    for (let i = 0; i + 2 < terrainValues.length; i += 3) {
+        const x = terrain.origin[0] + terrainValues[i];
+        const y = terrain.origin[1] + terrainValues[i + 1];
+        const z = terrain.origin[2] + terrainValues[i + 2];
+        if (x < b.x0 || x > b.x1 || y < b.y0 || y > b.y1 || z < b.z0 || z > b.z1) terrainOutside++;
+    }
+}
+const terrainShapeOk = !!(
+    terrain && terrain.ok
+    && terrain.mode === 'around'
+    && Number.isInteger(terrain.lod) && terrain.lod >= 1 && terrain.lod <= 8
+    && terrain.origin && terrain.origin.length === 3
+    && terrain.bbox && Number.isFinite(terrain.bbox.x0) && Number.isFinite(terrain.bbox.x1)
+    && Number.isFinite(terrain.bbox.z0) && Number.isFinite(terrain.bbox.z1)
+    && Number.isInteger(terrain.count) && terrain.count > 0
+    && terrainPosCount === terrain.count
+    && terrainTypeCount === terrain.count
+    && terrainOutside === 0
+    && Array.isArray(terrain.fails)
+    && typeof terrain.ms === 'number'
+);
+chk('步骤2c 真机 request-terrain 响应和 base64 解码可用',
+    terrainShapeOk,
+    terrainShapeOk
+        ? `count=${terrain.count} dtype=${terrain.dtype} pos=${terrainPosCount} types=${terrainTypeCount} lod=${terrain.lod} ms=${terrain.ms}`
+        : `terrain=${JSON.stringify({ ok: terrain?.ok, reason: terrain?.reason, count: terrain?.count, dtype: terrain?.dtype, posCount: terrainPosCount, typeCount: terrainTypeCount, outside: terrainOutside })}`);
+// ══════════════════════════════════════════════════════════════════
 // 6) 步骤 3：采集并核对背包
 //
 // 先造一片**确定存在**的橡木（不靠地形种子），再分两段测：
