@@ -165,6 +165,20 @@ export async function execStep(bot, step, opts = {}) {
     const dy = targetFeetY - Math.floor(p.y);   // 真实高差（正数=要往上）
     const dxz = Math.hypot(step.x + 0.5 - p.x, step.z + 0.5 - p.z);
 
+    // 液体不是可挖方块。必须在落点检查/dig 分支之前拒绝：
+    // 否则 `UNSAFE land-step-onto-water` 或 `NO_TOOL water` 会让 walkTo
+    // 反复规划同一条不可执行的边，采集目标永远绕不出去。
+    if (step.action === 'dig' || step.action === 'digdown') {
+        const earlyProbe = blockAt(bot, Math.floor(step.x), Math.floor(step.y), Math.floor(step.z));
+        if (earlyProbe && IS_LIQUID.test(earlyProbe.name)) {
+            return fail('NO_PATH', `规划目标是不能挖的液体 ${earlyProbe.name}，必须换路`, {
+                reason: 'liquid-dig',
+                block: earlyProbe.name,
+                pos: { x: Math.floor(step.x), y: Math.floor(step.y), z: Math.floor(step.z) },
+            });
+        }
+    }
+
     // ---- 挖通（向上）----
     // ---- 攀爬（梯子 / 藤蔓）----
     //
@@ -231,6 +245,15 @@ export async function execStep(bot, step, opts = {}) {
     // 那条路本来就不可能走通。现在直接判死，让上层立刻换路。
     if (step.action === 'dig' || step.action === 'digdown') {
         const probeB = blockAt(bot, Math.floor(step.x), Math.floor(step.y), Math.floor(step.z));
+        // 液体不是可挖方块。规划若仍给出 dig，立刻让上层换路；
+        // 否则执行器会反复把同一格报成 NO_TOOL，采集目标永远绕不出去。
+        if (probeB && IS_LIQUID.test(probeB.name)) {
+            return fail('NO_PATH', `规划目标是不能挖的液体 ${probeB.name}，换一条路或换目标`, {
+                reason: 'liquid-dig',
+                block: probeB.name,
+                pos: { x: Math.floor(step.x), y: Math.floor(step.y), z: Math.floor(step.z) },
+            });
+        }
         // 目标格已经是空气 → 没有"挖不动"这回事，别报 NO_TOOL
         // （旧代码对空气也做工具检查，于是 air → canDigWithInventory=false → NO_TOOL「挖不动 air」）
         if (probeB && !IS_AIR.has(probeB.name) && !canDigWithInventory(bot, probeB)) {
@@ -1248,6 +1271,14 @@ export async function walkTo(bot, dest, opts = {}) {
             if (!r.ok) {
                 lastErr = r.code ?? 'STEP_FAIL';
                 console.log(`[walkTo] 第${rounds}轮 步${i} ${step.action}(${step.x},${step.y},${step.z}) 失败: ${lastErr} ${r.message ?? ''}`);
+
+                // 规划把液体当成了 dig 目标：重试同一格不会成功，直接结束这一轮，
+                // 让 collect/上层换目标，不能把 16 轮预算耗在同一个水面上。
+                if (r.data?.reason === 'liquid-dig') {
+                    return fail('NO_PATH', r.message ?? '规划目标是不能挖的液体', {
+                        reason: 'liquid-dig', rounds, steps: stepsDone,
+                    });
+                }
 
                 // ★ 2026-10-28 改：**记失败，不删数据**。
                 //

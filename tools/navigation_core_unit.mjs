@@ -73,6 +73,35 @@ check('snapshot builder makes local surface keys and preserves global fail keys'
     snapshot.surfaces.size === 6 && snapshot.fails.get('8,64,0') === 3
     && snapshot.codec.key(0, 64, 0) >= 0);
 const pure = planVoxel(snapshot, { x: 0, y: 65, z: 0 }, { x: 5, y: 65, z: 0 }, { maxMs: Infinity, maxNodes: 1000 });
+const waterCodec = makeVoxelKeyCodec({ x0: 0, x1: 5, z0: 0, z1: 0, yLo: 64, yHi: 65 });
+const waterSurfaces = new Map();
+for (let x = 0; x <= 5; x++) waterSurfaces.set(waterCodec.key(x, 64, 0), x === 0 ? T.SOLID : T.WATER);
+const waterPlan = planVoxel({
+    surfaces: waterSurfaces, fails: new Map(), bounds: { x0: 0, x1: 5, z0: 0, z1: 0, yLo: 64, yHi: 65 },
+    codec: waterCodec, types: T,
+}, { x: 0, y: 65, z: 0 }, { x: 5, y: 65, z: 0 }, { maxMs: Infinity, maxNodes: 200, maxDrop: 1, maxClimb: 1 });
+check('water surface excludes impossible dig actions', waterPlan.ok === true
+    && waterPlan.path.some((p) => p.action === 'swim')
+    && !waterPlan.path.some((p) => p.action === 'dig'), JSON.stringify(waterPlan.path));
+const wetHeadSurfaces = new Map();
+const wetHeadCodec = makeVoxelKeyCodec({ x0: 0, x1: 2, z0: 0, z1: 0, yLo: 64, yHi: 65 });
+wetHeadSurfaces.set(wetHeadCodec.key(0, 64, 0), T.SOLID);
+wetHeadSurfaces.set(wetHeadCodec.key(1, 64, 0), T.SOLID);
+wetHeadSurfaces.set(wetHeadCodec.key(1, 65, 0), T.WATER);
+const wetHeadPlan = planVoxel({
+    surfaces: wetHeadSurfaces, fails: new Map(), bounds: { x0: 0, x1: 2, z0: 0, z1: 0, yLo: 64, yHi: 65 },
+    codec: wetHeadCodec, types: T,
+}, { x: 0, y: 65, z: 0 }, { x: 1, y: 65, z: 0 }, { maxMs: Infinity, maxNodes: 200, maxDrop: 1, maxClimb: 1 });
+check('dig never enters a column whose head is water', !wetHeadPlan.path.some((p) => p.action === 'dig'), JSON.stringify(wetHeadPlan.path));
+const unknownSurfaces = new Map();
+const unknownCodec = makeVoxelKeyCodec({ x0: 0, x1: 1, z0: 0, z1: 0, yLo: 64, yHi: 65 });
+unknownSurfaces.set(unknownCodec.key(0, 64, 0), T.SOLID);
+unknownSurfaces.set(unknownCodec.key(1, 64, 0), undefined);
+const unknownPlan = planVoxel({
+    surfaces: unknownSurfaces, fails: new Map(), bounds: { x0: 0, x1: 1, z0: 0, z1: 0, yLo: 64, yHi: 65 },
+    codec: unknownCodec, types: T,
+}, { x: 0, y: 65, z: 0 }, { x: 1, y: 65, z: 0 }, { maxMs: Infinity, maxNodes: 100, maxDrop: 1, maxClimb: 1 });
+check('unknown surface type cannot become a walkable or diggable step', !unknownPlan.path.some((p) => p.action === 'dig' || p.action === 'walk'), JSON.stringify(unknownPlan));
 check('planVoxel returns the frozen flat path without SQLite', pure.ok === true && pure.cost === 5
     && pure.path.map((p) => p.action).join(',') === 'start,walk,walk,walk,walk,walk');
 check('describePlan is the compatibility summary', describePlan(pure).includes('6 步') && describePlan(pure).includes('代价 5.0'));

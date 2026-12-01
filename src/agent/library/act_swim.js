@@ -40,11 +40,13 @@ function headAboveWater(bot) {
     const feetY = Math.floor(p.y);
     const at = (dy) => bot.blockAt?.(new Vec3(Math.floor(p.x), feetY + dy, Math.floor(p.z)), false)?.name ?? null;
     const feet = at(0);
+    const below = at(-1);
     const head = at(1);
     const isWater = (n) => typeof n === 'string' && /water/.test(n);
     const isAir = (n) => n == null || n === 'air' || n === 'cave_air' || n === 'void_air';
     // 脚在水里/水面、头那格是空气 → 头在水面上
-    return (isWater(feet) || isWater(head)) && isAir(head);
+    // 站在水面格上时，水在**脚下一格**，脚位本身是空气；不能只看脚位。
+    return (isWater(feet) || isWater(below) || isWater(head)) && isAir(head);
 }
 
 /**

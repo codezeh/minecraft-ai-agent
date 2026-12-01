@@ -154,11 +154,19 @@ export function planVoxel(snapshot, from, to, opts = {}, runtime = {}) {
                 const k = K(cur.x + dx, ny, cur.z + dz);
                 if (!surf.has(k)) continue;
                 const t = surf.get(k);
+                if (!Number.isInteger(t)) continue;
                 if (t === types.LAVA) continue;
                 const above = surf.get(K(cur.x + dx, ny + 1, cur.z + dz));
                 const submerged = above === types.WATER;
                 const curAbove = surf.get(K(cur.x, cur.y + 1, cur.z));
                 const iAmSubmerged = curAbove === types.WATER;
+                // 水下地面不是正常落点；保留可达性但用极高代价压到只有无路时才走。
+                let underwaterFloor = false;
+                if (t === types.SOLID) {
+                    for (let yy = ny + 1; yy <= ny + 8; yy++) {
+                        if (surf.get(K(cur.x + dx, yy, cur.z + dz)) === types.WATER) { underwaterFloor = true; break; }
+                    }
+                }
                 if (submerged && !iAmSubmerged) continue;
                 if (Math.abs(dy) > 1) {
                     const lo = Math.min(ny, cur.y), hi = Math.max(ny, cur.y);
@@ -176,7 +184,8 @@ export function planVoxel(snapshot, from, to, opts = {}, runtime = {}) {
                 let c = stepCost(dy) * mult;
                 if (t === types.CLIMBABLE) continue;
                 if (surf.get(K(cur.x + dx, ny + 1, cur.z + dz)) === types.LAVA) continue;
-                if (t === types.WATER) c += 0.8;
+                if (t === types.WATER) c += C3.water;
+                if (t === types.SUBMERGED || underwaterFloor) c += 1000;
                 if (t === types.BUILT) c += 4;
                 if (t === types.SUBMERGED) c += 40;
                 const fh = fails.get(`${cur.x + dx},${ny},${cur.z + dz}`);
@@ -193,8 +202,15 @@ export function planVoxel(snapshot, from, to, opts = {}, runtime = {}) {
                 const k = K(kx, cur.y + dy, kz);
                 if (!surf.has(k)) continue;
                 const t = surf.get(k);
-                if (t === types.LAVA) continue;
+                if (t === types.LAVA || t === types.WATER || t === types.SUBMERGED) continue;
                 const curT = surf.get(K(cur.x, cur.y, cur.z));
+                // 只有已知的实体/树叶/攀爬面才允许 dig。水面、水下和**未知类型**
+                // 都不能作为 dig 落点：未知类型会让执行器看到实际水方块后反复 DIG_FAIL。
+                const diggableType = t === types.SOLID || t === types.BUILT
+                    || t === types.LEAVES || t === types.CLIMBABLE;
+                if (!diggableType || curT === types.WATER || curT === types.SUBMERGED) continue;
+                const targetHead = surf.get(K(kx, cur.y + dy + 1, kz));
+                if (targetHead === types.WATER || targetHead === types.SUBMERGED) continue;
                 const inWaterish = curT === types.WATER || t === types.WATER;
                 if (inWaterish && dy > 6) continue;
                 const digCells = dy + (dx || dz ? 1 : 0);

@@ -11,6 +11,7 @@ export const C3 = {
     climbPer: 1.5,
     placePer: 3,
     forbidden: Infinity,
+    water: 8,
 };
 
 export function stepCost(dy) {

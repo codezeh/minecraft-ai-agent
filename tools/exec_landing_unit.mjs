@@ -138,7 +138,29 @@ const types = (ev) => ev.map((e) => e.type).join(',');
     try { rmSync(blocker, { force: true }); } catch { /* ignore */ }
 }
 
+// 7. dig 目标实际是水 → 明确 NO_PATH，不报 NO_TOOL，也不移动
+{
+    const bot = makeFakeBot({
+        world: worldOf([[0, 63, 0, 'stone'], [1, 63, 0, 'water']]),
+        feet: { x: 0, y: 64, z: 0 }, posOffset: 0.5, gotoOffset: 0.5,
+        unloaded: 'air', registry: REG, diggable: (name) => name !== 'bedrock',
+    });
+    const r = await execStep(bot, { action: 'dig', x: 1, y: 63, z: 0 }, {});
+    check('dig 目标实际是水 → NO_PATH（不是 NO_TOOL/UNSAFE）', r.code === 'NO_PATH' && r.data?.reason === 'liquid-dig' && !bot.__moved,
+        `code=${r.code} reason=${r.data?.reason} moved=${bot.__moved}`);
+}
 console.log('============================================');
 console.log(`${pass}/${pass + fail} 个用例通过`);
+// 7. dig 目标实际是水 → 明确 NO_PATH，不报 NO_TOOL，也不移动
+{
+    const bot = makeFakeBot({
+        world: worldOf([[0, 63, 0, 'stone'], [1, 63, 0, 'water']]),
+        feet: { x: 0, y: 64, z: 0 }, posOffset: 0.5, gotoOffset: 0.5,
+        unloaded: 'air', registry: REG, diggable: (name) => name !== 'bedrock',
+    });
+    const r = await execStep(bot, { action: 'dig', x: 1, y: 63, z: 0 }, {});
+    check('dig 目标实际是水 → NO_PATH（不是 NO_TOOL/UNSAFE）', r.code === 'NO_PATH' && r.data?.reason === 'liquid-dig' && !bot.__moved,
+        `code=${r.code} reason=${r.data?.reason} moved=${bot.__moved}`);
+}
 console.log('============================================');
 process.exit(fail === 0 ? 0 : 1);
