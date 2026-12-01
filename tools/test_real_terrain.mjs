@@ -1,6 +1,6 @@
 // 主世界真实地形验收：S2（砍 8 个橡木）+ S3（3×3 平台）。
 // 用独立 probe 账号，不干扰 deepseek；只测代码在真实地形的成功率。
-// 选点：在几个锚点里找橡木最多的那个，避免落在你房子/仓库上。
+// 选点：出生点不足 8 个时，按固定锚点顺序找；仍不足就显式停止。
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import mineflayer from 'mineflayer';
@@ -72,16 +72,28 @@ const ANCHORS = [
 ];
 
 async function tp(x, y, z) {
-    // 不用传送：tp 在真实地形下反复触发 invalid_player_movement（客户端位置包与服务端不一致）。
-    // 改成「就走过去」：先把目标点告诉 pathfinder，让它自己走。
-    // 近距离（<60 格）时这比 tp 稳，而且更接近真实游玩。
-    const d = Math.hypot(bot.entity.position.x - x, bot.entity.position.z - z);
-    if (d < 6) { await sleep(500); return; }
+    // RCON 传送是服务端权威位置；位置和区块稳定后再扫描，避免数到旧区块。
+    await RC(`tp probe ${x} ${y} ${z}`);
+
+    let lastPos = '';
+    let stableSamples = 0;
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+        const p = bot.entity?.position;
+        const near = p && Math.hypot(p.x - x, p.z - z) <= 2;
+        const posKey = near ? `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}` : '';
+        if (posKey && posKey === lastPos) stableSamples++;
+        else stableSamples = posKey ? 1 : 0;
+        lastPos = posKey;
+        if (stableSamples >= 3) break;
+        await sleep(250);
+    }
+    if (stableSamples < 3) throw new Error(`tp 位置稳定超时 (${x},${y},${z})`);
+
     try {
-        const goal = new pf.goals.GoalNear(x, y, z, 3);
-        await withTimeout(bot.pathfinder.goto(goal), Math.min(120000, 2000 + d * 400));
+        await withTimeout(bot.waitForChunksToLoad(), 15000);
     } catch (e) {
-        console.log(`        [walk 警告] 走到 (${x},${z}) 失败: ${e.message}`);
+        console.warn(`        [tp] 区块稳定警告 (${x},${y},${z}): ${errText(e)}`);
     }
     await sleep(500);
 }
@@ -89,7 +101,7 @@ async function tp(x, y, z) {
 function withTimeout(promise, ms) {
     return Promise.race([
         promise,
-        new Promise((_, rej) => setTimeout(() => rej(new Error('walk timeout')), ms)),
+        new Promise((_, rej) => setTimeout(() => rej(new Error(`timeout after ${ms}ms`)), ms)),
     ]);
 }
 
@@ -101,12 +113,36 @@ async function runTest() {
     if (shuttingDown) return;
     bot.interrupt_code = false;
 
-    // ---- 选点：从出生点出发，不传送（tp 在真实地形下反复被踢）。
-    // 出生点本来就在森林里，直接扫附近的树。
+    // ---- 选点：出生点优先；不足 8 个时按固定锚点顺序重试。
     STAGE = 'scan';
     const mapDir = mapDirOf(bot);
-    const survey = surveyArea(bot, 32);
-    console.log(`        出生点 ${bot.entity.position.floored()}，半径 64 内 oak_log: ${findBlocks(bot, 'oak_log', 64, 200).length}；地形扫描=${survey?.summary ? 'ok' : 'unknown'}`);
+    let survey = surveyArea(bot, 32);
+    let targetCount = findBlocks(bot, 'oak_log', 32, 400).length;
+    let site = `spawn@${bot.entity.position.floored()}`;
+    console.log(`        出生点 ${bot.entity.position.floored()}，半径 32 内 oak_log: ${targetCount}；地形扫描=${survey?.summary ? 'ok' : 'unknown'}`);
+
+    for (const [x, y, z] of ANCHORS) {
+        if (targetCount >= 8) break;
+        console.log(`        S2 场地不足，尝试锚点 (${x},${y},${z})`);
+        try {
+            await tp(x, y, z);
+            if (shuttingDown) return;
+            survey = surveyArea(bot, 32);
+            targetCount = findBlocks(bot, 'oak_log', 32, 400).length;
+            site = `anchor@${x},${y},${z}`;
+            console.log(`        锚点 (${x},${y},${z}) 半径 32 内 oak_log: ${targetCount}；地形扫描=${survey?.summary ? 'ok' : 'unknown'}`);
+        } catch (e) {
+            console.log(`        [tp 警告] 锚点 (${x},${y},${z}) 失败: ${errText(e)}`);
+        }
+    }
+    if (shuttingDown) return;
+
+    check('S2 场地：32 格内至少 8 个橡木目标', targetCount >= 8,
+        `count=${targetCount} site=${site} radius=32`);
+    if (targetCount < 8) {
+        check('S2 场地：可达目标不足，停止', false, `count=${targetCount} site=${site}`);
+        return;
+    }
 
     // ---- S2：砍 8 个橡木（8 分钟判据）
     STAGE='s2-setup';
@@ -148,6 +184,7 @@ async function runTest() {
     try {
         r2 = await collect(bot, 'oak_log', 8, {
             deadlineMs: 8 * 60 * 1000,
+            radius: 32,
             mapDir,
             onEvent,
         });
