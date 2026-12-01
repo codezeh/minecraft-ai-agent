@@ -41,6 +41,7 @@ import { movedEnough, realMove } from './query_stuck.js';
 import { pillarUpOnce } from './act_pillar.js';
 import { pauseGoalModes, restoreGoalModes } from './modes.js';
 import { holdKey, releaseAll } from './atom_input_move.js';
+import { lookAtPoint } from './atom_input_mouse.js';
 import { ARRIVAL, arrivalStatus, feetYToSurfaceY, mapPlanFailure, surfaceYToFeetY } from '../../logic/navigation/policy.js';
 import { isStalledMove } from '../../logic/navigation/stall.js';
 
@@ -665,8 +666,55 @@ export async function execStep(bot, step, opts = {}) {
         }
     }
 
+    // 从水面爬岸时要真正进入岸格，不能停在 GoalNear 的 0.8 边界上。
+    // 那里身体会一直泡在水里，随后的高度补齐会误触发垫柱/清水。
+    const waterExit = bot.entity.isInWater === true
+        && targetFeetY > Math.floor(bot.entity.position.y);
     const r = await moveToXZ(bot, { kind: 'point', posXZ: { x: step.x, z: step.z } },
         { tol: 0.8, timeout: 30000 });
+
+    // pathfinder 在贴岸水格会提前 resolve，身体仍泡在水里；这里用一次有界
+    // forward+jump 真正爬上目标岸格，避免后面的高度补齐在水里垫柱/清水。
+    if (r.ok && waterExit && bot.entity.isInWater === true) {
+        const fromWaterExit = {
+            x: bot.entity.position.x, y: bot.entity.position.y, z: bot.entity.position.z,
+        };
+        const targetCellX = Math.floor(step.x);
+        const targetCellZ = Math.floor(step.z);
+        const looked = await lookAtPoint(bot, {
+            x: targetCellX + 0.5,
+            y: bot.entity.position.y + 1.0,
+            z: targetCellZ + 0.5,
+        }, { force: true });
+        if (!looked.ok && looked.code === 'INTERRUPTED') return looked;
+        const climbed = await holdKey(bot, ['forward', 'jump'], {
+            until: () => {
+                const q = bot.entity.position;
+                if (!Number.isFinite(q?.x) || !Number.isFinite(q?.y) || !Number.isFinite(q?.z)) return false;
+                if (Math.floor(q.x) !== targetCellX || Math.floor(q.z) !== targetCellZ) return false;
+                if (Math.floor(q.y) < targetFeetY || bot.entity.isInWater === true) return false;
+                const feet = blockAt(bot, targetCellX, Math.floor(q.y), targetCellZ);
+                const below = blockAt(bot, targetCellX, Math.floor(q.y) - 1, targetCellZ);
+                return !IS_LIQUID.test(feet?.name ?? '') && !IS_LIQUID.test(below?.name ?? '');
+            },
+            timeout: 2000,
+            intervalMs: 20,
+        });
+        if (!climbed.ok) {
+            if (climbed.code === 'INTERRUPTED') return climbed;
+            const pNow = bot.entity.position;
+            return {
+                ok: false,
+                code: 'TIMEOUT',
+                message: '从水面爬上目标岸格超时',
+                data: {
+                    waterExit: true,
+                    from: { x: fromWaterExit.x, y: fromWaterExit.y, z: fromWaterExit.z },
+                    to: { x: pNow.x, y: pNow.y, z: pNow.z },
+                },
+            };
+        }
+    }
 
     // ---- 走完后校验高度 ----
     //

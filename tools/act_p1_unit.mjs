@@ -443,28 +443,66 @@ function assertResult(name, r) {
     } else badCase('swimStep 非水 → NO_TARGET', { code: r.code });
 }
 
-// ── 25. swimStep：按住 forward+jump 两个键（05 规格第②条）──────────
+// ── 25. swimStep：进格立即松前进，只按 jump 原地上浮 ─────────────────
 {
     const seen = new Set();
     const bot = makeFakeBot({
-        feet: { x: 0, y: 63, z: 0 },
-        // t68：`永远是 water`（两个分支都返回 water，其实等于常量）→ 只让**目标那格**是水。
-        //   以前读错格子也会拿到 water；现在读错位置拿到 air → 会被"目标不是水"挡下。
-        world: worldOf([[1, 62, 0, 'water']]),
+        // 目标格的水柱：脚下/头格是水，出水后头格变空气。
+        world: worldOf([[1, 61, 0, 'water'], [1, 62, 0, 'water']]),
         unloaded: 'air',
-        stubs: {
-            setControlState: (k, v) => { if (v) seen.add(k); if (bot.__controls) { if (v) bot.__controls.set(k, true); else bot.__controls.delete(k); } },
-            lookAt: async () => {},
-        },
+        stubs: { lookAt: async () => {} },
     });
-    // 让 until 立刻成立：把位置直接放到目标格中心、且头在水面上
     const target = { x: 1, y: 62, z: 0 };
-    bot.entity.position = new Vec3(target.x + 0.5, 62.1, target.z + 0.5);
-    const r = await swimStep(bot, { pos: target }, { timeoutMs: 800 });
-    const bothKeys = seen.has('forward') && seen.has('jump');
-    if (assertResult('swimStep 按键', r) && bothKeys) {
-        okCase('swimStep 同时按住 forward + jump（05 规格第②条）', JSON.stringify([...seen]));
-    } else badCase('swimStep 按键', { code: r.code, keys: [...seen] });
+    bot.entity.position = new Vec3(0.5, 61.2, 0.5); // 目标中心在 x=1.5；起始仍在西侧
+
+    let bothDuringApproach = false;
+    let forwardOffBeforeSurface = false;
+    let jumpOnlyWhileSubmerged = false;
+    let maxX = bot.entity.position.x;
+
+    // 用真实观察到的相对速度模拟：前进远快于上浮。旧实现等出水时会冲过整格。
+    const physics = setInterval(() => {
+        const p = bot.entity.position;
+        if (bot.__controls.has('forward')) p.x += 0.15;
+        if (bot.__controls.has('jump')) p.y = Math.min(62.1, p.y + 0.025);
+        maxX = Math.max(maxX, p.x);
+    }, 10);
+
+    bot.setControlState = (k, v) => {
+        if (v) {
+            seen.add(k);
+            bot.__controls.set(k, true);
+            if (bot.__controls.get('forward') && bot.__controls.get('jump')) bothDuringApproach = true;
+            if (!bot.__controls.get('forward') && bot.__controls.get('jump') && bot.entity.position.y < 62) {
+                jumpOnlyWhileSubmerged = true;
+            }
+        } else {
+            if (k === 'forward' && bot.entity.position.y < 62) forwardOffBeforeSurface = true;
+            bot.__controls.delete(k);
+        }
+    };
+    bot.getControlState = (k) => bot.__controls.get(k) === true;
+
+    let r;
+    try {
+        r = await swimStep(bot, { pos: target }, { timeoutMs: 800 });
+    } finally {
+        clearInterval(physics);
+    }
+    const controlsReleased = bot.__controls.size === 0;
+    // 模拟步长 0.15、20ms 轮询；允许越过格心一点，但绝不能继续冲到对岸。
+    const bounded = maxX <= 1.75;
+    if (assertResult('swimStep 分阶段', r) && r.ok && bothDuringApproach && forwardOffBeforeSurface
+        && jumpOnlyWhileSubmerged && bounded && controlsReleased) {
+        okCase('swimStep 进格立即松前进，只按 jump 原地上浮', JSON.stringify({
+            seen: [...seen], maxX: +maxX.toFixed(2), forwardOffBeforeSurface, jumpOnlyWhileSubmerged,
+        }));
+    } else {
+        badCase('swimStep 分阶段', {
+            code: r?.code, seen: [...seen], maxX: +maxX.toFixed(2), forwardOffBeforeSurface,
+            jumpOnlyWhileSubmerged, bounded, controlsReleased,
+        });
+    }
 }
 
 // ── 26. swimStep：进不去 → TIMEOUT（一直在试但没到，不是 BLOCKED）──

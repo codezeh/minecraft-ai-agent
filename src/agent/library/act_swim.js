@@ -1,23 +1,25 @@
 /**
  * 动作：水面过河的单步（M6 P1）。**严格照 05_navigation.md 末节「水面过河：单独的 swim 步」实现。**
  *
- *   swimStep(cell)  相邻一格是水面 → lookAt 格心（水平）→ holdKey(['forward','jump'],
- *                   {until: 进格且头在水面上}) → 在那一格浮着
+ *   swimStep(cell)  相邻一格是水面 → lookAt 格心（水平）→ 有界接近 → 原地浮出水面
  *
  * 规范原文逐条对应（05 末节）：
  *   ① "落点是 T.WATER 的边一律是 swim（水面上四邻移动、从岸上下水都算）"
- *      → 本动作**只处理"进到相邻那一格水面"**这一步；选哪条边、什么时候该 swim 是 path_3d/executor 的事。
+ *      → 本动作**只处理"进到相邻那一格水面"这一步**；选哪条边、什么时候该 swim 是 path_3d/executor 的事。
  *   ② "执行：朝目标格水平转头 → 同时按住前进和跳，直到进到那一格 → 松开"
- *      → lookAtPoint(格心，水平：yaw 用当前脚位高度，pitch=0 平视) + holdKey(['forward','jump'])。
+ *      → 接近阶段只按 forward+jump 到水平进格；进格后立刻松开前进，只按 jump 浮出水面。
  *   ③ "**不交给 pathfinder**：它走的时候每 tick 自己设控制键，会把按住的跳改掉"
  *      → 本动作只调 atom_input_move.holdKey，绝不碰 bot.pathfinder。
  *   ④ "到位判据：水平进格（≤ 0.5）且头在水面之上"
- *      → until 判据就是这两条，阈值取自下面两个常量。
+ *      → 最终成功必须同时满足这两条，阈值取自下面两个常量。
  *   ⑤ "00 §4 的'脚位 = 面位 + 1'只对实心面成立，浮在水里不适用"
  *      → 这里**不比 y 高度**，只用"水平 ≤ 0.5 + 头在水面上"。
  *
- * 为什么"按住跳"：prismarine-physics 里在水面按跳会把人顶到水面并保持不掉下去，
- * 同时"前进"负责水平位移。两者缺一：只按前进会沉底，只按跳会在原地上下浮。
+ * 为什么接近和上浮要拆开：连续跨水时，进入目标格的那一刻通常还在水下。
+ * 如果继续按前进等 `headAboveWater`，1 格宽的目标会被直接游穿；随后 8 秒一直加速，
+ * 实测能从 x≈5998 漂到 x≈6025。因此进入目标格就立即松开前进，只用 jump 原地上浮。
+ * 若残余速度把角色带出格，则在剩余时间内重新朝格心做有界修正；越界/远离时先停前进，
+ * 既不放宽 0.5 判据，也不把"后来重规划到岸"伪装成成功。
  */
 import Vec3 from 'vec3';
 import { ok, fail } from './contract.js';
@@ -26,6 +28,19 @@ import { lookAtPoint } from './atom_input_mouse.js';
 
 /** 水平到位阈值（05 末节："水平进格（≤ 0.5）"）。 */
 export const SWIM_ARRIVE_XZ = 0.5;
+
+/** 接近阶段检查得比默认 100ms 更勤，避免高速穿过 1 格宽目标。 */
+const SWIM_APPROACH_POLL_MS = 20;
+
+/** 成功阈值仍是 0.5；接近阶段收紧到 0.2，避免停在格边让下一步误判 0.8 内已到岸。 */
+const SWIM_APPROACH_XZ = 0.2;
+
+/** 最近点进入「到位阈值 + 0.75」后，距离反而变大就判定冲过头，立即松开前进。 */
+const SWIM_OVERSHOOT_WINDOW_XZ = SWIM_ARRIVE_XZ + 0.75;
+const SWIM_OVERSHOOT_DELTA_XZ = 0.1;
+
+/** 无论如何都不允许 swimStep 把角色送到目标格心 2.5 格以外。 */
+const SWIM_MAX_TARGET_DRIFT_XZ = 2.5;
 
 /**
  * 头是否在水面之上。
@@ -58,7 +73,7 @@ function headAboveWater(bot) {
  *   ok        → data: { cell, from, to, costMs }
  *   NO_TARGET 目标格无效 / 那格不是水 —— 与 BLOCKED 的区别：BLOCKED 是"要做但做不成"，
  *             这里是"给错了地方"（本动作只处理水面）
- *   TIMEOUT   按了前进+跳，但没能在时限内进格并浮上水面 —— 与 BLOCKED 的区别：
+ *   TIMEOUT   在时限内没能在目标格内浮上水面 —— 与 BLOCKED 的区别：
  *             BLOCKED 是"立刻做不了"（被挡住），TIMEOUT 是"一直在尝试但没到"
  *   INTERRUPTED 被取消
  *
@@ -67,6 +82,7 @@ function headAboveWater(bot) {
 export async function swimStep(bot, cell, opts = {}) {
     const { timeoutMs = 8000 } = opts;
     const t0 = Date.now();
+    const deadline = t0 + timeoutMs;
     if (bot?.interrupt_code) return fail('INTERRUPTED', '被取消了');
 
     const raw = cell?.pos ?? cell;
@@ -82,36 +98,110 @@ export async function swimStep(bot, cell, opts = {}) {
 
     const p0 = bot.entity?.position;
     const from = p0 ? { x: p0.x, y: p0.y, z: p0.z } : null;
-
-    // ② 朝目标格**水平**转头：看格心（x+0.5, z+0.5），y 用自己脚位 → pitch≈0 平视水面
     const cx = target.x + 0.5;
     const cz = target.z + 0.5;
-    const eyeY = (p0?.y ?? target.y) + 1.0;
-    // 转头也走输入原子（bot.look* 只许在 atom_input_* 里出现，02 §5 / A1）
-    await lookAtPoint(bot, { x: cx, y: eyeY, z: cz }, { force: true });
+    const horizontalDistance = (p) => p ? Math.hypot(p.x - cx, p.z - cz) : Infinity;
+    const inTarget = (p) => horizontalDistance(p) <= SWIM_ARRIVE_XZ;
+    const atTargetSurface = (p) => p != null && inTarget(p) && headAboveWater(bot);
+    const initialDistance = horizontalDistance(p0);
+    const maxDriftXZ = Math.max(SWIM_MAX_TARGET_DRIFT_XZ, initialDistance + 0.75);
 
-    // ④ 到位判据：水平进格（≤ SWIM_ARRIVE_XZ）且头在水面之上
-    const held = await holdKey(bot, ['forward', 'jump'], {
-        until: () => {
-            const p = bot.entity?.position;
-            if (!p) return false;
-            const inCell = Math.hypot(p.x - cx, p.z - cz) <= SWIM_ARRIVE_XZ;
-            return inCell && headAboveWater(bot);
-        },
-        timeout: timeoutMs,
-        intervalMs: 100,
-    });
-
-    const p1 = bot.entity?.position;
-    const to = p1 ? { x: p1.x, y: p1.y, z: p1.z } : null;
-    const costMs = Date.now() - t0;
-
-    if (!held.ok && held.code === 'INTERRUPTED') return fail('INTERRUPTED', '被取消了', { cell: target });
-    if (!held.ok) {
-        const inCell = p1 ? Math.hypot(p1.x - cx, p1.z - cz) <= SWIM_ARRIVE_XZ : false;
-        return fail('TIMEOUT', `游了 ${costMs}ms 没进格/没浮上水面（进格=${inCell}）`, {
-            cell: target, from, to, inCell, costMs,
+    const sampleTo = () => {
+        const p = bot.entity?.position;
+        return p ? { x: p.x, y: p.y, z: p.z } : null;
+    };
+    const success = () => {
+        const to = sampleTo();
+        return ok({ cell: target, from, to, costMs: Date.now() - t0 });
+    };
+    const timeout = (reason = 'not-arrived') => {
+        const p1 = bot.entity?.position;
+        const to = sampleTo();
+        const inCell = p1 ? inTarget(p1) : false;
+        const atSurface = p1 ? headAboveWater(bot) : false;
+        const costMs = Date.now() - t0;
+        return fail('TIMEOUT', `游了 ${costMs}ms 没在目标格内浮上水面（进格=${inCell}，头出水面=${atSurface}）`, {
+            cell: target, from, to, inCell, atSurface, costMs, reason,
         });
+    };
+    const remainingMs = () => Math.max(0, deadline - Date.now());
+
+    // 已在目标格且已出水时，不制造多余输入，直接成功。
+    if (atTargetSurface(p0)) return success();
+
+    while (remainingMs() > 0) {
+        if (bot?.interrupt_code) return fail('INTERRUPTED', '被取消了');
+
+        const p = bot.entity?.position;
+        if (!p) return timeout('no-position');
+        if (atTargetSurface(p)) return success();
+
+        const dist = horizontalDistance(p);
+        if (dist > maxDriftXZ) return timeout('drift-limit');
+
+        if (!inTarget(p)) {
+            // 朝格心水平转头。修正时若已经冲过头，这次转向会自然朝回游。
+            const eyeY = p.y + 1.0;
+            await lookAtPoint(bot, { x: cx, y: eyeY, z: cz }, { force: true });
+            if (bot?.interrupt_code) return fail('INTERRUPTED', '被取消了');
+
+            let closest = dist;
+            let stoppedForOvershoot = false;
+            const approach = await holdKey(bot, ['forward', 'jump'], {
+                until: () => {
+                    const q = bot.entity?.position;
+                    if (!q) return false;
+                    const qDist = horizontalDistance(q);
+                    // 进格后继续向格心收一点再停前进；上浮留到下一阶段。
+                    if (qDist <= SWIM_APPROACH_XZ) return true;
+                    if (qDist > maxDriftXZ) return true;
+                    if (qDist <= SWIM_OVERSHOOT_WINDOW_XZ && qDist > closest + SWIM_OVERSHOOT_DELTA_XZ) {
+                        stoppedForOvershoot = true;
+                        return true;
+                    }
+                    closest = Math.min(closest, qDist);
+                    return false;
+                },
+                timeout: remainingMs(),
+                intervalMs: SWIM_APPROACH_POLL_MS,
+            });
+
+            if (!approach.ok && approach.code === 'INTERRUPTED') {
+                return fail('INTERRUPTED', '被取消了', { cell: target });
+            }
+            if (!approach.ok) return timeout('approach-timeout');
+
+            if (stoppedForOvershoot) continue;
+        }
+
+        const pInCell = bot.entity?.position;
+        if (!pInCell || !inTarget(pInCell)) continue;
+
+        // 进格后只按 jump：水平残余速度会很快被水的阻尼吃掉，原地浮到水面。
+        let leftTarget = false;
+        const surfaced = await holdKey(bot, 'jump', {
+            until: () => {
+                const q = bot.entity?.position;
+                if (!q) return false;
+                if (atTargetSurface(q)) return true;
+                if (!inTarget(q)) {
+                    leftTarget = true;
+                    return true;
+                }
+                return false;
+            },
+            timeout: remainingMs(),
+            intervalMs: SWIM_APPROACH_POLL_MS,
+        });
+
+        if (!surfaced.ok && surfaced.code === 'INTERRUPTED') {
+            return fail('INTERRUPTED', '被取消了', { cell: target });
+        }
+        if (!surfaced.ok) return timeout('surface-timeout');
+
+        if (!leftTarget && atTargetSurface(bot.entity?.position)) return success();
+        // 残余速度把角色带出格：回到循环，在剩余预算内朝格心做一次有界修正。
     }
-    return ok({ cell: target, from, to, costMs });
+
+    return timeout();
 }
