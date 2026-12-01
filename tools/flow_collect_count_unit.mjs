@@ -256,6 +256,47 @@ const digStepsOf = (plan) => (plan.data?.steps ?? []).filter((s) => s.atom === '
     }
 }
 
+// ══════════════════════════════════════════════════════════════════════════
+// ⑩ 扫描半径必须从 collect 贯通到 surveyTrees：半径 32 时，32 格外的树不能进入规划。
+//    planCollect 用真实分支跑；flow_collect 的传递关系用源码锚点守住（整段 collect
+//    还要驱动斧头、垫脚、导航和捡拾，离线端到端会远超本用例范围）。
+// ══════════════════════════════════════════════════════════════════════════
+{
+    const nearLogs = [[8, 64, 0], [8, 65, 0], [8, 66, 0], [8, 67, 0], [8, 68, 0]];
+    const farLog = [44, 64, 0];
+    const entries = [...nearLogs, farLog].map(([x, y, z]) => [x, y, z, 'oak_log']);
+    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1], [0, 0]]) entries.push([8 + dx, 69, dz, 'oak_leaves']);
+    for (let x = 4; x <= 12; x++) for (let z = -4; z <= 4; z++) entries.push([x, 63, z, 'dirt']);
+    const allLogs = [...nearLogs, farLog].map(([x, y, z]) => new Vec3(x, y, z));
+    let seenMaxDistance = null;
+    const bot = makeFakeBot({
+        registry: realRegistry(),
+        world: worldOf(entries),
+        feet: { x: 0, y: 64, z: 0 },
+        unloaded: 'air',
+        stubs: {
+            findBlocks: ({ maxDistance }) => {
+                seenMaxDistance = maxDistance;
+                return allLogs.filter((p) => p.distanceTo(bot.entity.position) <= maxDistance);
+            },
+        },
+    });
+    const plan = planCollect(bot, { blockNames: ['oak_log'], want: 2, maxTargets: 2, radius: 32 });
+    const plannedFar = (plan.data?.steps ?? []).some((s) => s.pos?.x === farLog[0]);
+    const flowSrc = readFileSync(new URL('../src/agent/library/flow_collect.js', import.meta.url), 'utf8');
+    const planCallAt = flowSrc.indexOf('const plan = planCollect(bot, {');
+    const planCallEnd = flowSrc.indexOf('});', planCallAt);
+    const flowPassesRadius = planCallAt !== -1 && planCallEnd !== -1
+        && /^\s*radius,\s*$/m.test(flowSrc.slice(planCallAt, planCallEnd));
+    if (seenMaxDistance === 32 && plan.ok && plan.data?.trees === 1 && !plannedFar && flowPassesRadius) {
+        okCase('★ ⑩ collect -> planCollect -> surveyTrees 的 radius=32 贯通，32 格外的树被排除',
+            `maxDistance=${seenMaxDistance} trees=${plan.data?.trees} plannedFar=${plannedFar} flowPassesRadius=${flowPassesRadius}`);
+    } else {
+        badCase('⑩ 扫描半径没有完整贯通到 surveyTrees',
+            { seenMaxDistance, ok: plan.ok, code: plan.code, trees: plan.data?.trees, plannedFar, flowPassesRadius });
+    }
+}
+
 console.log('============================================');
 console.log(`${pass}/${pass + fail} 个用例通过`);
 console.log('============================================');

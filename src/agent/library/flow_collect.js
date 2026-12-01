@@ -163,6 +163,7 @@ export async function collect(bot, name, want, opts = {}) {
                 blockNames: names,
                 want: need,
                 near,
+                radius,
                 maxTargets: Math.min(8, Math.max(2, need)),
                 skip: blacklist,
                 onEvent,     // 树体判断/砍伐规划的事件透给上层

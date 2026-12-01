@@ -41,6 +41,7 @@ import { ok, fail } from './contract.js';
  *   blockNames  目标方块名数组（如 ['oak_log']）
  *   want        要多少个
  *   near        参照点（「砍我旁边的树」时传玩家位置）
+ *   radius      目标搜索半径（默认 48）
  *   maxTargets  最多规划几棵树，默认 8
  *   skip        已拉黑的位置 Set（上层维护）
  *
@@ -53,6 +54,7 @@ export function planCollect(bot, opts = {}) {
         blockNames = [],
         want = 1,
         near = null,
+        radius = 48,
         maxTargets = 8,
         skip = new Set(),
         onEvent = () => { },   // 诊断用：树体判断/砍伐规划的事件
@@ -65,7 +67,7 @@ export function planCollect(bot, opts = {}) {
     // 1) 侦察：先摸清附近有什么，别走一步看一步
     let plan;
     try {
-        plan = surveyTrees(bot, blockNames, { radius: 48, maxTrees: maxTargets * 3, anchor: near });
+        plan = surveyTrees(bot, blockNames, { radius, maxTrees: maxTargets * 3, anchor: near });
     } catch (e) {
         return fail('INTERNAL', `侦察失败：${String(e?.message ?? e)}`);
     }
