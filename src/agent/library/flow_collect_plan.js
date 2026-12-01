@@ -36,19 +36,23 @@ import { ok, fail } from './contract.js';
  * clear 阶段的清障步骤和被整树扫描带进来的半径外树枝都不算可达目标。
  *
  * @param {Array<object>} steps planCollect 产出的步骤
- * @param {{x:number,y:number,z:number}} center 当前扫描中心
+ * @param {{x:number,y:number,z:number}} center 当前扫描中心；内部先向下取整，
+ *   与 surveyArea/findBlocks 使用的方块坐标语义一致
  * @param {number} radius 扫描半径
  * @returns {number} 去重后的可达目标格数
  */
 export function countReachableDigTargets(steps, center, radius) {
     if (!center || !Number.isFinite(center.x) || !Number.isFinite(center.y) || !Number.isFinite(center.z)
         || !Number.isFinite(radius) || radius <= 0) return 0;
+    const cx = Math.floor(center.x);
+    const cy = Math.floor(center.y);
+    const cz = Math.floor(center.z);
     const targets = new Set();
     for (const step of steps ?? []) {
         if (step?.phase !== 'dig' || step?.atom !== 'digBlock' || !step.pos) continue;
-        const dx = step.pos.x - center.x;
-        const dy = step.pos.y - center.y;
-        const dz = step.pos.z - center.z;
+        const dx = step.pos.x - cx;
+        const dy = step.pos.y - cy;
+        const dz = step.pos.z - cz;
         if (![dx, dy, dz].every(Number.isFinite) || Math.hypot(dx, dy, dz) > radius) continue;
         targets.add(`${Math.floor(step.pos.x)},${Math.floor(step.pos.y)},${Math.floor(step.pos.z)}`);
     }

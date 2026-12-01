@@ -362,6 +362,27 @@ const digStepsOf = (plan) => (plan.data?.steps ?? []).filter((s) => s.atom === '
     }
 }
 
+// ══════════════════════════════════════════════════════════════════════════
+// ⑬ 分数中心必须先按方块坐标取 floor：目标在未 floor 的中心半径内，
+//    但按 surveyArea/findBlocks 的 floored 中心刚好超出 32 格时不得计数。
+// ══════════════════════════════════════════════════════════════════════════
+{
+    const center = { x: 0.1, y: 64.1, z: 0.9 };
+    const target = { x: 32, y: 64, z: 1 };
+    const steps = [{ phase: 'dig', atom: 'digBlock', pos: target }];
+    const floored = { x: Math.floor(center.x), y: Math.floor(center.y), z: Math.floor(center.z) };
+    const exactDist = Math.hypot(target.x - center.x, target.y - center.y, target.z - center.z);
+    const flooredDist = Math.hypot(target.x - floored.x, target.y - floored.y, target.z - floored.z);
+    const reachableCount = countReachableDigTargets(steps, center, 32);
+    if (exactDist < 32 && flooredDist > 32 && reachableCount === 0) {
+        okCase('★ ⑬ 分数中心按 floor 后，刚好出半径的目标不计数',
+            `exact=${exactDist.toFixed(2)} floored=${flooredDist.toFixed(2)} count=${reachableCount}`);
+    } else {
+        badCase('⑬ 分数中心边界没有按 floored 坐标判定',
+            { exactDist, flooredDist, reachableCount });
+    }
+}
+
 console.log('============================================');
 console.log(`${pass}/${pass + fail} 个用例通过`);
 console.log('============================================');
