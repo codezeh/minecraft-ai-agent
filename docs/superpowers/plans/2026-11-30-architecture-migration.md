@@ -398,12 +398,12 @@ Expected: 三者全绿。
 
 ## W4: Terrain and Navigation
 
-> **2026-11-30 状态：W4a-W4f 已完成；W4g 已通过隔离服真机回归，主世界改写与少量专项仍待授权/补测。**
+> **2026-12-01 状态：W4a-W4f 已完成；W4g 安全项已通过，主世界 S2 仍未达标。**
 > request-terrain 已走 controller -> terrain service -> runtime forwarding；agent get-terrain 的视图组装已下沉到
 > logic/terrain/agent.js；失败记忆的 key 不一致已修复并由合成地形单测锁定。
 > terrain DAO/scan/read/fail、navigation 纯核心和 executor 策略已落地并通过离线与真实地图指纹；
-> 隔离服 firstnight 53/53 覆盖单 bot 行走、跟随、采集、取消和停服备份。
-> 仍待执行：主世界 S2/S3（需明确授权）、request-terrain 真实面板 base64 闭环、深水/隧道/爬升专项。
+> 隔离服 firstnight **55/55**（含真实面板 request-terrain base64），w4g 隧道/攀爬/深水 **27/27**。
+> 主世界 S3 受控平台曾 9/9；S2 带 64 dirt 复跑仍为 **7/8 TIMEOUT**，且真实水岸仍有 swim 超时，W4 未完成。
 
 **Target files:** `src/logic/terrain/**`, `src/logic/navigation/**`, `src/dao/terrain.js`, `src/controller/relay_controller.js`.
 
