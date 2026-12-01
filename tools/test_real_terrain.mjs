@@ -7,7 +7,7 @@ import mineflayer from 'mineflayer';
 import pf from 'mineflayer-pathfinder';
 import { rcon } from './rcon.mjs';
 import { collect } from '../src/agent/library/flow_collect.js';
-import { planCollect } from '../src/agent/library/flow_collect_plan.js';
+import { planCollect, countReachableDigTargets } from '../src/agent/library/flow_collect_plan.js';
 import { placePlatform } from '../src/agent/library/flow_platform.js';
 import { countItem, blockAt, findBlocks } from '../src/agent/library/query_perceive.js';
 import { mapDirOf } from '../src/agent/library/bot_paths.js';
@@ -112,9 +112,6 @@ function withTimeout(promise, ms) {
 }
 
 async function runTest() {
-    await sleep(2500);
-    if (shuttingDown) return;
-
     const traceFile = process.env.W4G_S2_TRACE
         || join(process.cwd(), 'data', 'tmp', `w4g-s2-trace-${Date.now()}.jsonl`);
     const trace = [];
@@ -153,9 +150,12 @@ async function runTest() {
         }
     };
 
+    const sitePasses = (result) => !!result && result.rawCount >= 8 && result.reachableCount >= 8;
     let bestSite = null;
     const scanSite = (site) => {
-        onEvent({ type: 'site-start', site, radius: S2_RADIUS });
+        const p = bot.entity.position;
+        const center = { x: p.x, y: p.y, z: p.z };
+        onEvent({ type: 'site-start', site, radius: S2_RADIUS, center });
         let survey;
         try {
             survey = surveyArea(bot, S2_RADIUS);
@@ -187,36 +187,45 @@ async function runTest() {
             plan = { ok: false, code: 'PLANNER_ERROR', message: errText(e), data: {} };
         }
 
-        const targetKeys = new Set();
-        if (plan.ok) {
-            for (const step of plan.data?.steps ?? []) {
-                if (step.atom !== 'digBlock' || !step.pos) continue;
-                targetKeys.add(`${Math.floor(step.pos.x)},${Math.floor(step.pos.y)},${Math.floor(step.pos.z)}`);
-            }
-        }
-        const reachableCount = targetKeys.size;
+        const reachableCount = plan.ok
+            ? countReachableDigTargets(plan.data?.steps, center, S2_RADIUS)
+            : 0;
         const plannerCode = plan.code ?? 'OK';
         const plannerMessage = plan.message ?? '';
-        const result = { site, rawCount, reachableCount, plannerCode, plannerMessage };
+        const result = { site, center, rawCount, reachableCount, plannerCode, plannerMessage };
         onEvent({
-            type: 'reachable-count', site, radius: S2_RADIUS, count: reachableCount,
+            type: 'reachable-count', site, center, radius: S2_RADIUS, count: reachableCount,
             planned: plan.data?.planned ?? null, code: plannerCode, message: plannerMessage || null,
         });
         onEvent({
-            type: 'target-count', site, radius: S2_RADIUS, raw: rawCount,
-            reachable: reachableCount, code: plannerCode, ok: reachableCount >= 8,
+            type: 'target-count', site, center, radius: S2_RADIUS, raw: rawCount,
+            reachable: reachableCount, code: plannerCode, ok: sitePasses(result),
         });
-        console.log(`        ${site} 半径 ${S2_RADIUS} 内 raw=${rawCount} reachable=${reachableCount} planner=${plannerCode}`);
+        console.log(`        ${site} 中心 (${Math.floor(center.x)},${Math.floor(center.y)},${Math.floor(center.z)}) 半径 ${S2_RADIUS} 内 raw=${rawCount} reachable=${reachableCount} planner=${plannerCode}`);
         return result;
     };
     const considerSite = (result) => {
         if (!result) return null;
-        if (!bestSite || result.reachableCount > bestSite.reachableCount) bestSite = result;
+        if (!bestSite) {
+            bestSite = result;
+            return bestSite;
+        }
+        const resultPasses = sitePasses(result);
+        const bestPasses = sitePasses(bestSite);
+        if ((resultPasses && !bestPasses)
+            || (resultPasses === bestPasses && result.reachableCount > bestSite.reachableCount)
+            || (resultPasses === bestPasses && result.reachableCount === bestSite.reachableCount
+                && result.rawCount > bestSite.rawCount)) {
+            bestSite = result;
+        }
         return bestSite;
     };
 
     try {
+        STAGE='s2-warmup';
         onEvent({ type: 's2-start', radius: S2_RADIUS, anchors: ANCHORS.length });
+        await sleep(2500);
+        if (shuttingDown) return;
         await waitForChunksOrThrow('initial-scan');
         if (shuttingDown) return;
         await RC('op probe');
@@ -231,7 +240,7 @@ async function runTest() {
 
         for (const [x, y, z] of ANCHORS) {
             if (shuttingDown) return;
-            if (bestSite?.reachableCount >= 8) break;
+            if (sitePasses(bestSite)) break;
             const site = `anchor@${x},${y},${z}`;
             onEvent({ type: 'anchor-attempt', site, x, y, z });
             console.log(`        S2 可达目标不足，尝试锚点 (${x},${y},${z})`);
@@ -252,14 +261,19 @@ async function runTest() {
         const finalSite = bestSite?.site ?? 'none';
         const finalCode = bestSite?.plannerCode ?? 'SCAN_FAILED';
         const finalMessage = bestSite?.plannerMessage ?? '没有成功的地形扫描';
-        check(`S2 场地：${S2_RADIUS} 格内至少 8 个可达橡木目标`, finalReachable >= 8,
+        const finalCenter = bestSite?.center ?? null;
+        const finalPass = sitePasses(bestSite);
+        check(`S2 场地：${S2_RADIUS} 格内至少 8 个橡木输入且 8 个可达目标`, finalPass,
             `reachable=${finalReachable} raw=${finalRaw} site=${finalSite} radius=${S2_RADIUS} planner=${finalCode}`);
-        if (finalReachable < 8) {
+        if (!finalPass) {
             onEvent({
-                type: 'target-count', site: finalSite, radius: S2_RADIUS, raw: finalRaw,
+                type: 'target-count', site: finalSite, center: finalCenter, radius: S2_RADIUS, raw: finalRaw,
                 reachable: finalReachable, code: finalCode, ok: false, message: finalMessage || null,
             });
-            if (finalCode === 'NO_TARGET') {
+            if (finalRaw < 8) {
+                check('S2 场地：橡木存在数不足 8，停止', false,
+                    `raw=${finalRaw} reachable=${finalReachable} site=${finalSite}`);
+            } else if (finalCode === 'NO_TARGET') {
                 check('S2 场地：规划器 NO_TARGET，无可达目标，停止', false,
                     `site=${finalSite} raw=${finalRaw} message=${finalMessage}`);
             } else {
@@ -269,7 +283,7 @@ async function runTest() {
             return;
         }
         onEvent({
-            type: 'target-count', site: finalSite, radius: S2_RADIUS, raw: finalRaw,
+            type: 'target-count', site: finalSite, center: finalCenter, radius: S2_RADIUS, raw: finalRaw,
             reachable: finalReachable, code: finalCode, ok: true,
         });
 

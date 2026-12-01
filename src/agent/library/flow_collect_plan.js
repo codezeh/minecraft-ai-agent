@@ -32,6 +32,30 @@ import { planClearObstacles } from './flow_clear.js';
 import { ok, fail } from './contract.js';
 
 /**
+ * 只统计真正的采集目标步骤：必须是 dig 阶段、digBlock、且位置在当前扫描半径内。
+ * clear 阶段的清障步骤和被整树扫描带进来的半径外树枝都不算可达目标。
+ *
+ * @param {Array<object>} steps planCollect 产出的步骤
+ * @param {{x:number,y:number,z:number}} center 当前扫描中心
+ * @param {number} radius 扫描半径
+ * @returns {number} 去重后的可达目标格数
+ */
+export function countReachableDigTargets(steps, center, radius) {
+    if (!center || !Number.isFinite(center.x) || !Number.isFinite(center.y) || !Number.isFinite(center.z)
+        || !Number.isFinite(radius) || radius <= 0) return 0;
+    const targets = new Set();
+    for (const step of steps ?? []) {
+        if (step?.phase !== 'dig' || step?.atom !== 'digBlock' || !step.pos) continue;
+        const dx = step.pos.x - center.x;
+        const dy = step.pos.y - center.y;
+        const dz = step.pos.z - center.z;
+        if (![dx, dy, dz].every(Number.isFinite) || Math.hypot(dx, dy, dz) > radius) continue;
+        targets.add(`${Math.floor(step.pos.x)},${Math.floor(step.pos.y)},${Math.floor(step.pos.z)}`);
+    }
+    return targets.size;
+}
+
+/**
  * 规划一轮采集：选目标 → 为每个目标算站位 → 产出「走 / 挖 / 捡」序列。
  *
  * 只读世界。不会移动、不会挖、不会捡。

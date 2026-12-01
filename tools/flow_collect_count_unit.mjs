@@ -29,7 +29,7 @@
  */
 import { makeFakeBot, worldOf, realRegistry } from './fixtures/fake_bot.mjs';
 import Vec3 from 'vec3';
-import { planCollect, makeHandlers } from '../src/agent/library/flow_collect_plan.js';
+import { planCollect, makeHandlers, countReachableDigTargets } from '../src/agent/library/flow_collect_plan.js';
 import { runSteps } from '../src/agent/library/step_runner.js';
 import { readFileSync } from 'node:fs';
 
@@ -315,6 +315,50 @@ const digStepsOf = (plan) => (plan.data?.steps ?? []).filter((s) => s.atom === '
             `maxDistance=${maxDistance} trees=${plan.data?.trees}`);
     } else {
         badCase('⑪ 默认 radius 不再是 48', { maxDistance, ok: plan.ok, code: plan.code, trees: plan.data?.trees });
+    }
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// ⑫ 可达门禁只数半径内的 dig 阶段目标：clear 清障和整树带出的半径外树枝都不算。
+//    假世界：x=24 的树根连接一条 x=24..36 的树枝；中心在 (0,64,0)。
+//    x=33..36 是真实 target dig step，但在半径 32 外。
+// ══════════════════════════════════════════════════════════════════════════
+{
+    const logs = [];
+    for (let x = 24; x <= 36; x++) logs.push([x, 64, 0]);
+    for (let y = 65; y <= 68; y++) logs.push([24, y, 0]);
+    const entries = logs.map(([x, y, z]) => [x, y, z, 'oak_log']);
+    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1], [0, 0]]) entries.push([24 + dx, 69, dz, 'oak_leaves']);
+    entries.push([24, 64, 1, 'oak_leaves']);
+    entries.push([24, 64, -1, 'oak_leaves']);
+    for (let x = 20; x <= 40; x++) for (let z = -4; z <= 4; z++) entries.push([x, 63, z, 'dirt']);
+    const allLogs = logs.map(([x, y, z]) => new Vec3(x, y, z));
+    const bot = makeFakeBot({
+        registry: realRegistry(),
+        world: worldOf(entries),
+        feet: { x: 0, y: 64, z: 0 },
+        unloaded: 'air',
+        stubs: {
+            findBlocks: ({ maxDistance }) => allLogs.filter((p) => p.distanceTo(bot.entity.position) <= maxDistance),
+        },
+    });
+    const center = { x: 0, y: 64, z: 0 };
+    const plan = planCollect(bot, { blockNames: ['oak_log'], want: 20, radius: 32, maxTargets: 20 });
+    const steps = plan.data?.steps ?? [];
+    const clearDigs = steps.filter((s) => s.atom === 'digBlock' && s.phase === 'clear');
+    const targetDigs = steps.filter((s) => s.atom === 'digBlock' && s.phase === 'dig');
+    const outsideTargets = targetDigs.filter((s) => Math.hypot(s.pos.x - center.x, s.pos.y - center.y, s.pos.z - center.z) > 32);
+    const reachableCount = countReachableDigTargets(steps, center, 32);
+    const expectedInRadius = new Set(targetDigs
+        .filter((s) => Math.hypot(s.pos.x - center.x, s.pos.y - center.y, s.pos.z - center.z) <= 32)
+        .map((s) => `${s.pos.x},${s.pos.y},${s.pos.z}`)).size;
+    if (plan.ok && clearDigs.length > 0 && outsideTargets.length > 0
+        && reachableCount === expectedInRadius && reachableCount < targetDigs.length) {
+        okCase('★ ⑫ clear 清障与半径外树枝都不计入 reachableCount',
+            `reachable=${reachableCount}/${targetDigs.length} clear=${clearDigs.length} outside=${outsideTargets.length}`);
+    } else {
+        badCase('⑫ reachableCount 被 clear 或半径外目标污染',
+            { ok: plan.ok, code: plan.code, reachableCount, expectedInRadius, target: targetDigs.length, clear: clearDigs.length, outside: outsideTargets.length, skipped: plan.data?.skipped });
     }
 }
 
