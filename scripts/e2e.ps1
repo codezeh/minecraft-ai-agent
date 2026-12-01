@@ -830,7 +830,7 @@ function Invoke-W4gScenario {
             -Title 'w4g 深水横渡真机' -ExtraArgs @('10')
 
         Invoke-LiveScript -Script $bankScript -LogName 'scenario-w4g-swim-bank.log' -RunDir $RunDir `
-            -Title 'w4g 低岸水边过渡真机'
+            -Title 'w4g 深水连续 swim 真机'
     }
     finally {
         $stopped = Stop-TestServer -Server $server
