@@ -39,6 +39,14 @@ function checkBoolean(name, actual, expected) {
     }
 }
 
+function checkNumber(name, actual, expected) {
+    if (actual === expected) {
+        passCase(name, String(actual));
+    } else {
+        failCase(name, expected, actual);
+    }
+}
+
 function checkDecision(name, actual, expected) {
     const same = actual?.can === expected.can && actual?.why === expected.why;
     if (same) {
@@ -84,28 +92,31 @@ function item(name, type, maxDurability, durabilityUsed) {
     return { name, type, maxDurability, durabilityUsed };
 }
 
-/** Mirror the adapter's harvestability calculation with the Task 1 fixtures. */
-function snapshotFor(testCase) {
-    const block = testCase.block;
-    const stubs = testCase.stubs ?? {};
+/** Expected plain snapshot, written explicitly so the test cannot mirror adapter code. */
+function snapshotOf(block, overrides = {}) {
     return {
         block: plainBlock(block),
-        health: Object.hasOwn(stubs, 'health') ? stubs.health : 20,
-        inventoryReadable: testCase.inventoryReadable ?? true,
-        items: (testCase.items ?? []).map((it) => ({
-            name: it.name,
-            type: it.type,
-            maxDurability: it.maxDurability,
-            durabilityUsed: it.durabilityUsed,
-            harvestable: typeof block?.canHarvest === 'function'
-                ? block.canHarvest(it.type)
-                : Boolean(block?.harvestTools?.[it.type]),
-        })),
+        health: 20,
+        inventoryReadable: true,
+        items: [],
+        ...overrides,
     };
+}
+
+function snapshotItem(name, type, harvestable, maxDurability = 0, durabilityUsed = 0) {
+    return { name, type, harvestable, maxDurability, durabilityUsed };
 }
 
 function checkSnapshotDecision(name, snapshot, expected) {
     checkDecision(name, canDigFromSnapshot(snapshot), expected);
+}
+
+function checkAdapterCase(name, bot, block, expectedSnapshot, expectedDecision) {
+    const agentActual = canDigReason(bot, block);
+    const pureActual = canDigFromSnapshot(expectedSnapshot);
+    checkDecision(`${name} baseline`, agentActual, expectedDecision);
+    checkDecision(`${name} snapshot`, pureActual, expectedDecision);
+    checkParity(name, pureActual, agentActual);
 }
 
 function checkDiggableCase(name, block, expected) {
@@ -128,6 +139,7 @@ const worldBot = makeFakeBot({
 });
 
 console.log('--- isDiggable / isDiggableSnapshot ---');
+checkBoolean('isDiggable reuses isDiggableSnapshot', isDiggable === isDiggableSnapshot, true);
 checkDiggableCase('null', null, false);
 checkDiggableCase('air', worldBot.getBlock(0, 64, 0), false);
 checkDiggableCase('bedrock', worldBot.getBlock(0, 65, 0), false);
@@ -152,33 +164,40 @@ const canHarvestStone = blockSpec('stone', {
 const pickaxe = item('iron_pickaxe', PICKAXE_TYPE, 250, 0);
 const wornPickaxe = item('iron_pickaxe', PICKAXE_TYPE, 250, 249);
 const shovel = item('iron_shovel', SHOVEL_TYPE, 250, 0);
+const pickaxeSnapshot = snapshotItem('iron_pickaxe', PICKAXE_TYPE, true, 250, 0);
+const wornPickaxeSnapshot = snapshotItem('iron_pickaxe', PICKAXE_TYPE, true, 250, 249);
+const shovelSnapshot = snapshotItem('iron_shovel', SHOVEL_TYPE, false, 250, 0);
 
 const cases = [
     {
         name: 'canDigReason(null)',
         block: null,
+        snapshot: snapshotOf(null),
         expected: { can: false, why: 'no-target' },
     },
     {
         name: 'canDigReason(air)',
         block: blockSpec('air'),
+        snapshot: snapshotOf(blockSpec('air')),
         expected: { can: false, why: 'not-diggable' },
     },
     {
         name: 'canDigReason(bedrock)',
         block: blockSpec('bedrock'),
+        snapshot: snapshotOf(blockSpec('bedrock')),
         expected: { can: false, why: 'not-diggable' },
     },
     {
         name: 'canDigReason(oak_log bare hand)',
         block: oakLog,
+        snapshot: snapshotOf(oakLog),
         expected: { can: true, why: 'ok' },
     },
     {
         name: 'canDigReason(stone no readable inventory)',
         block: stone,
         stubs: { inventory: null },
-        inventoryReadable: false,
+        snapshot: snapshotOf(stone, { inventoryReadable: false }),
         expected: { can: false, why: 'unreadable' },
     },
     {
@@ -186,6 +205,7 @@ const cases = [
         block: stone,
         items: [pickaxe],
         stubs: { health: 0 },
+        snapshot: snapshotOf(stone, { health: 0, items: [pickaxeSnapshot] }),
         expected: { can: false, why: 'unreadable' },
     },
     {
@@ -193,41 +213,56 @@ const cases = [
         block: stone,
         items: [pickaxe],
         stubs: { health: null },
+        snapshot: snapshotOf(stone, { health: null, items: [pickaxeSnapshot] }),
+        expected: { can: true, why: 'ok' },
+    },
+    {
+        name: 'canDigReason(stone positive health correct tool)',
+        block: stone,
+        items: [pickaxe],
+        stubs: { health: 1 },
+        snapshot: snapshotOf(stone, { health: 1, items: [pickaxeSnapshot] }),
         expected: { can: true, why: 'ok' },
     },
     {
         name: 'canDigReason(stone worn pickaxe)',
         block: stone,
         items: [wornPickaxe],
+        snapshot: snapshotOf(stone, { items: [wornPickaxeSnapshot] }),
         expected: { can: false, why: 'no-tool' },
     },
     {
         name: 'canDigReason(stone wrong tool)',
         block: stone,
         items: [shovel],
+        snapshot: snapshotOf(stone, { items: [shovelSnapshot] }),
         expected: { can: false, why: 'no-tool' },
     },
     {
         name: 'canDigReason(stone canHarvest path correct pickaxe)',
         block: canHarvestStone,
         items: [pickaxe],
+        snapshot: snapshotOf(canHarvestStone, { items: [pickaxeSnapshot] }),
         expected: { can: true, why: 'ok' },
     },
     {
         name: 'canDigReason(stone canHarvest path wrong shovel)',
         block: canHarvestStone,
         items: [shovel],
+        snapshot: snapshotOf(canHarvestStone, { items: [shovelSnapshot] }),
         expected: { can: false, why: 'no-tool' },
     },
     {
         name: 'canDigReason(stone no tool)',
         block: stone,
+        snapshot: snapshotOf(stone),
         expected: { can: false, why: 'no-tool' },
     },
     {
         name: 'canDigReason(stone correct tool)',
         block: stone,
         items: [pickaxe],
+        snapshot: snapshotOf(stone, { items: [pickaxeSnapshot] }),
         expected: { can: true, why: 'ok' },
     },
 ];
@@ -238,12 +273,134 @@ for (const testCase of cases) {
         items: testCase.items ?? [],
         stubs: testCase.stubs ?? {},
     });
-    const agentActual = canDigReason(bot, testCase.block);
-    const pureActual = canDigFromSnapshot(snapshotFor(testCase));
-    checkDecision(`${testCase.name} baseline`, agentActual, testCase.expected);
-    checkDecision(`${testCase.name} snapshot`, pureActual, testCase.expected);
-    checkParity(testCase.name, pureActual, agentActual);
+    checkAdapterCase(testCase.name, bot, testCase.block, testCase.snapshot, testCase.expected);
 }
+
+console.log('--- adapter snapshot builder ---');
+
+let bareHandInventoryReads = 0;
+const bareHandBuilderBot = makeFakeBot({
+    registry: REG,
+    stubs: {
+        inventory: {
+            items: () => {
+                bareHandInventoryReads += 1;
+                return [];
+            },
+        },
+    },
+});
+checkAdapterCase(
+    'canDigReason(bare-hand builds inventory snapshot)',
+    bareHandBuilderBot,
+    oakLog,
+    snapshotOf(oakLog),
+    { can: true, why: 'ok' },
+);
+checkNumber(
+    'canDigReason(bare-hand inventory reads',
+    bareHandInventoryReads,
+    1,
+);
+
+const nameOnlyPickaxeBot = makeFakeBot({
+    registry: REG,
+    items: [{ name: 'iron_pickaxe', maxDurability: 250, durabilityUsed: 0 }],
+});
+checkAdapterCase(
+    'canDigReason(name-only pickaxe resolves registry id)',
+    nameOnlyPickaxeBot,
+    stone,
+    snapshotOf(stone, { items: [pickaxeSnapshot] }),
+    { can: true, why: 'ok' },
+);
+
+const finiteTypeWinsBot = makeFakeBot({
+    registry: REG,
+    items: [{
+        name: 'iron_shovel',
+        type: PICKAXE_TYPE,
+        maxDurability: 250,
+        durabilityUsed: 0,
+    }],
+});
+checkAdapterCase(
+    'canDigReason(finite item.type wins over registry name)',
+    finiteTypeWinsBot,
+    stone,
+    snapshotOf(stone, {
+        items: [snapshotItem('iron_shovel', PICKAXE_TYPE, true, 250, 0)],
+    }),
+    { can: true, why: 'ok' },
+);
+
+const registryTypeBot = {
+    health: 20,
+    registry: { itemsByName: { iron_pickaxe: { type: PICKAXE_TYPE } } },
+    inventory: {
+        items: () => [{ name: 'iron_pickaxe', maxDurability: 250, durabilityUsed: 0 }],
+    },
+};
+checkAdapterCase(
+    'canDigReason(name-only pickaxe resolves registry type)',
+    registryTypeBot,
+    stone,
+    snapshotOf(stone, { items: [pickaxeSnapshot] }),
+    { can: true, why: 'ok' },
+);
+
+const unknownItemBot = makeFakeBot({
+    registry: REG,
+    items: [{ name: 'definitely_unknown_item', maxDurability: 0, durabilityUsed: 0 }],
+});
+checkAdapterCase(
+    'canDigReason(unknown item id stays unknown)',
+    unknownItemBot,
+    stone,
+    snapshotOf(stone, {
+        items: [snapshotItem('definitely_unknown_item', null, null)],
+    }),
+    { can: false, why: 'no-tool' },
+);
+
+const throwingItemsBot = {
+    health: 20,
+    registry: REG,
+    inventory: { items: () => { throw new Error('inventory unavailable'); } },
+};
+checkAdapterCase(
+    'canDigReason(items throws -> unreadable snapshot)',
+    throwingItemsBot,
+    stone,
+    snapshotOf(stone, { inventoryReadable: false }),
+    { can: false, why: 'unreadable' },
+);
+
+const nullItemsBot = {
+    health: 20,
+    registry: REG,
+    inventory: { items: () => null },
+};
+checkAdapterCase(
+    'canDigReason(items returns null -> unreadable snapshot)',
+    nullItemsBot,
+    stone,
+    snapshotOf(stone, { inventoryReadable: false }),
+    { can: false, why: 'unreadable' },
+);
+
+const throwingCanHarvestBlock = blockSpec('stone', {
+    harvestTools: { [PICKAXE_TYPE]: true },
+    canHarvest: () => { throw new Error('block method unavailable'); },
+});
+const throwingCanHarvestBot = makeFakeBot({ registry: REG, items: [pickaxe] });
+checkAdapterCase(
+    'canDigReason(canHarvest throws -> harvestTools fallback)',
+    throwingCanHarvestBot,
+    throwingCanHarvestBlock,
+    snapshotOf(throwingCanHarvestBlock, { items: [pickaxeSnapshot] }),
+    { can: true, why: 'ok' },
+);
 
 console.log('--- canDigFromSnapshot edge cases ---');
 

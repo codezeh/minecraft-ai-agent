@@ -6,6 +6,7 @@
  */
 import Vec3 from 'vec3';
 import { ok, fail, normalizeTarget } from './contract.js';
+import { isDiggableSnapshot, canDigFromSnapshot } from '../../logic/atoms/dig_policy.js';
 import { waitUntil } from './atom_wait.js';
 import { blockAt, canReach, reachDistanceTo } from './query_perceive.js';
 import { findItem } from './act_items.js';
@@ -13,15 +14,8 @@ import { holdDig, stopDig } from './atom_input_mouse.js';
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
-const UNDIGGABLE = new Set(['bedrock', 'water', 'lava', 'air', 'cave_air', 'void_air']);
-
 /** 挖不动的方块直接判 NO_TARGET，不要让她在基岩上耗时间。 */
-export function isDiggable(block) {
-    if (!block) return false;
-    if (UNDIGGABLE.has(block.name)) return false;
-    if (block.name.endsWith('_water') || block.name.endsWith('_lava')) return false;
-    return block.diggable !== false;
-}
+export const isDiggable = isDiggableSnapshot;
 
 /**
  * 挖掉 pos 处的方块。
@@ -167,6 +161,29 @@ export function canDigWithInventory(bot, block) {
     return canDigReason(bot, block).can;
 }
 
+function itemIdFrom(bot, item) {
+    if (Number.isFinite(item?.type)) return item.type;
+    const def = bot?.registry?.itemsByName?.[item?.name];
+    const id = Number.isFinite(def?.id) ? def.id : def?.type;
+    return Number.isFinite(id) ? id : null;
+}
+
+function harvestableFrom(block, id) {
+    if (id == null) return null;
+    if (typeof block?.canHarvest === 'function') {
+        try {
+            return !!block.canHarvest(id);
+        } catch {
+            // Fall through to the authoritative static table.
+        }
+    }
+    try {
+        return !!block?.harvestTools?.[id];
+    } catch {
+        return null;
+    }
+}
+
 /**
  * 同 `canDigWithInventory`，但**把"为什么"也说出来**（三态）。
  *
@@ -187,92 +204,28 @@ export function canDigWithInventory(bot, block) {
  * @returns {{can:boolean, why:'ok'|'no-tool'|'unreadable'|'not-diggable'|'no-target'}}
  */
 export function canDigReason(bot, block) {
-    if (!block) return { can: false, why: 'no-target' };
-    if (!isDiggable(block)) return { can: false, why: 'not-diggable' };
-
-    // Blocks she can dig bare-handed (no tool required in vanilla).
-    //
-    // ★★ 2026-11-03（t56）：**别再手写清单，用 minecraft-data 的权威字段 `harvestTools`。**
-    //
-    //   原来的正则白名单是 `/dirt|sand|gravel|grass|clay|leaves|wool|snow|soul_/` ——
-    //   **漏了木头**（`_log` / `wood` / `planks` / `stem` / `hyphae`）。
-    //   后果（真机第一夜链路的第一块多米诺）：新号空背包时
-    //     `mine oak_log` → `NO_TOOL「挖不动 oak_log（没有合适的镐）」`
-    //   —— 而 `oak_log` **根本不需要镐**，她连树都撸不了，整条 first_night 卡在第一步。
-    //
-    //   权威数据（minecraft-data 1.21.8 实测）：
-    //     oak_log     harvestTools = 无     → 徒手可挖 ✅
-    //     oak_planks  harvestTools = 无     → 徒手可挖 ✅
-    //     dirt        harvestTools = 无     → 徒手可挖 ✅
-    //     stone       harvestTools = 6 个   → 需要镐（判据仍正确）
-    //   所以判据就是"这张表里有没有东西"。
-    //
-    //   **手写清单漂移于真相** —— 今晚这条主线又一例
-    //   （`CODES` 用错码、`ATOM_ORDER` 留已删项、`TOGGLEABLE` 漏 trapdoor/fence_gate/lever）。
-    //   能用权威字段就别维护清单。
-    const ht = block.harvestTools;
-    if (ht == null || (typeof ht === 'object' && Object.keys(ht).length === 0)) {
-        return { can: true, why: 'ok' };
-    }
-    const name = String(block.name || '');
-
-    // ★ 先判"背包读得到吗" —— 这是三态的关键分界。
-    //   死亡瞬间 / 刚 respawn / 服务端同步中，`bot.inventory` 可能是 null，
-    //   或者 `items()` 不是数组。那时**不许**下"没工具"的结论。
     const inv = bot?.inventory;
-    if (!inv || typeof inv.items !== 'function') return { can: false, why: 'unreadable' };
-    let raw;
-    try { raw = inv.items(); } catch { return { can: false, why: 'unreadable' }; }
-    if (!Array.isArray(raw)) return { can: false, why: 'unreadable' };
-
-    // 她死了 / 还没活过来：背包被清空是**暂时**的，不是"没有工具"
-    if (Number(bot?.health ?? 20) <= 0) return { can: false, why: 'unreadable' };
-
-    const items = raw;
-
-    // ★★ BOT-008（2026-11-06 深度检查）：**预检必须和方块真值一致，不能只看工具名。**
-    //
-    //   缺陷原貌：这里原来是「任意 `*_pickaxe` 就判 `can:true`，认不出再退到
-    //   **任意** `*_shovel` / `*_axe`」。报告用真实 minecraft-data/prismarine-block
-    //   1.21.8 数据实测：
-    //     diamond_ore + wooden_pickaxe → 预检 can:true，真实 `canHarvest=false`
-    //     diamond_ore + diamond_shovel → 预检 can:true，真实 `canHarvest=false`
-    //     diamond_ore + iron_pickaxe   → 两边都 true（正例）
-    //   后果：采集/导航前置放行一个**根本挖不出来**的方块，走到跟前才被 `digBlock`
-    //   里那道 `block.canHarvest` 拒绝（NO_TOOL）—— 白走一趟，上层的"补工具"决策
-    //   也因此不稳定。
-    //
-    //   修法（报告给的最小修复）：**逐件问方块自己** —— `block.canHarvest(item.type)`
-    //   就是 `harvestTools` 的权威判据（digBlock 里用的也是它）。顺带保留
-    //   "快磨秃的工具不算"（上一轮修过：不能只看第一把），铲/斧**不再无条件后备**
-    //   —— 它们只有真出现在这个方块的 harvestTools 里才算数。
-    const idOf = (it) => {
-        if (Number.isFinite(it?.type)) return it.type;
-        // 假件/旧形状可能只给名字 → 用注册表补一次
-        const def = bot?.registry?.itemsByName?.[it?.name];
-        const id = def?.id ?? def?.type;
-        return Number.isFinite(id) ? id : null;
-    };
-    /** 这件工具真的能收获这个方块吗；认不出物品 id 时返回 null（"不知道"，不是"能"）。 */
-    const harvestableBy = (it) => {
-        const id = idOf(it);
-        if (id == null) return null;
-        try {
-            if (typeof block.canHarvest === 'function') return !!block.canHarvest(id);
-        } catch { /* 读不到就按 harvestTools 表判 */ }
-        try { return !!ht[id]; } catch { return false; }
-    };
-
-    for (const it of items) {
-        if (!it || !it.name) continue;
-        // A tool with almost no durability left is as good as none.
-        const max = it.maxDurability ?? 0;
-        const used = it.durabilityUsed ?? 0;
-        if (max && !(max - used > 2)) continue;
-        // 任意一件真能收获它就算有工具（"第一把磨秃了"那条修复不能回退）
-        if (harvestableBy(it) === true) return { can: true, why: 'ok' };
+    let raw = null;
+    if (inv && typeof inv.items === 'function') {
+        try { raw = inv.items(); } catch { raw = null; }
     }
-
-    // 背包读得到、但确实（含磨损到不能用）没有合适工具 → 这才是真的 no-tool
-    return { can: false, why: 'no-tool' };
+    const inventoryReadable = Array.isArray(raw);
+    const items = inventoryReadable
+        ? raw.map((it) => {
+            const id = itemIdFrom(bot, it);
+            return {
+                name: it?.name,
+                type: id,
+                harvestable: harvestableFrom(block, id),
+                maxDurability: it?.maxDurability ?? 0,
+                durabilityUsed: it?.durabilityUsed ?? 0,
+            };
+        })
+        : [];
+    return canDigFromSnapshot({
+        block,
+        health: bot?.health,
+        inventoryReadable,
+        items,
+    });
 }
