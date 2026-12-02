@@ -13,7 +13,7 @@ export function isDiggableSnapshot(block) {
 }
 
 export function canDigFromSnapshot(snapshot = {}) {
-    const { block = null, health = 20, inventoryReadable = false, items = [] } = snapshot;
+    const { block = null, health, inventoryReadable = false, items = [] } = snapshot;
     if (!block) return { can: false, why: 'no-target' };
     if (!isDiggableSnapshot(block)) return { can: false, why: 'not-diggable' };
 
@@ -21,7 +21,7 @@ export function canDigFromSnapshot(snapshot = {}) {
     const requiresTool = harvestTools != null
         && (typeof harvestTools !== 'object' || Object.keys(harvestTools).length > 0);
     if (!requiresTool) return { can: true, why: 'ok' };
-    if (!inventoryReadable || Number(health) <= 0) return { can: false, why: 'unreadable' };
+    if (!inventoryReadable || Number(health ?? 20) <= 0) return { can: false, why: 'unreadable' };
 
     for (const item of items) {
         if (!item?.name) continue;

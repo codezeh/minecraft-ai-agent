@@ -87,9 +87,10 @@ function item(name, type, maxDurability, durabilityUsed) {
 /** Mirror the adapter's harvestability calculation with the Task 1 fixtures. */
 function snapshotFor(testCase) {
     const block = testCase.block;
+    const stubs = testCase.stubs ?? {};
     return {
         block: plainBlock(block),
-        health: testCase.stubs?.health ?? 20,
+        health: Object.hasOwn(stubs, 'health') ? stubs.health : 20,
         inventoryReadable: testCase.inventoryReadable ?? true,
         items: (testCase.items ?? []).map((it) => ({
             name: it.name,
@@ -186,6 +187,13 @@ const cases = [
         items: [pickaxe],
         stubs: { health: 0 },
         expected: { can: false, why: 'unreadable' },
+    },
+    {
+        name: 'canDigReason(stone null health correct tool)',
+        block: stone,
+        items: [pickaxe],
+        stubs: { health: null },
+        expected: { can: true, why: 'ok' },
     },
     {
         name: 'canDigReason(stone worn pickaxe)',
