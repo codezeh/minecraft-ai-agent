@@ -10,7 +10,7 @@
 
 **Spec:** `docs/adr/ADR-0002-后端分层与service双形态.md`、`docs/arch/00-分层设计.md`；本文件 §0-2 是当前 mindcraft 代码盘点基线。
 
-> 状态：**W5.0 基线冻结与 W5.1 task policy 已完成（2026-11-30）；W5.2+ 待执行**  
+> 状态：**W5.0 基线冻结、W5.1 task policy、W5.2a dig policy 已完成（2026-12-02）；W5.2b attack policy 为下一项，W5.2 整体未完成**
 > 基于：`E:\我的世界ai\mindcraft` 当前真实代码，而不是早期架构草图  
 > 约束：遵循 `docs/adr/ADR-0002-后端分层与service双形态.md`；本文件只定义迁移顺序，不修改业务代码  
 > 目标：把 `agent/library/skills.js` 的巨型实现按可回滚切片迁入 `logic/skills/**`、`logic/atoms/**`、`logic/tasks/**`，同时保留模型可调用的 skill catalog 和现有 `skills.*` API。
@@ -506,6 +506,16 @@ node tools/atom_input_unit.mjs
 ---
 
 ### W5.2 Atom policy / adapter 拆分
+
+**状态（2026-12-02）：W5.2a dig policy 完成；W5.2b attack policy 为下一项，W5.2 整体未完成。**
+
+W5.2a dig policy 已完成：
+- `src/logic/atoms/dig_policy.js` 纯逻辑已落地，无 agent/controller/mineflayer/vec3/settings import。
+- `act_dig.js` remains adapter；真实挖掘动作仍留在 agent。
+- `atom_dig_policy_unit`: snapshot parity `108/108` PASS（child `034f797`）。
+- focused: `act_p0_unit 32/32`、`act_p1_unit 45/45`、`skills_atom_parity_unit 14/14`、`skills_import_graph_unit 27/27` PASS。
+- full: `unit_all 213/213，5 skipped`；`npm run gate` PASS；`npm run lint:tools` PASS。
+- `skills_import_graph_unit` 复核 18 个 manifest、catalog、always-show 集合不变。
 
 **目标**
 
