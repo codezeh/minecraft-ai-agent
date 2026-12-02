@@ -10,7 +10,7 @@
     任一步失败会立即停止，后续步骤不再执行，并返回该步的非零退出码。
 
 .PARAMETER DryRun
-    只打印 5 个步骤及将要执行的命令，不运行 node/npm 测试。
+    只打印 6 个步骤及将要执行的命令，不运行 node/npm 测试。
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-all.ps1 -DryRun
@@ -214,6 +214,13 @@ $steps = @(
         DisplayExecutable = 'node'
         Executable = $nodeCommand.Source
         Arguments = @('scripts/tests/compat-lock-unit.mjs')
+    },
+    [pscustomobject]@{
+        Title = '根仓 clone-all lock-tip regression'
+        WorkingDirectory = $RepoRoot
+        DisplayExecutable = 'node'
+        Executable = $nodeCommand.Source
+        Arguments = @('scripts/tests/clone-all-lock-tip-unit.mjs')
     },
     [pscustomobject]@{
         Title = '根仓 compat-lock 校验'

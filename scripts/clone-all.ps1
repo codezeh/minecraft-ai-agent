@@ -17,7 +17,8 @@
          有则说明父仓把它当 gitlink 收了，给出提示
       4. clone mindcraft 到 `<Dest>/mindcraft`
       5. **按发布组合锁检出两个提交**（第七轮 #4）：不给 `-Ref` 时读 `compat.lock.json`，
-         父仓/子仓各自 checkout 到锁里记的 commit；找不到锁只告警（降级为各仓默认分支）；
+         父仓优先 checkout 到承载该锁的 clone tip（保留新锁），子仓 checkout 到 lock.mindcraft；
+         仅当锁来自脚本仓时，父仓才使用 lock.parent metadata 作为检出目标；找不到锁只告警（降级为各仓默认分支）；
          `-Latest` 显式放弃固定（输出会明说「未固定组合」）
       6. 校验两个仓都存在且是 git 仓库、HEAD 短哈希与 ref 一致
       6. 打印后续命令（`scripts/release.ps1 -VerifyOnly` 等）
@@ -374,7 +375,22 @@ else {
                 $pc = [string]$obj.parent.commit
                 $mc = [string]$obj.mindcraft.commit
                 if (($pc -match '^[0-9a-f]{40}$') -and ($mc -match '^[0-9a-f]{40}$')) {
-                    $lock = [pscustomobject]@{ Parent = $pc; Mindcraft = $mc }
+                    $parentCheckout = $pc
+                    $parentCheckoutSource = 'lock-parent-metadata'
+                    if ($cand -eq $inClone) {
+                        $tip = Invoke-Git -Arguments @('rev-parse', 'HEAD') -WorkDir $DestFull
+                        if (($tip.ExitCode -ne 0) -or ($tip.Output -notmatch '^[0-9a-f]{40}$')) {
+                            Stop-Bootstrap ('父仓 clone 的锁文件 tip 读不出来：' + $tip.Output) '重新 clone；不要用半成品目录推断发布组合。'
+                        }
+                        $parentCheckout = $tip.Output
+                        $parentCheckoutSource = 'in-clone-lock-tip'
+                    }
+                    $lock = [pscustomobject]@{
+                        Parent = $pc
+                        ParentCheckout = $parentCheckout
+                        ParentCheckoutSource = $parentCheckoutSource
+                        Mindcraft = $mc
+                    }
                     $lockFile = $cand
                     break
                 }
@@ -395,10 +411,11 @@ else {
     elseif ($lock) {
         Write-Step ('按发布组合锁检出两个提交：' + (Split-Path -Leaf $lockFile))
         Write-Info2 ('锁来源：' + $lockFile)
-        Write-Info2 ('父仓   : ' + $lock.Parent.Substring(0, 7) + '  (' + $lock.Parent + ')')
-        Write-Info2 ('子仓   : ' + $lock.Mindcraft.Substring(0, 7) + '  (' + $lock.Mindcraft + ')')
+        Write-Info2 ('父仓锁记录: ' + $lock.Parent.Substring(0, 7) + '  (' + $lock.Parent + ')')
+        Write-Info2 ('父仓实际检出: ' + $lock.ParentCheckout.Substring(0, 7) + '  (' + $lock.ParentCheckout + ') · ' + $lock.ParentCheckoutSource)
+        Write-Info2 ('子仓         : ' + $lock.Mindcraft.Substring(0, 7) + '  (' + $lock.Mindcraft + ')')
         foreach ($pair in @(
-            @{ Name = '父仓'; Path = $DestFull; Commit = $lock.Parent },
+            @{ Name = '父仓'; Path = $DestFull; Commit = $lock.ParentCheckout },
             @{ Name = '子仓'; Path = $MindcraftDir; Commit = $lock.Mindcraft }
         )) {
             $has = Invoke-Git -Arguments @('rev-parse', '--verify', '--quiet', ($pair.Commit + '^{commit}')) -WorkDir $pair.Path
@@ -478,7 +495,7 @@ elseif ($Latest) {
     Write-Warn2 '本次固定方式：**无（-Latest：未固定组合）** —— 两仓各取默认分支，发布前必须 --stamp。'
 }
 elseif ($lock) {
-    Write-Info2 ('本次固定方式：compat.lock.json（父仓 ' + $lock.Parent.Substring(0, 7) + ' + 子仓 ' + $lock.Mindcraft.Substring(0, 7) + '）')
+    Write-Info2 ('本次固定方式：compat.lock.json（父仓锁记录 ' + $lock.Parent.Substring(0, 7) + '；实际检出 ' + $lock.ParentCheckout.Substring(0, 7) + ' + 子仓 ' + $lock.Mindcraft.Substring(0, 7) + '）')
     Write-Info2 '校验：node scripts/compat-lock.mjs --verify'
 }
 else {
