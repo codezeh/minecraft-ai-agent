@@ -5,7 +5,7 @@
 **不写"应该没问题"**。
 
 - 实施/取证机器：Windows 10/11 + MSYS bash，`node v24.16.0`、`npm 11.13.0`、`git 2.56.0.windows.4.niugit`、Windows PowerShell 5.1
-- 取证时间：2026-11-14（见各条输出里的时间戳 / `verifiedAt`）
+- R7 原始取证时间：2026-11-14；§2 的 W5.2a clone-lock 更新：2026-12-02（见当前 `verifiedAt`）
 - **本机没有 docker**（`docker: command not found`）⇒ compose 相关的一切只能做到「脚本正确 + 本机 SKIP 为未验证」
 
 ---
@@ -23,23 +23,32 @@
 | 交付物 | 作用 |
 |---|---|
 | `compat.lock.json` + `scripts/compat-lock.mjs` | 把组合钉成可校验的锁（`--verify` / `--stamp`）**（既有文件，本次未重写）** |
-| `scripts/clone-all.ps1` | 默认**按锁检出**两仓；`-Latest` 显式放弃；给 `-Ref` 时行为不变 |
+| `scripts/clone-all.ps1` | 默认**按锁检出**两仓；in-clone lock 的父仓检到锁所在 tip，脚本仓 lock 才回退到 `lock.parent`；`-Latest` 显式放弃，`-Ref` 不变 |
 | `scripts/compose-smoke.ps1` | **新**：`docker compose` 真起容器 → 带 token `/console` 200 → `restart` → 断言 `world_id` 与板计数不变 |
 | `scripts/tests/compat-lock-unit.mjs` | **新**：用临时双仓钉死锁的"红得准"（不碰真仓库） |
+| `scripts/tests/clone-all-lock-tip-unit.mjs` | **新**：临时双仓回归；in-clone lock 时父仓必须保留锁 tip、锁文件、detached HEAD |
 | `scripts/release.ps1` | **新**：第 2 步「发布组合校验」+ 第 6 步「compose 运行时烟测」，并新增 `-SkipComposeSmoke` |
 
-## 2. 锁里固定的两个提交
+## 2. 当前锁对与 clone-all 父仓检出语义（2026-12-02）
+
+当前 `compat.lock.json` 已由 `d9566af` 提交，`verifiedAt=2026-12-02T08:19:21Z`，锁记录：
 
 ```
-父仓      : 6785a4b4f08cb732d421972126d67c33cf91f055  (6785a4b)  docs(fixes5): 归档恢复演练报告（备份 P1 修复的证据）
-mindcraft : 1cd4b3bd94b7ac082c1084b8a562aca51ebb47ee  (1cd4b3b)  fix(test): 三个单测不再往生产 _global 写测试事件（污染根因）
-锁文件    : compat.lock.json（schemaVersion=1，verifiedAt=2026-11-14T05:09:29Z）
+父仓 lock.parent metadata : 6ff813dda98087f42d228789dae5384f800ea94e  (6ff813d)  fix(clone): preserve lock-bearing parent tip
+mindcraft                : 034f79727ad5175dfc2526f1ad39714efaef63f2  (034f797)  refactor(w5): make dig policy an agent adapter
+锁提交                   : d9566af  chore(compat): restamp W5.2a clone lock
 ```
 
-> 与 `00-修复计划.md` 里写的基线（父仓 `451f092` / 子仓 `f4c4327`）不同：计划写的是**开工时**的基线，
-> 锁里记的是**本次 stamp 时**两仓的实际 HEAD。以后以锁为准。
+`lock.parent` 是 stamp 时的父仓 HEAD，**不是**锁提交本身：提交锁会让父仓 tip 再前进一格。因此：
 
-## 3. 改动清单（只动了这 5 个文件）
+- clone 出来的父仓自带锁时，`clone-all.ps1` 在 checkout 前捕获该 clone 的当前 `HEAD`，父仓检到这个锁-bearing tip，确保 clone 后仍保留新锁。
+- `lock.parent` 只作为 metadata/fallback；只有锁来自脚本所在仓库（clone 父仓本身没有锁）时，父仓才检到 `lock.parent`。
+- 子仓仍严格检到 `lock.mindcraft`。
+- clone-all 同时打印“父仓锁记录”和“父仓实际检出”；干净 clone 后 `compat-lock --verify` 必须 PASS。
+
+> 2026-11-14 的旧锁对已作废；下面保留的 R7 现场输出是历史证据，不代表当前锁。
+
+## 3. R7 改动清单（当时只动了这 5 个文件）
 
 ### 3.1 新增 `scripts/compose-smoke.ps1`（559 行）
 
@@ -274,19 +283,24 @@ PASS  7 项全部通过：锁的通过/拦下口径都可复现
 7. **`-DockerExe 'wsl -e sudo docker'` 这条 WSL 路径未验证**：代码沿用 `release.ps1` 的口径并做了 `/mnt/<drive>/…`
    路径翻转，但本机既无 docker 也无 WSL docker 可比对。
 8. **镜像分发/多机部署不在射程内**：烟测只覆盖"本机 compose 起得来 + 本机挂载持久化"。
-9. **`compose.lock` 与本轮改动的关系**：锁仍指向提交前的一对 commit；要让 `--verify` 变绿必须由 captain 按 §5 的
-   ①~④ 执行（提交 → `--stamp` → 提交锁 → 从锁的检出校验）。本任务**未**修改 `compat.lock.json`。
+9. **（R7 历史边界）`compose.lock` 与当时改动的关系**：R7 现场锁曾指向提交前的一对 commit；该状态已由 2026-12-02 的
+   W5.2a clone-lock 修复和重 stamp 取代，当前状态以 §2 为准。
 
 ## 8. 验收人照抄的命令
 
 ```powershell
-# 本机（无 docker）：这三条必须分别是 0 / 0 / 2
-node scripts/tests/compat-lock-unit.mjs        # → 0（7 项 PASS）
-node scripts/compose-gate.mjs                  # → 0
+# 本机（无 docker）：前四条必须分别是 0 / 0 / 0 / 2
+node scripts/tests/compat-lock-unit.mjs          # → 0（11 项 PASS）
+node scripts/tests/clone-all-lock-tip-unit.mjs   # → 0（6/6 PASS）
+node scripts/compose-gate.mjs                    # → 0
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/compose-smoke.ps1   # → 2（SKIP 未验证）
 
 # 组合锁：提交前必然是 1（dirty 工作树），提交 + stamp 后按 §5 节奏再跑
 node scripts/compat-lock.mjs --verify
+
+# 真实 clean-clone（必须保留新版 compat.lock.json，并在 clone 内 verify PASS）
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/clone-all.ps1 -LocalSource -Dest data/tmp/clone-lock-w5-2a
+Push-Location data/tmp/clone-lock-w5-2a; node scripts/compat-lock.mjs --verify; Pop-Location
 
 # 干净检出上的发布自检（不碰 docker）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -SkipDocker
@@ -299,7 +313,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1         
 
 ## 9. 明确没做
 
-- 没重写 `scripts/compat-lock.mjs` 与 `compat.lock.json`（只在 `release.ps1` 里接线，并用单测钉住它的口径）。
+- R7 当时没重写 `scripts/compat-lock.mjs` 与 `compat.lock.json`；后续 W5.2a 已在 2026-12-02 重 stamp，当前状态见 §2。
 - 没动 `scripts/start-panel.ps1`、`scripts/deny-rcon-25575-in.ps1`、`scripts/lib/**`、`web/**`、`mindcraft/**`。
 - 没做任何 `git add/commit/checkout/stash` 于真实两仓；唯一一次写 git 历史发生在一次性检出 `tmp/r7-clone-lock` 里（跑完已删除）。
 - 没在本机伪造 docker 成功（§6.3 明确标注为 stub 演练，退出码只用于证明控制流）。
