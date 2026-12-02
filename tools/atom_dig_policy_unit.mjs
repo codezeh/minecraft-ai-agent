@@ -1,11 +1,10 @@
 /**
- * W5.2a Task 1 baseline: freeze current dig policy behavior.
- *
- * This intentionally tests the agent exports directly. No production code or
- * future logic module is imported here.
+ * W5.2a Task 1 baseline + Task 2 pure policy:
+ * freeze current agent behavior and prove the plain snapshot policy matches it.
  */
 import { makeFakeBot, worldOf, realRegistry } from './fixtures/fake_bot.mjs';
 import { isDiggable, canDigReason } from '../src/agent/library/act_dig.js';
+import { isDiggableSnapshot, canDigFromSnapshot } from '../src/logic/atoms/dig_policy.js';
 
 const REG = realRegistry();
 const PICKAXE_TYPE = REG.itemsByName.iron_pickaxe.id;
@@ -49,6 +48,15 @@ function checkDecision(name, actual, expected) {
     }
 }
 
+function checkParity(name, pureActual, agentActual) {
+    const same = pureActual?.can === agentActual?.can && pureActual?.why === agentActual?.why;
+    if (same) {
+        passCase(`${name} parity`, show(pureActual));
+    } else {
+        failCase(`${name} parity`, agentActual, pureActual);
+    }
+}
+
 /** Minimal plain block view backed by the real registry, suitable for canDigReason. */
 function blockSpec(name, overrides = {}) {
     const def = REG.blocksByName[name];
@@ -61,8 +69,50 @@ function blockSpec(name, overrides = {}) {
     return { ...spec, ...overrides };
 }
 
+/** Strip adapter-only methods so only serializable block facts enter the policy. */
+function plainBlock(block) {
+    if (!block) return null;
+    const snapshot = {
+        name: block.name,
+        diggable: block.diggable,
+    };
+    if (block.harvestTools != null) snapshot.harvestTools = { ...block.harvestTools };
+    return snapshot;
+}
+
 function item(name, type, maxDurability, durabilityUsed) {
     return { name, type, maxDurability, durabilityUsed };
+}
+
+/** Mirror the adapter's harvestability calculation with the Task 1 fixtures. */
+function snapshotFor(testCase) {
+    const block = testCase.block;
+    return {
+        block: plainBlock(block),
+        health: testCase.stubs?.health ?? 20,
+        inventoryReadable: testCase.inventoryReadable ?? true,
+        items: (testCase.items ?? []).map((it) => ({
+            name: it.name,
+            type: it.type,
+            maxDurability: it.maxDurability,
+            durabilityUsed: it.durabilityUsed,
+            harvestable: typeof block?.canHarvest === 'function'
+                ? block.canHarvest(it.type)
+                : Boolean(block?.harvestTools?.[it.type]),
+        })),
+    };
+}
+
+function checkSnapshotDecision(name, snapshot, expected) {
+    checkDecision(name, canDigFromSnapshot(snapshot), expected);
+}
+
+function checkDiggableCase(name, block, expected) {
+    const agentActual = isDiggable(block);
+    const pureActual = isDiggableSnapshot(plainBlock(block));
+    checkBoolean(`${name} baseline`, agentActual, expected);
+    checkBoolean(`${name} snapshot`, pureActual, expected);
+    checkBoolean(`${name} parity`, pureActual, agentActual);
 }
 
 // Use the shared world fixture for direct isDiggable cases.
@@ -76,15 +126,19 @@ const worldBot = makeFakeBot({
     ]),
 });
 
-console.log('--- isDiggable ---');
-checkBoolean('isDiggable(null)', isDiggable(null), false);
-checkBoolean('isDiggable(air)', isDiggable(worldBot.getBlock(0, 64, 0)), false);
-checkBoolean('isDiggable(bedrock)', isDiggable(worldBot.getBlock(0, 65, 0)), false);
-checkBoolean('isDiggable(oak_log)', isDiggable(worldBot.getBlock(0, 66, 0)), true);
-checkBoolean('isDiggable(stone)', isDiggable(worldBot.getBlock(0, 67, 0)), true);
-checkBoolean('isDiggable(barrier: non-special diggable=false)', isDiggable(blockSpec('barrier')), false);
+console.log('--- isDiggable / isDiggableSnapshot ---');
+checkDiggableCase('null', null, false);
+checkDiggableCase('air', worldBot.getBlock(0, 64, 0), false);
+checkDiggableCase('bedrock', worldBot.getBlock(0, 65, 0), false);
+checkDiggableCase('oak_log', worldBot.getBlock(0, 66, 0), true);
+checkDiggableCase('stone', worldBot.getBlock(0, 67, 0), true);
+checkDiggableCase('barrier: non-special diggable=false', blockSpec('barrier'), false);
+checkDiggableCase('water', { name: 'water', diggable: true }, false);
+checkDiggableCase('lava', { name: 'lava', diggable: true }, false);
+checkDiggableCase('suffix _water', { name: 'test_water', diggable: true }, false);
+checkDiggableCase('suffix _lava', { name: 'test_lava', diggable: true }, false);
 
-console.log('--- canDigReason ---');
+console.log('--- canDigReason / canDigFromSnapshot parity ---');
 
 const stone = blockSpec('stone');
 const oakLog = blockSpec('oak_log');
@@ -123,6 +177,7 @@ const cases = [
         name: 'canDigReason(stone no readable inventory)',
         block: stone,
         stubs: { inventory: null },
+        inventoryReadable: false,
         expected: { can: false, why: 'unreadable' },
     },
     {
@@ -175,9 +230,104 @@ for (const testCase of cases) {
         items: testCase.items ?? [],
         stubs: testCase.stubs ?? {},
     });
-    const actual = canDigReason(bot, testCase.block);
-    checkDecision(testCase.name, actual, testCase.expected);
+    const agentActual = canDigReason(bot, testCase.block);
+    const pureActual = canDigFromSnapshot(snapshotFor(testCase));
+    checkDecision(`${testCase.name} baseline`, agentActual, testCase.expected);
+    checkDecision(`${testCase.name} snapshot`, pureActual, testCase.expected);
+    checkParity(testCase.name, pureActual, agentActual);
 }
+
+console.log('--- canDigFromSnapshot edge cases ---');
+
+const plainStone = plainBlock(stone);
+const usablePickaxe = {
+    name: 'iron_pickaxe',
+    type: PICKAXE_TYPE,
+    maxDurability: 250,
+    durabilityUsed: 0,
+    harvestable: true,
+};
+
+checkSnapshotDecision(
+    'bare-hand bypass ignores unreadable inventory and health',
+    { block: plainBlock(oakLog), health: 0, inventoryReadable: false, items: [] },
+    { can: true, why: 'ok' },
+);
+checkSnapshotDecision(
+    'empty harvestTools bypasses tool checks',
+    { block: { ...plainStone, harvestTools: {} }, health: 0, inventoryReadable: false, items: [] },
+    { can: true, why: 'ok' },
+);
+checkSnapshotDecision(
+    'required tool with unreadable inventory',
+    { block: plainStone, health: 20, inventoryReadable: false, items: [usablePickaxe] },
+    { can: false, why: 'unreadable' },
+);
+checkSnapshotDecision(
+    'required tool at zero health',
+    { block: plainStone, health: 0, inventoryReadable: true, items: [usablePickaxe] },
+    { can: false, why: 'unreadable' },
+);
+checkSnapshotDecision(
+    'missing harvestable is not a tool',
+    {
+        block: plainStone,
+        health: 20,
+        inventoryReadable: true,
+        items: [{ name: 'iron_pickaxe', type: PICKAXE_TYPE, maxDurability: 250, durabilityUsed: 0 }],
+    },
+    { can: false, why: 'no-tool' },
+);
+checkSnapshotDecision(
+    'harvestable=false is not a tool',
+    {
+        block: plainStone,
+        health: 20,
+        inventoryReadable: true,
+        items: [{ ...usablePickaxe, harvestable: false }],
+    },
+    { can: false, why: 'no-tool' },
+);
+checkSnapshotDecision(
+    'truthy non-boolean harvestable is not a tool',
+    {
+        block: plainStone,
+        health: 20,
+        inventoryReadable: true,
+        items: [{ ...usablePickaxe, harvestable: 'true' }],
+    },
+    { can: false, why: 'no-tool' },
+);
+checkSnapshotDecision(
+    'tool with two durability remaining is not usable',
+    {
+        block: plainStone,
+        health: 20,
+        inventoryReadable: true,
+        items: [{ ...usablePickaxe, durabilityUsed: 248 }],
+    },
+    { can: false, why: 'no-tool' },
+);
+checkSnapshotDecision(
+    'tool with three durability remaining is usable',
+    {
+        block: plainStone,
+        health: 20,
+        inventoryReadable: true,
+        items: [{ ...usablePickaxe, durabilityUsed: 247 }],
+    },
+    { can: true, why: 'ok' },
+);
+checkSnapshotDecision(
+    'harvestable tool without a name is not usable',
+    {
+        block: plainStone,
+        health: 20,
+        inventoryReadable: true,
+        items: [{ ...usablePickaxe, name: '' }],
+    },
+    { can: false, why: 'no-tool' },
+);
 
 console.log('============================================');
 console.log(`${pass}/${pass + fail} 个用例通过`);
