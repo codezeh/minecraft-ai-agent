@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-12-01T12:52:06Z",
+  "verifiedAt": "2026-12-02T07:46:02Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "b6dd4dcf81481a29d24404a9d68ec64b4c5992dc",
-    "short": "b6dd4dc",
+    "commit": "e6cff33cd894228560d75c8b1a63074778bf42c3",
+    "short": "e6cff33",
     "branch": "codex/p1-board-contract",
-    "subject": "docs(w4g): correct S2 trace file map",
+    "subject": "docs(w5): record dig policy slice",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -19,10 +19,10 @@
     "uiSourceFiles": 50
   },
   "mindcraft": {
-    "commit": "a4bd2d8f3efe3f4337a60526a29314575a2fcd0d",
-    "short": "a4bd2d8",
+    "commit": "034f79727ad5175dfc2526f1ad39714efaef63f2",
+    "short": "034f797",
     "branch": "codex/p1-board-contract",
-    "subject": "fix(w4g): anchor S2 reachability to tree roots",
+    "subject": "refactor(w5): make dig policy an agent adapter",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
