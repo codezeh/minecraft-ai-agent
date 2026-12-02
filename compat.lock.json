@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-12-02T07:46:02Z",
+  "verifiedAt": "2026-12-02T08:19:21Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "e6cff33cd894228560d75c8b1a63074778bf42c3",
-    "short": "e6cff33",
+    "commit": "6ff813dda98087f42d228789dae5384f800ea94e",
+    "short": "6ff813d",
     "branch": "codex/p1-board-contract",
-    "subject": "docs(w5): record dig policy slice",
+    "subject": "fix(clone): preserve lock-bearing parent tip",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
