@@ -82,11 +82,18 @@ checkBoolean('isDiggable(air)', isDiggable(worldBot.getBlock(0, 64, 0)), false);
 checkBoolean('isDiggable(bedrock)', isDiggable(worldBot.getBlock(0, 65, 0)), false);
 checkBoolean('isDiggable(oak_log)', isDiggable(worldBot.getBlock(0, 66, 0)), true);
 checkBoolean('isDiggable(stone)', isDiggable(worldBot.getBlock(0, 67, 0)), true);
+checkBoolean('isDiggable(barrier: non-special diggable=false)', isDiggable(blockSpec('barrier')), false);
 
 console.log('--- canDigReason ---');
 
 const stone = blockSpec('stone');
 const oakLog = blockSpec('oak_log');
+const canHarvestStone = blockSpec('stone', {
+    // Deliberately disagree with harvestTools so this pair fails if the
+    // adapter ignores block.canHarvest and falls back to the table.
+    harvestTools: { [SHOVEL_TYPE]: true },
+    canHarvest: (id) => id === PICKAXE_TYPE,
+});
 const pickaxe = item('iron_pickaxe', PICKAXE_TYPE, 250, 0);
 const wornPickaxe = item('iron_pickaxe', PICKAXE_TYPE, 250, 249);
 const shovel = item('iron_shovel', SHOVEL_TYPE, 250, 0);
@@ -134,6 +141,18 @@ const cases = [
     {
         name: 'canDigReason(stone wrong tool)',
         block: stone,
+        items: [shovel],
+        expected: { can: false, why: 'no-tool' },
+    },
+    {
+        name: 'canDigReason(stone canHarvest path correct pickaxe)',
+        block: canHarvestStone,
+        items: [pickaxe],
+        expected: { can: true, why: 'ok' },
+    },
+    {
+        name: 'canDigReason(stone canHarvest path wrong shovel)',
+        block: canHarvestStone,
         items: [shovel],
         expected: { can: false, why: 'no-tool' },
     },
