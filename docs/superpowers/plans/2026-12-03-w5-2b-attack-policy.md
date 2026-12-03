@@ -295,9 +295,23 @@ node scripts/compat-lock.mjs --verify
 
 ---
 
+### Post-review security fix（2026-12-03）
+
+最终复核发现 generic `!attack` 的跨层绕过：`flow_fight.findTarget` 只按 name/type 匹配，
+可选中 `type:'player'`；`attackOnce` 又缺少 eligibility 闸，最终会 look/swing。
+
+- 修复 `flow_fight.findTarget` 与 `countEnemiesLeft`：两者都先要求 `isAttackable(e)`，玩家/掉落物/盔甲架等永不进入 fight 目标集或敌人计数。
+- 修复 `attackOnce`：在 cooldown/distance/look/swing 之前再次调用 `isAttackable(entity)`，非攻击目标统一返回 `NO_TARGET`，零副作用。
+- 回归：`skills_attack_guard_unit` 从 7 项扩到 15 项，覆盖 direct/wrapped `attackOnce(player)`、`fight('player')`、玩家+僵尸混合选择与 `enemiesLeft`。
+- TDD 证据：修复前 9/15（`fight(player)` 的 look=1/swing=1；混合场景选中玩家），修复后 15/15。
+- child commit：`2e83d73`。
+- `!attackPlayer` 仍存在 owner-only 的陈旧命令接线；本切片明确保持 no-player policy，未开启该路径，留给单独决策。
+
+---
+
 ## Self-Review
 
 - 覆盖性：只覆盖 W5.2b attack；tunnel/wait 留给后续独立切片。
 - 边界：logic 只接受 plain entity snapshot；真实 pvp/装备/朝向/挥击/掉血校验留在 agent。
 - 回归：玩家、盔甲架、物品不能攻击；hostile/animal/health-only 仍可攻击；625ms cooldown 不变。
-- 安全：不新增依赖、不改 skills API/catalog/manifest、不触碰主世界存档；真实 bot action 仍走原 wrapper。
+- 安全：不新增依赖、不改 skills API/catalog/manifest、不触碰主世界存档；真实 bot action 仍走原 wrapper。generic fight 与 attackOnce 双层拒绝 player/non-attackable 目标。
