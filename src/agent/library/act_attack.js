@@ -13,6 +13,11 @@
  *   前置断言（实体有效性/距离）、后置校验（目标死了吗）、错误码归一。
  */
 import { ok, fail, normalizeTarget } from './contract.js';
+import {
+    isAttackableSnapshot,
+    ATTACK_COOLDOWN_MS,
+    cooldownRemaining,
+} from '../../logic/atoms/attack_policy.js';
 // ★ 2026-11-01（A.4）：挥击是鼠标输入，只许从 atom_input_mouse 出手。本文件不再裸调 bot.attack。
 import { attackOnce as swingOnce, lookAtPoint } from './atom_input_mouse.js';
 
@@ -21,31 +26,8 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 /** 近战可及距离。R2 层面这是客户端判定，服务端在 3 格左右（击退前）。 */
 const MELEE_REACH = 3.0;
 
-/**
- * 不该被当成攻击目标的实体类别。
- *
- * 实测（2026-10-24）：mineflayer 的 `entity.type` 用的是 minecraft-data 的
- * category，僵尸是 **'hostile'** 而不是 'mob'，牛是 'animal'，玩家是 'player'。
- * 所以不能写 `type === 'mob'` 判断活体（那样连僵尸都会被排除）。
- */
-const NOT_ATTACKABLE_TYPES = new Set([
-    'player', 'armor_stand', 'item', 'experience_orb', 'arrow', 'snowball',
-    'boat', 'minecart', 'tnt', 'falling_block', 'end_crystal', 'fireball',
-    'area_effect_cloud', 'item_frame', 'painting', 'leash_knot',
-]);
-
-/** 活体类别（能掉血、能被打死的） */
-const LIVING_TYPES = new Set(['hostile', 'animal', 'passive', 'mob', 'water_creature', 'ambient']);
-
-export function isAttackable(entity) {
-    if (!entity || entity.isValid === false) return false;
-    const t = entity.type;
-    if (!t) return false;
-    if (NOT_ATTACKABLE_TYPES.has(t)) return false;
-    // 活体：类别命中，或者带 health 字段（部分插件实体没有 category）
-    if (LIVING_TYPES.has(t)) return true;
-    return entity.health != null;
-}
+/** Agent adapter: pure entity eligibility lives in logic/atoms/attack_policy.js. */
+export const isAttackable = isAttackableSnapshot;
 
 /**
  * 攻击指定实体。
@@ -172,7 +154,7 @@ export function nearestAttackable(bot, radius = 12) {
  * 所以这里只能自己记"上次挥击时间"。取值 625ms（原版 1.9+ 剑的基础冷却 0.625s）。
  * 不假装能读到真实冷却 —— 记自己的时间戳，遵守同一个间隔。
  */
-export const ATTACK_COOLDOWN_MS = 625;
+export { ATTACK_COOLDOWN_MS };
 
 /**
  * 朝目标挥**一次**（不追、不循环、不等它死）。
@@ -210,8 +192,7 @@ export async function attackOnce(bot, target, opts = {}) {
     }
 
     // 冷却：只看自己记的时间戳（mineflayer 不暴露真实冷却）
-    const last = Number(bot.__lastAttackAt ?? 0);
-    const waitMs = ATTACK_COOLDOWN_MS - (Date.now() - last);
+    const waitMs = cooldownRemaining(bot.__lastAttackAt, Date.now());
     if (waitMs > 0) {
         return fail('NOT_READY', `攻击冷却还差 ${Math.round(waitMs)}ms`, { waitMs });
     }
