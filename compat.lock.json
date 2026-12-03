@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-12-03T12:46:11Z",
+  "verifiedAt": "2026-12-03T13:53:27Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "ab8773a9f4071cad2c6cb7e87c1cfa4775dacd4b",
-    "short": "ab8773a",
+    "commit": "dbc4793f2edc2ae19d2cce70932769bd0f6e5a58",
+    "short": "dbc4793",
     "branch": "codex/p1-board-contract",
-    "subject": "docs(w5): record attack policy security fix",
+    "subject": "docs(w5): record tunnel policy slice",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -19,10 +19,10 @@
     "uiSourceFiles": 50
   },
   "mindcraft": {
-    "commit": "2e83d73ee4ee312b550f2f1b210b009d0d4230e6",
-    "short": "2e83d73",
+    "commit": "5ff140dedab23ef194668c502db18bb2b7fa7184",
+    "short": "5ff140d",
     "branch": "codex/p1-board-contract",
-    "subject": "fix(w5): block players from generic attack paths",
+    "subject": "refactor(w5): make tunnel policy an agent adapter",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
