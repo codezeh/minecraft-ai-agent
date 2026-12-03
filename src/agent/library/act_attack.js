@@ -180,6 +180,11 @@ export async function attackOnce(bot, target, opts = {}) {
     }
     const entity = t.entity;
     if (entity.isValid === false) return fail('NO_TARGET', '目标已经没了', { name: entity.name ?? null });
+    if (!isAttackable(entity)) {
+        return fail('NO_TARGET', `${entity.type} 不是该打的（${entity.name ?? ''}）`, {
+            target: { kind: 'entity', name: entity.type ?? null },
+        });
+    }
 
     const self = bot.entity?.position;
     const pos = entity.position;

@@ -391,7 +391,7 @@ function assertResult(name, r) {
 {
     const bot = makeFakeBot({ feet: { x: 0, y: 64, z: 0 } });
     const target = { kind: 'entity', entity: {
-        name: 'zombie', isValid: true, health: 20, height: 1.8,
+        name: 'zombie', type: 'hostile', isValid: true, health: 20, height: 1.8,
         position: new Vec3(0, 64, 10),                     // 10 格远
     } };
     const r = await attackOnce(bot, target);
@@ -407,7 +407,7 @@ function assertResult(name, r) {
     const bot = makeFakeBot({ feet: { x: 0, y: 64, z: 0 } });
     bot.__lastAttackAt = Date.now();                       // 刚打过
     const target = { kind: 'entity', entity: {
-        name: 'zombie', isValid: true, health: 20, height: 1.8,
+        name: 'zombie', type: 'hostile', isValid: true, health: 20, height: 1.8,
         position: new Vec3(0, 64, 2),                      // 2 格，够得着
     } };
     const r = await attackOnce(bot, target);
@@ -420,7 +420,7 @@ function assertResult(name, r) {
 
 // ── 20. attackOnce：打到、目标掉血 ──────────────────────────────────
 {
-    const ent = { name: 'zombie', isValid: true, health: 20, height: 1.8, position: new Vec3(0, 64, 2) };
+    const ent = { name: 'zombie', type: 'hostile', isValid: true, health: 20, height: 1.8, position: new Vec3(0, 64, 2) };
     const bot = makeFakeBot({
         feet: { x: 0, y: 64, z: 0 },
         stubs: { attack: (e) => { e.health -= 6; } },      // 挥一下就掉血

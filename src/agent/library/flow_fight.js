@@ -24,7 +24,7 @@
  * 这里只负责"发现打不过 → 交出去"。这也是"流程可以调别的流程"的正当用法。
  */
 import { ok, fail } from './contract.js';
-import { attackOnce, ATTACK_COOLDOWN_MS } from './act_attack.js';
+import { attackOnce, ATTACK_COOLDOWN_MS, isAttackable } from './act_attack.js';
 // nearestEntity 在 atom_read（读取原子）里 —— 流程可以 import 原子（02 §5 允许）。
 import { nearestEntity, entities } from './atom_read.js';
 import { mapDirOf } from './bot_paths.js';
@@ -84,7 +84,7 @@ function alive(e) {
  */
 function countEnemiesLeft(bot, target, radius = 32) {
     try {
-        return entities(bot, (e) => alive(e) && matches(e, target), radius).length;
+        return entities(bot, (e) => alive(e) && isAttackable(e) && matches(e, target), radius).length;
     } catch {
         return null;                      // 读不到就说不知道（null），不谎报 0
     }
@@ -101,7 +101,7 @@ function matches(e, target) {
 /** 找最近的可打目标（名字匹配；`target` 支持实体名或类型）。 */
 function findTarget(bot, target) {
     try {
-        const ent = nearestEntity(bot, (e) => alive(e) && matches(e, target), 32);
+        const ent = nearestEntity(bot, (e) => alive(e) && isAttackable(e) && matches(e, target), 32);
         return ent ?? null;
     } catch {
         return null;

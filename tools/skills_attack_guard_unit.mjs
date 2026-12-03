@@ -16,6 +16,8 @@ import Vec3 from 'vec3';
 // 把修复前的 skills.js 副本指进来，本测试必须变红；否则它只是在自证。
 const MODULE = process.env.SKILLS_MODULE ?? '../src/agent/library/skills.js';
 const { attackNearest, attackEntity } = await import(MODULE);
+const { attackOnce } = await import('../src/agent/library/act_attack.js');
+const { fight } = await import('../src/agent/library/flow_fight.js');
 
 let pass = 0, fail = 0;
 const okCase = (name, evidence = '') => { pass++; console.log(`PASS ${name} ${evidence}`); };
@@ -47,16 +49,21 @@ async function withTimeout(p, ms = 3000) {
 
 /** 假 bot：把「会被观察到的副作用」全部换成计数器。 */
 function makeBot(nearby = []) {
-    const side = { swings: [], pvp: [], equips: 0 };
+    const side = { swings: [], pvp: [], equips: 0, looks: 0 };
     const entities = {};
     nearby.forEach((e, i) => { entities[String(i + 1)] = e; });
     const bot = {
         username: 'unit_skills_attack_guard',
         entity: { position: new Vec3(0, 64, 0) },
         entities,
+        health: 20,
         inventory: { items: () => [], slots: [] },
         modes: { isOn: () => false, pause: () => {}, unpause: () => {} },
-        attack: (e) => { side.swings.push(e); },
+        lookAt: () => { side.looks++; return Promise.resolve(); },
+        attack: (e) => {
+            side.swings.push(e);
+            if (e && typeof e === 'object') e.health = 0;
+        },
         // 真 bot.equip() 返回 Promise（skills.equip 里是 `await bot.equip(...)`）。
         // 这里照样返回 Promise，但不写成 async —— 假实现里没有要 await 的东西，
         // 写成 async 会踩本仓 require-await（lint 棘轮 278→279）。
@@ -147,6 +154,69 @@ const itemEntity = (x = 2) => ({
     const playerSwings = side.swings.filter((e) => e?.type === 'player').length;
     if (playerSwings === 0) okCase('玩家与僵尸同屏时按名字找玩家也不打', `挥击目标数=${side.swings.length}`);
     else badCase('玩家与僵尸同屏时按名字找玩家也不打', `playerSwings=${playerSwings}`);
+}
+
+// ── 8. attackOnce(player)：防御性闸必须在坐标/冷却/look/swing 之前 ─────────
+{
+    // 原样直接传实体：当前契约先做 target normalization，仍需保证零副作用。
+    const raw = makeBot([playerEntity()]);
+    const rawResult = await withTimeout(attackOnce(raw.bot, playerEntity()));
+    const rawRefused = rawResult.done && rawResult.value?.ok === false && rawResult.value?.code === 'NO_TARGET';
+    const rawClean = raw.side.looks === 0 && raw.side.swings.length === 0
+        && raw.side.pvp.length === 0 && raw.side.equips === 0;
+    if (rawRefused) okCase('attackOnce 直接拒绝玩家', 'NO_TARGET');
+    else badCase('attackOnce 直接拒绝玩家', `返回=${rawResult.done ? JSON.stringify(rawResult.value) : '超时'}`);
+    if (rawClean) okCase('attackOnce 直接拒绝玩家零副作用', 'look 0、挥击 0、pvp 0、装备 0');
+    else badCase('attackOnce 直接拒绝玩家零副作用',
+        `looks=${raw.side.looks} swings=${raw.side.swings.length} pvp=${raw.side.pvp.length} equips=${raw.side.equips}`);
+
+    // 标准 entity wrapper：这条会真正进入 swing 路径，必须由新增防御闸拦住。
+    const wrapped = makeBot([playerEntity()]);
+    const wrappedPlayer = playerEntity();
+    const wrappedResult = await withTimeout(attackOnce(wrapped.bot, { kind: 'entity', entity: wrappedPlayer }));
+    const wrappedRefused = wrappedResult.done && wrappedResult.value?.ok === false
+        && wrappedResult.value?.code === 'NO_TARGET';
+    const wrappedClean = wrapped.side.looks === 0 && wrapped.side.swings.length === 0
+        && wrapped.side.pvp.length === 0 && wrapped.side.equips === 0;
+    if (wrappedRefused) okCase('attackOnce 包装目标拒绝玩家', 'NO_TARGET');
+    else badCase('attackOnce 包装目标拒绝玩家', `返回=${wrappedResult.done ? JSON.stringify(wrappedResult.value) : '超时'}`);
+    if (wrappedClean) okCase('attackOnce 包装目标拒绝玩家零副作用', 'look 0、挥击 0、pvp 0、装备 0');
+    else badCase('attackOnce 包装目标拒绝玩家零副作用',
+        `looks=${wrapped.side.looks} swings=${wrapped.side.swings.length} pvp=${wrapped.side.pvp.length} equips=${wrapped.side.equips}`);
+}
+
+// ── 9. 通用 fight('player')：目标选择层必须先拒绝，不能落到 attackOnce ────
+{
+    const { bot, side } = makeBot([playerEntity()]);
+    const r = await withTimeout(fight(bot, 'player', { maxKills: 1, ctx: { deadline: Date.now() + 3000 } }));
+    const refused = r.done && r.value?.ok === false && r.value?.code === 'NO_TARGET';
+    const clean = side.looks === 0 && side.swings.length === 0 && side.pvp.length === 0 && side.equips === 0;
+    if (refused) okCase('fight(player) 返回 NO_TARGET', 'NO_TARGET');
+    else badCase('fight(player) 返回 NO_TARGET', `返回=${r.done ? JSON.stringify(r.value) : '超时'}`);
+    if (clean) okCase('fight(player) 零副作用', 'look 0、挥击 0、pvp 0、装备 0');
+    else badCase('fight(player) 零副作用',
+        `looks=${side.looks} swings=${side.swings.length} pvp=${side.pvp.length} equips=${side.equips}`);
+}
+
+// ── 10. 玩家+僵尸混合场景：宽匹配只选僵尸，enemiesLeft 也不数玩家 ─────────
+{
+    const player = playerEntity(1);
+    const zombie = zombieEntity(2);
+    // 两边名字都含 'e'，用宽匹配证明筛选来自 isAttackable，而不是名字恰好只命中僵尸。
+    const { bot, side } = makeBot([player, zombie]);
+    const r = await withTimeout(fight(bot, 'e', { maxKills: 1, ctx: { deadline: Date.now() + 3000 } }));
+    const playerSwings = side.swings.filter((e) => e?.type === 'player').length;
+    const zombieSwings = side.swings.filter((e) => e?.type === 'hostile').length;
+    const pickedZombie = r.done && r.value?.ok === true && zombieSwings === 1 && playerSwings === 0;
+    if (pickedZombie) {
+        okCase('混合玩家+僵尸：通用 fight 只选僵尸', `zombieSwings=${zombieSwings} playerSwings=${playerSwings}`);
+    } else {
+        badCase('混合玩家+僵尸：通用 fight 只选僵尸',
+            `返回=${r.done ? JSON.stringify(r.value) : '超时'} zombieSwings=${zombieSwings} playerSwings=${playerSwings}`);
+    }
+    const enemiesLeft = r.done ? r.value?.data?.enemiesLeft : undefined;
+    if (enemiesLeft === 0) okCase('混合场景 enemiesLeft 不数玩家', `enemiesLeft=${enemiesLeft}`);
+    else badCase('混合场景 enemiesLeft 不数玩家', `enemiesLeft=${enemiesLeft}`);
 }
 
 console.log('============================================');
