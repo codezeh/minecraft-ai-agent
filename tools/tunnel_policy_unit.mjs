@@ -357,7 +357,7 @@ run('findDryClimbColumn returns exact NO_REACH when every column is filtered', (
 
 const total = passed + failed;
 if (failed === 0) {
-    console.log(`\nPASS ${passed}/${total} tunnel policy baseline cases`);
+    console.log(`\nTUNNEL_POLICY: ${passed}/${total} passed`);
 } else {
     console.log(`\nFAIL ${failed}/${total} tunnel policy baseline cases`);
     process.exitCode = 1;
