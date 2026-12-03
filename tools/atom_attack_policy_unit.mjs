@@ -71,7 +71,9 @@ const cases = [
     { name: 'armor_stand', entity: { name: 'armor_stand', type: 'armor_stand' }, expected: false },
     { name: 'item', entity: { name: 'item', type: 'item' }, expected: false },
     { name: 'hostile zombie', entity: { name: 'zombie', type: 'hostile', health: 20 }, expected: true },
+    { name: 'hostile zombie without health', entity: { name: 'zombie', type: 'hostile' }, expected: true },
     { name: 'animal cow', entity: { name: 'cow', type: 'animal', health: 10 }, expected: true },
+    { name: 'animal cow without health', entity: { name: 'cow', type: 'animal' }, expected: true },
     { name: 'unknown type with health', entity: { name: 'plugin_mob', type: 'custom', health: 10 }, expected: true },
     { name: 'unknown type without health', entity: { name: 'marker', type: 'custom' }, expected: false },
 ];
