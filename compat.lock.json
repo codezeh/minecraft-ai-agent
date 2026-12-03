@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-12-02T08:19:21Z",
+  "verifiedAt": "2026-12-03T12:22:39Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "6ff813dda98087f42d228789dae5384f800ea94e",
-    "short": "6ff813d",
+    "commit": "718675e7ca35d111a46c3f40b42dc0ae55254f13",
+    "short": "718675e",
     "branch": "codex/p1-board-contract",
-    "subject": "fix(clone): preserve lock-bearing parent tip",
+    "subject": "docs(w5): record attack policy slice",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -19,10 +19,10 @@
     "uiSourceFiles": 50
   },
   "mindcraft": {
-    "commit": "034f79727ad5175dfc2526f1ad39714efaef63f2",
-    "short": "034f797",
+    "commit": "070aacad198cc348740a11966988b3a1874497c1",
+    "short": "070aaca",
     "branch": "codex/p1-board-contract",
-    "subject": "refactor(w5): make dig policy an agent adapter",
+    "subject": "refactor(w5): make attack policy an agent adapter",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
