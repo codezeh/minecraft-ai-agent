@@ -11,6 +11,12 @@ import {
     checkStep,
     findDryClimbColumn,
 } from '../src/agent/library/atom_tunnel.js';
+import {
+    computeSafeZoneFromCenter as computeSafeZonePure,
+    inSafeZone as inSafeZonePure,
+    checkTunnelStep as checkTunnelStepPure,
+    findDryClimbColumnFrom as findDryClimbColumnPure,
+} from '../src/logic/atoms/tunnel_policy.js';
 import { makeFakeBot, worldOf, realRegistry } from './fixtures/fake_bot.mjs';
 
 const REGISTRY = realRegistry();
@@ -33,18 +39,56 @@ function run(name, fn) {
     }
 }
 
-function makeBot(entries = []) {
+function makeBot(entries = [], options = {}) {
     return makeFakeBot({
-        world: worldOf(entries),
         feet: FEET,
         posOffset: 0,
         unloaded: 'null',
         registry: REGISTRY,
+        ...options,
+        world: worldOf(entries),
     });
 }
 
 function assertStep(name, bot, dir, opts, expected) {
     assert.deepStrictEqual(checkStep(bot, dir, opts), expected, name);
+}
+
+function rawPosition(bot) {
+    const p = bot.entity.position;
+    return { x: p.x, y: p.y, z: p.z };
+}
+
+function snapshotReader(bot) {
+    return (x, y, z) => {
+        const block = bot.getBlock(x, y, z);
+        return block ? { name: block.name, diggable: block.diggable } : null;
+    };
+}
+
+function assertStepParity(name, bot, dir, opts = {}) {
+    const expected = checkStep(bot, dir, opts);
+    const actual = checkTunnelStepPure({
+        from: rawPosition(bot),
+        dir,
+        zone: opts.zone ?? null,
+        allowFall: opts.allowFall ?? false,
+        readBlock: snapshotReader(bot),
+    });
+    assert.deepStrictEqual(actual, expected, name);
+}
+
+function assertDryColumnParity(name, bot, target, opts = {}) {
+    const expected = findDryClimbColumn(bot, target, opts);
+    const actual = findDryClimbColumnPure({
+        from: rawPosition(bot),
+        target,
+        radius: opts.radius ?? 6,
+        upTo: opts.upTo ?? null,
+        maxCandidates: opts.maxCandidates ?? 8,
+        readBlock: snapshotReader(bot),
+    });
+    assert.deepStrictEqual(actual, expected, name);
 }
 
 run('computeSafeZone freezes center and half-extents', () => {
@@ -280,6 +324,46 @@ run('checkStep up-dig requires support under the target feet', () => {
     );
 });
 
+run('checkStep returns exact BLOCKED shape for a forbidden foot block', () => {
+    const bot = makeBot([
+        [0, 63, 0, 'stone'],
+        [1, 63, 0, 'stone'],
+        [1, 64, 0, 'bedrock'],
+        [1, 65, 0, 'air'],
+    ]);
+    assertStep(
+        'forbidden foot',
+        bot,
+        { dx: 1, dz: 0 },
+        { zone: ZONE },
+        {
+            ok: false,
+            code: 'BLOCKED',
+            why: '脚位是 bedrock，不能挖',
+        },
+    );
+});
+
+run('checkStep returns exact NO_TOOL shape for an undiggable foot block', () => {
+    const bot = makeBot([
+        [0, 63, 0, 'stone'],
+        [1, 63, 0, 'stone'],
+        [1, 64, 0, 'stone'],
+        [1, 65, 0, 'air'],
+    ], { diggable: (name) => name !== 'stone' });
+    assertStep(
+        'undiggable foot',
+        bot,
+        { dx: 1, dz: 0 },
+        { zone: ZONE },
+        {
+            ok: false,
+            code: 'NO_TOOL',
+            why: '脚位 stone 挖不动',
+        },
+    );
+});
+
 run('findDryClimbColumn filters a wet column and returns exact candidates', () => {
     const bot = makeBot([
         [1, 63, 0, 'stone'],
@@ -353,6 +437,275 @@ run('findDryClimbColumn returns exact NO_REACH when every column is filtered', (
             why: '2 格内没有干燥的可爬列（到处都是水）',
         },
     );
+});
+
+run('pure computeSafeZoneFromCenter matches agent zone bounds', () => {
+    const cases = [
+        { options: { radius: 3, up: 2, down: 2 }, posOffset: 0 },
+        { options: {}, posOffset: 0.75 },
+    ];
+    for (const { options, posOffset } of cases) {
+        const bot = makeBot([], { posOffset });
+        assert.deepStrictEqual(
+            computeSafeZonePure(rawPosition(bot), options),
+            computeSafeZone(bot, options),
+            `zone options ${JSON.stringify(options)}`,
+        );
+    }
+});
+
+run('pure inSafeZone matches agent at every boundary face', () => {
+    const probes = [
+        { x: 0, y: 64, z: 0 },
+        { x: -3, y: 64, z: 0 },
+        { x: 3, y: 64, z: 0 },
+        { x: 0, y: 62, z: 0 },
+        { x: 0, y: 66, z: 0 },
+        { x: 0, y: 64, z: -3 },
+        { x: 0, y: 64, z: 3 },
+        { x: -4, y: 64, z: 0 },
+        { x: 4, y: 64, z: 0 },
+        { x: 0, y: 61, z: 0 },
+        { x: 0, y: 67, z: 0 },
+        { x: 0, y: 64, z: -4 },
+        { x: 0, y: 64, z: 4 },
+    ];
+    for (const pos of probes) {
+        assert.equal(
+            inSafeZonePure(ZONE, pos),
+            inSafeZone(ZONE, pos),
+            JSON.stringify(pos),
+        );
+    }
+    assert.equal(inSafeZonePure(null, probes[0]), inSafeZone(null, probes[0]));
+});
+
+run('pure checkTunnelStep matches every agent checkStep baseline result', () => {
+    const cases = [
+        {
+            name: 'safe air',
+            entries: [
+                [0, 63, 0, 'stone'],
+                [1, 63, 0, 'stone'],
+                [1, 64, 0, 'air'],
+                [1, 65, 0, 'air'],
+            ],
+            dir: { dx: 1, dz: 0 },
+            opts: { zone: ZONE },
+        },
+        {
+            name: 'dig feet and head',
+            entries: [
+                [0, 63, 0, 'stone'],
+                [1, 63, 0, 'stone'],
+                [1, 64, 0, 'dirt'],
+                [1, 65, 0, 'dirt'],
+            ],
+            dir: { dx: 1, dz: 0 },
+            opts: { zone: ZONE },
+        },
+        {
+            name: 'unloaded target',
+            entries: [],
+            dir: { dx: 1, dz: 0 },
+            opts: { zone: ZONE },
+        },
+        {
+            name: 'out of zone',
+            entries: [],
+            dir: { dx: 1, dz: 0 },
+            opts: { zone: { ok: true, x0: 0, x1: 0, y0: 60, y1: 70, z0: -1, z1: 1 } },
+        },
+        {
+            name: 'adjacent water',
+            entries: [
+                [0, 63, 0, 'stone'],
+                [1, 63, 0, 'stone'],
+                [1, 64, 0, 'air'],
+                [1, 65, 0, 'air'],
+                [2, 64, 0, 'water'],
+            ],
+            dir: { dx: 1, dz: 0 },
+            opts: { zone: ZONE },
+        },
+        {
+            name: 'adjacent lava',
+            entries: [
+                [0, 63, 0, 'stone'],
+                [1, 63, 0, 'stone'],
+                [1, 64, 0, 'air'],
+                [1, 65, 0, 'air'],
+                [1, 64, 1, 'lava'],
+            ],
+            dir: { dx: 1, dz: 0 },
+            opts: { zone: ZONE },
+        },
+        {
+            name: 'liquid above head',
+            entries: [
+                [0, 63, 0, 'stone'],
+                [1, 63, 0, 'stone'],
+                [1, 64, 0, 'air'],
+                [1, 65, 0, 'air'],
+                [1, 66, 0, 'water'],
+            ],
+            dir: { dx: 1, dz: 0 },
+            opts: { zone: ZONE },
+        },
+        {
+            name: 'no floor',
+            entries: [
+                [0, 63, 0, 'stone'],
+                [1, 63, 0, 'air'],
+                [1, 64, 0, 'air'],
+                [1, 65, 0, 'air'],
+            ],
+            dir: { dx: 1, dz: 0 },
+            opts: { zone: ZONE },
+        },
+        {
+            name: 'allow fall',
+            entries: [
+                [0, 63, 0, 'stone'],
+                [1, 63, 0, 'air'],
+                [1, 64, 0, 'air'],
+                [1, 65, 0, 'air'],
+            ],
+            dir: { dx: 1, dz: 0 },
+            opts: { zone: ZONE, allowFall: true },
+        },
+        {
+            name: 'up dig without current support',
+            entries: [
+                [0, 63, 0, 'air'],
+                [1, 64, 0, 'stone'],
+                [1, 65, 0, 'air'],
+                [1, 66, 0, 'air'],
+            ],
+            dir: { dx: 1, dz: 0, dy: 1 },
+            opts: { zone: ZONE },
+        },
+        {
+            name: 'up dig without target support',
+            entries: [
+                [0, 63, 0, 'stone'],
+                [1, 64, 0, 'air'],
+                [1, 65, 0, 'air'],
+                [1, 66, 0, 'air'],
+            ],
+            dir: { dx: 1, dz: 0, dy: 1 },
+            opts: { zone: ZONE },
+        },
+        {
+            name: 'forbidden foot',
+            entries: [
+                [0, 63, 0, 'stone'],
+                [1, 63, 0, 'stone'],
+                [1, 64, 0, 'bedrock'],
+                [1, 65, 0, 'air'],
+            ],
+            dir: { dx: 1, dz: 0 },
+            opts: { zone: ZONE },
+        },
+        {
+            name: 'undiggable foot',
+            entries: [
+                [0, 63, 0, 'stone'],
+                [1, 63, 0, 'stone'],
+                [1, 64, 0, 'stone'],
+                [1, 65, 0, 'air'],
+            ],
+            dir: { dx: 1, dz: 0 },
+            opts: { zone: ZONE },
+            botOptions: { diggable: (name) => name !== 'stone' },
+        },
+        {
+            name: 'current support unloaded',
+            entries: [
+                [1, 63, 0, 'stone'],
+                [1, 64, 0, 'air'],
+                [1, 65, 0, 'air'],
+            ],
+            dir: { dx: 1, dz: 0 },
+            opts: { zone: ZONE },
+        },
+        {
+            name: 'target support unloaded',
+            entries: [
+                [0, 63, 0, 'stone'],
+                [1, 64, 0, 'air'],
+                [1, 65, 0, 'air'],
+            ],
+            dir: { dx: 1, dz: 0 },
+            opts: { zone: ZONE },
+        },
+    ];
+
+    for (const c of cases) {
+        assertStepParity(c.name, makeBot(c.entries, c.botOptions), c.dir, c.opts);
+    }
+});
+
+run('pure findDryClimbColumnFrom matches every agent dry-column result', () => {
+    const cases = [
+        {
+            name: 'wet column filtered',
+            entries: [
+                [1, 63, 0, 'stone'],
+                [1, 64, 0, 'air'],
+                [1, 65, 0, 'air'],
+                [2, 63, 0, 'stone'],
+                [2, 64, 0, 'air'],
+                [2, 65, 0, 'water'],
+            ],
+            target: { x: 2, z: 0 },
+            opts: { radius: 2, upTo: 65 },
+        },
+        {
+            name: 'unknown column filtered',
+            entries: [
+                [1, 63, 0, 'stone'],
+                [1, 64, 0, 'air'],
+                [1, 65, 0, 'air'],
+                [2, 63, 0, 'stone'],
+                [2, 64, 0, 'air'],
+            ],
+            target: { x: 2, z: 0 },
+            opts: { radius: 2, upTo: 65 },
+        },
+        {
+            name: 'score sorted',
+            entries: [
+                [-1, 63, 0, 'stone'],
+                [-1, 64, 0, 'air'],
+                [-1, 65, 0, 'air'],
+                [1, 63, 0, 'stone'],
+                [1, 64, 0, 'air'],
+                [1, 65, 0, 'air'],
+                [2, 63, 0, 'stone'],
+                [2, 64, 0, 'air'],
+                [2, 65, 0, 'air'],
+            ],
+            target: { x: 2, z: 0 },
+            opts: { radius: 2, upTo: 65, maxCandidates: 3 },
+        },
+        {
+            name: 'no reach',
+            entries: [],
+            target: { x: 2, z: 0 },
+            opts: { radius: 2, upTo: 65 },
+        },
+        {
+            name: 'invalid target',
+            entries: [],
+            target: { x: NaN, z: 0 },
+            opts: { radius: 2, upTo: 65 },
+        },
+    ];
+
+    for (const c of cases) {
+        assertDryColumnParity(c.name, makeBot(c.entries), c.target, c.opts);
+    }
 });
 
 const total = passed + failed;
