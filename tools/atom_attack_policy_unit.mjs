@@ -1,8 +1,8 @@
 /**
- * W5.2b Task 1: freeze the current attack policy before extraction.
+ * W5.2b Tasks 1+2: freeze the agent attack policy and verify its pure extraction.
  *
- * This test intentionally asserts today's behavior. It imports the agent
- * implementation directly so a refactor cannot silently change the baseline.
+ * The baseline assertions deliberately exercise the agent implementation so the
+ * pure snapshot policy cannot diverge from behavior observed before extraction.
  */
 import {
     isAttackable,
@@ -10,6 +10,11 @@ import {
     nearestAttackable,
     ATTACK_COOLDOWN_MS,
 } from '../src/agent/library/act_attack.js';
+import {
+    isAttackableSnapshot,
+    ATTACK_COOLDOWN_MS as PURE_ATTACK_COOLDOWN_MS,
+    cooldownRemaining,
+} from '../src/logic/atoms/attack_policy.js';
 
 let pass = 0;
 let fail = 0;
@@ -82,7 +87,27 @@ for (const testCase of cases) {
     check(`isAttackable ${testCase.name}`, isAttackable(testCase.entity), testCase.expected);
 }
 
+for (const testCase of cases) {
+    check(`isAttackableSnapshot ${testCase.name}`, isAttackableSnapshot(testCase.entity), testCase.expected);
+}
+
+check(
+    'snapshot policy matches agent baseline for every case',
+    cases.every(({ entity }) => isAttackableSnapshot(entity) === isAttackable(entity)),
+    true,
+);
+
 check('ATTACK_COOLDOWN_MS', ATTACK_COOLDOWN_MS, 625);
+check('PURE_ATTACK_COOLDOWN_MS', PURE_ATTACK_COOLDOWN_MS, 625);
+
+check('cooldownRemaining starts at full cooldown', cooldownRemaining(0, 0), 625);
+check('cooldownRemaining reaches zero at boundary', cooldownRemaining(0, 625), 0);
+check('cooldownRemaining never returns negative', cooldownRemaining(0, 900), 0);
+check('cooldownRemaining treats nullish last attack as zero', cooldownRemaining(undefined, 0), 625);
+// NaN remains NaN inside attackOnce's wait expression, so `waitMs > 0` is false.
+// The pure helper maps that non-positive check to 0 without creating NOT_READY.
+check('cooldownRemaining NaN follows attackOnce readiness', cooldownRemaining(Number.NaN, 0), 0);
+check('cooldownRemaining honors explicit cooldownMs', cooldownRemaining(1_000, 1_000, 1_250), 1_250);
 
 // Negative control: refusal of a player must happen before pvp, swing, or equip.
 {
