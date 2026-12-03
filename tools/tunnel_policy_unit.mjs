@@ -480,6 +480,24 @@ run('pure inSafeZone matches agent at every boundary face', () => {
     assert.equal(inSafeZonePure(null, probes[0]), inSafeZone(null, probes[0]));
 });
 
+run('agent inSafeZone re-exports the pure policy implementation', () => {
+    assert.strictEqual(inSafeZone, inSafeZonePure);
+});
+
+run('checkStep maps a throwing blockAt read to NO_DATA without throwing', () => {
+    const bot = makeBot();
+    bot.blockAt = () => { throw new Error('block source unavailable'); };
+
+    let result;
+    assert.doesNotThrow(() => {
+        result = checkStep(bot, { dx: 1, dz: 0 }, { zone: ZONE });
+    });
+    assert.deepStrictEqual(result, {
+        ok: false,
+        code: 'NO_DATA',
+        why: '(1,64,0) 还没加载，看不到方块',
+    });
+});
 run('pure checkTunnelStep matches every agent checkStep baseline result', () => {
     const cases = [
         {

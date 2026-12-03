@@ -25,181 +25,49 @@
  */
 import { ok, fail } from './contract.js';
 import { blockAt } from './query_perceive.js';
-import { digBlock, isDiggable } from './act_dig.js';
+import { digBlock } from './act_dig.js';
 import { moveToXZ } from './nav_pathfinder.js';
 // 第9条②：原子里的"走过去"也是直驱 pathfinder —— 必须进 nav 闸，否则和别的流抢 goal。
 // 只包 withNav，不改本原子的判定/返回语义（null = 别人正在用导航 → BLOCKED）。
 import { withNav } from './nav_core.js';
 import { holdKey, releaseAll } from './atom_input_move.js';
+import {
+    computeSafeZoneFromCenter,
+    inSafeZone as inSafeZonePure,
+    checkTunnelStep,
+    findDryClimbColumnFrom,
+} from '../../logic/atoms/tunnel_policy.js';
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
-/** 空气类（挖完变成这些就算通了）。 */
-const AIRISH = new Set(['air', 'cave_air', 'void_air']);
-
-/** 绝对不能碰的方块。 */
-const FORBIDDEN = /^(bedrock|water|lava|barrier|command_block|end_portal|end_portal_frame|nether_portal|obsidian|crying_obsidian|reinforced_deepslate)$/;
-
-/** 液体（挖穿会灌进来 → 一票否决）。 */
-const LIQUID = /^(water|lava|bubble_column|kelp|kelp_plant|seagrass|tall_seagrass)$/;
-
-/** 脚下这些方块可以站（其余像沙子/沙砾会塌，挖穿风险高，也放行但记账）。 */
-const STANDABLE = /^(stone|dirt|grass_block|cobblestone|andesite|diorite|granite|deepslate|tuff|calcite|sandstone|netherrack|sand|gravel|clay|podzol|mycelium|moss_block|snow_block|_ore$|_bricks$|_planks$)/;
-
-/** 一步最多挖几格（脚下 1 + 头 1，再留一点余量给台阶）。 */
-const MAX_DIG_PER_STEP = 3;
-
-/**
- * 计算安全范围：以她为中心的一个箱子。
- *
- * 「在那个范围内可以随便挖」——这是本模块的核心约束。
- * 出界的方块一律不碰，哪怕它挡路。
- *
- * @param {object} bot
- * @param {{radius?:number, up?:number, down?:number}} opts
- * @returns {{ok:true, x0:number,x1:number,y0:number,y1:number,z0:number,z1:number}}
- */
+/** Agent adapter: pure safe-zone geometry lives in logic/atoms/tunnel_policy.js. */
 export function computeSafeZone(bot, opts = {}) {
-    const { radius = 4, up = 3, down = 3 } = opts;
-    const p = bot.entity.position;
-    const x = Math.floor(p.x), y = Math.floor(p.y), z = Math.floor(p.z);
-    return {
-        ok: true,
-        x0: x - radius, x1: x + radius,
-        y0: y - down, y1: y + up,
-        z0: z - radius, z1: z + radius,
-    };
+    return computeSafeZoneFromCenter(bot.entity.position, opts);
 }
 
-/** 某格是否在安全范围内。 */
-export function inSafeZone(zone, pos) {
-    if (!zone || !pos) return false;
-    const x = Math.floor(pos.x), y = Math.floor(pos.y), z = Math.floor(pos.z);
-    return x >= zone.x0 && x <= zone.x1
-        && y >= zone.y0 && y <= zone.y1
-        && z >= zone.z0 && z <= zone.z1;
-}
-
-/** 读方块，读不到返回 null（读不到 ≠ 空气）。 */
-function at(bot, x, y, z) {
-    return blockAt(bot, { x, y, z });
-}
-
-/** 这格是不是液体。 */
-function isLiquid(b) {
-    return !!b && LIQUID.test(b.name);
-}
+/** Agent adapter: pure zone membership is the logic implementation. */
+export const inSafeZone = inSafeZonePure;
 
 /**
  * 检查"往 dir 方向掘进一格"是否安全可行（**只读，不动手**）。
- *
- * 这是"提前规划"的核心：先算出要挖哪几格、挖完站在哪、周围有没有液体，
- * 全通过才返回 ok。任何一项不过都如实说明原因。
- *
- * 判据（按重要性排序）：
- *   1. 目标格在安全范围内
- *   2. 目标格的脚/头两格可挖（或是空气）
- *   3. 目标格的地板是实心（否则挖完就掉下去）
- *   4. **目标格四周没有液体**（挖穿会灌进来 / 烧死）—— 一票否决
- *   5. 头顶不能是液体（同上）
+ * 判定逻辑全部委托给纯 tunnel policy；这里只负责把 bot 转成 plain snapshot。
  *
  * @param {object} bot
  * @param {{dx:number, dz:number, dy?:number}} dir 水平方向（dx/dz ∈ {-1,0,1}）
  * @param {{zone?:object, allowFall?:boolean}} opts
- * @returns {{ok:true, dig:Array<{x,y,z,name:string}>, to:{x,y,z}, floor:string}
+ * @returns {{ok:true, dig:Array<{x:number,y:number,z:number,name:string}>, to:{x:number,y:number,z:number}, floor:string}
  *          | {ok:false, code:string, why:string}}
  */
 export function checkStep(bot, dir, opts = {}) {
     const { zone = null, allowFall = false } = opts;
-    const p = bot.entity.position;
-    const fx = Math.floor(p.x), fy = Math.floor(p.y), fz = Math.floor(p.z);
-    const dy = dir.dy ?? 0;
-    const tx = fx + dir.dx, ty = fy + dy, tz = fz + dir.dz;
-
-    // 1) 安全范围
-    if (zone && !inSafeZone(zone, { x: tx, y: ty, z: tz })) {
-        return { ok: false, code: 'OUT_OF_ZONE', why: `(${tx},${ty},${tz}) 出了安全范围` };
-    }
-
-    // 2) 脚/头两格
-    const feetB = at(bot, tx, ty, tz);
-    const headB = at(bot, tx, ty + 1, tz);
-    if (!feetB || !headB) {
-        return { ok: false, code: 'NO_DATA', why: `(${tx},${ty},${tz}) 还没加载，看不到方块` };
-    }
-
-    const dig = [];
-    for (const [b, yy, label] of [[feetB, ty, '脚'], [headB, ty + 1, '头']]) {
-        if (AIRISH.has(b.name)) continue;                 // 已经是空的，不用挖
-        if (FORBIDDEN.test(b.name) || isLiquid(b)) {
-            return { ok: false, code: 'BLOCKED', why: `${label}位是 ${b.name}，不能挖` };
-        }
-        if (!isDiggable(b)) {
-            return { ok: false, code: 'NO_TOOL', why: `${label}位 ${b.name} 挖不动` };
-        }
-        dig.push({ x: tx, y: yy, z: tz, name: b.name });
-    }
-    if (dig.length > MAX_DIG_PER_STEP) {
-        return { ok: false, code: 'TOO_MUCH', why: `一步要挖 ${dig.length} 格，超过上限` };
-    }
-
-    // 3) 地板必须实心（否则挖完直接掉下去）
-    //
-    // ★ 2026-10-29 修：**往上挖台阶时，检查的位置不一样**。
-    //
-    // 水平掘进：挖开 (tx,ty,tz) 后走进去，脚下是 (tx,ty-1,tz) —— 那里必须实心。
-    // 往上挖：  (tx,ty,tz) 是**头顶斜上方**的一格，她要先挖掉它再跳上去，
-    //           落点支撑是**她当前站的方块**，不是 (tx,ty-1,tz)。
-    //           实测事故：面对 6 格高实心台地往上挖台阶，每一步都报
-    //           `NO_FLOOR (42,65,-300) 下方是 air` —— 因为台地内部是实心的，
-    //           y-1 那格正是她刚挖开的空洞，于是永远挖不上去（20 步 dug=0）。
-    const digUp = (dir.dy ?? 0) > 0;
-
-    // 往上挖时两个条件都要满足：
-    //   ① 我现在站的方块是实心的（不然起跳都没地方）
-    //   ② **目标格本身下方也要实心**（不然跳上去直接掉回来）
-    //
-    // 实测：台地 y=63~65 被挖空、y=66 才是实心层。她 y=64 时 `dy:2` 会算到
-    // "站 y=65"，而 y=65 是空气 —— 跳上去根本没支撑，白跳。
-    // 只有 `dy:3`（站 y=66，下方是 y=65… 不对，是 y=66 本身实心）才真的能站住。
-    const curFloor = at(bot, fx, fy - 1, fz);
-    if (!curFloor) {
-        return { ok: false, code: 'NO_DATA', why: `脚下 (${fx},${fy - 1},${fz}) 读不到` };
-    }
-    if (digUp && AIRISH.has(curFloor.name)) {
-        return { ok: false, code: 'NO_FLOOR', why: `我脚下 (${fx},${fy - 1},${fz}) 是空的，没地方起跳` };
-    }
-
-    const supportX = digUp ? tx : tx;
-    const supportY = ty - 1;
-    const supportZ = tz;
-    const floorB = at(bot, supportX, supportY, supportZ);
-    if (!floorB) {
-        return { ok: false, code: 'NO_DATA', why: `(${supportX},${supportY},${supportZ}) 落脚点读不到` };
-    }
-    // D15（2026-11-01）：原来写成 isLiquid(floorB.name)，传了字符串，isLiquid 读 b.name → 恒为 false，
-    // 水 / 岩浆地板被当成实心。地板不在下面"液体一票否决"扫的邻格里，只能靠这里挡。
-    const floorSolid = !AIRISH.has(floorB.name) && !isLiquid(floorB);
-    if (!floorSolid && !allowFall) {
-        return { ok: false, code: 'NO_FLOOR', why: `(${tx},${ty},${tz}) 下方是 ${floorB.name}，站不住` };
-    }
-
-    // 4) **液体一票否决**：目标格的水平四邻 + 上方，任一为液体就不挖
-    const risky = [
-        [tx + 1, ty, tz], [tx - 1, ty, tz], [tx, ty, tz + 1], [tx, ty, tz - 1],   // 四周
-        [tx, ty + 2, tz],                                                        // 正上方（挖穿会灌）
-        [tx + 1, ty + 1, tz], [tx - 1, ty + 1, tz], [tx, ty + 1, tz + 1], [tx, ty + 1, tz - 1],
-    ];
-    for (const [x, y, z] of risky) {
-        const b = at(bot, x, y, z);
-        if (b && LIQUID.test(b.name)) {
-            return { ok: false, code: 'LIQUID_RISK', why: `(${x},${y},${z}) 有 ${b.name}，挖了会灌进来` };
-        }
-    }
-
-    return { ok: true, dig, to: { x: tx, y: ty, z: tz }, floor: floorB.name };
+    return checkTunnelStep({
+        from: bot.entity.position,
+        dir,
+        zone,
+        allowFall,
+        readBlock: (x, y, z) => blockAt(bot, { x, y, z }),
+    });
 }
-
 /**
  * 掘进一格：先挖（按 checkStep 的结果），再前进。
  *
@@ -333,55 +201,23 @@ export async function tunnelStep(bot, dir, opts = {}) {
  * 什么时候用：`climbByTunneling` 想往上挖，但正前方是一片水（`LIQUID_RISK`）。
  *   与其硬挖灌水，不如先横移到旁边没水的一列，再从那里爬。
  *
- * 只读，不挖不走。
+ * 只读，不挖不走。判定与排序全部委托给纯 tunnel policy。
  *
  * @param {object} bot
  * @param {{x:number,z:number}} target 目标水平位置（用来给候选列打分）
  * @param {{radius?:number, upTo?:number, maxCandidates?:number}} opts
  *        upTo：要爬到的高度（默认按 target 或她 +8）
- * @returns {{ok:true, candidates:Array<{x,z,score,why}>} | {ok:false, code:string, why:string}}
+ * @returns {{ok:true, candidates:Array<{x:number,z:number,score:number,dToTarget:number,dToMe:number}>}
+ *          | {ok:false, code:string, why:string}}
  */
 export function findDryClimbColumn(bot, target, opts = {}) {
     const { radius = 6, upTo = null, maxCandidates = 8 } = opts;
-    const p = bot.entity.position;
-    const fx = Math.floor(p.x), fy = Math.floor(p.y), fz = Math.floor(p.z);
-    const topY = Number.isFinite(upTo) ? Math.floor(upTo) : fy + 8;
-
-    if (!Number.isFinite(target?.x) || !Number.isFinite(target?.z)) {
-        return { ok: false, code: 'NO_TARGET', why: '目标水平位置无效' };
-    }
-
-    const out = [];
-    for (let dx = -radius; dx <= radius; dx++) {
-        for (let dz = -radius; dz <= radius; dz++) {
-            if (dx === 0 && dz === 0) continue;
-            const cx = fx + dx, cz = fz + dz;
-
-            // 1) 逐格看这一列的 [她脚下, topY] 有没有液体
-            let wet = false, hasFloor = false, unknown = false;
-            const floorB = at(bot, cx, fy - 1, cz);
-            if (!floorB) { unknown = true; }
-            else if (!AIRISH.has(floorB.name) && !LIQUID.test(floorB.name)) hasFloor = true;
-
-            if (unknown) continue;
-            for (let y = fy; y <= topY; y++) {
-                const b = at(bot, cx, y, cz);
-                if (!b) { unknown = true; break; }
-                if (LIQUID.test(b.name)) { wet = true; break; }
-            }
-            if (unknown || wet || !hasFloor) continue;
-
-            // 2) 打分：离目标越近越好（水平距离），离自己越近越好
-            const dToTarget = Math.hypot(cx - target.x, cz - target.z);
-            const dToMe = Math.hypot(dx, dz);
-            const score = dToTarget + dToMe * 0.5;
-            out.push({ x: cx, z: cz, score, dToTarget, dToMe });
-        }
-    }
-
-    if (!out.length) {
-        return { ok: false, code: 'NO_REACH', why: `${radius} 格内没有干燥的可爬列（到处都是水）` };
-    }
-    out.sort((a, b) => a.score - b.score);
-    return { ok: true, candidates: out.slice(0, maxCandidates) };
+    return findDryClimbColumnFrom({
+        from: bot.entity.position,
+        target,
+        radius,
+        upTo,
+        maxCandidates,
+        readBlock: (x, y, z) => blockAt(bot, { x, y, z }),
+    });
 }
