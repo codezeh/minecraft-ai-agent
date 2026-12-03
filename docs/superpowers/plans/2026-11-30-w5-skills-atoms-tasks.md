@@ -10,7 +10,7 @@
 
 **Spec:** `docs/adr/ADR-0002-后端分层与service双形态.md`、`docs/arch/00-分层设计.md`；本文件 §0-2 是当前 mindcraft 代码盘点基线。
 
-> 状态：**W5.0 基线冻结、W5.1 task policy、W5.2a dig policy、W5.2b attack policy（含 no-player security fix）已完成（W5.2b：2026-12-03）；W5.2 tunnel/wait 仍待执行，W5.2 整体未完成**
+> 状态：**W5.0 基线冻结、W5.1 task policy、W5.2a dig policy、W5.2b attack policy（含 no-player security fix）、W5.2c tunnel policy 已完成（W5.2c：2026-12-03）；W5.2d wait policy 为下一项，W5.2 整体未完成**
 > 基于：`E:\我的世界ai\mindcraft` 当前真实代码，而不是早期架构草图  
 > 约束：遵循 `docs/adr/ADR-0002-后端分层与service双形态.md`；本文件只定义迁移顺序，不修改业务代码  
 > 目标：把 `agent/library/skills.js` 的巨型实现按可回滚切片迁入 `logic/skills/**`、`logic/atoms/**`、`logic/tasks/**`，同时保留模型可调用的 skill catalog 和现有 `skills.*` API。
@@ -507,7 +507,7 @@ node tools/atom_input_unit.mjs
 
 ### W5.2 Atom policy / adapter 拆分
 
-**状态（2026-12-03）：W5.2a dig policy、W5.2b attack policy（含 no-player security fix）完成；W5.2 tunnel/wait 仍待执行，W5.2 整体未完成。**
+**状态（2026-12-03）：W5.2a dig policy、W5.2b attack policy（含 no-player security fix）、W5.2c tunnel policy 完成；W5.2d wait policy 为下一项，W5.2 整体未完成。**
 
 W5.2a dig policy 已完成：
 - `src/logic/atoms/dig_policy.js` 纯逻辑已落地，无 agent/controller/mineflayer/vec3/settings import。
@@ -525,7 +525,14 @@ W5.2b attack policy 已完成（2026-12-03，child `2e83d73`；pure policy/adapt
 - `skills_import_graph_unit` 复核 18 个 manifest、catalog、always-show 集合不变。
 - security review：`flow_fight.findTarget` / `countEnemiesLeft` 均按 `isAttackable` 过滤；`fight(player)` 返回 `NO_TARGET` 且零副作用，混合玩家+僵尸只选僵尸。
 - `!attackPlayer` 仍是 owner-only 的陈旧路径；本切片坚持 no-player policy，未启用任何玩家攻击。
-- W5.2 tunnel/wait 仍未迁移，W5.2 不可整体标记完成。
+
+W5.2c tunnel policy 已完成（2026-12-03，child `5ff140d`；pure policy/adapter 落于 `64f24ac` / `5ff140d`）：
+- `src/logic/atoms/tunnel_policy.js` 纯逻辑已落地，无 agent/controller/mineflayer/vec3/settings import；只接收 plain `from/dir/zone/readBlock` snapshot。
+- `atom_tunnel.js` remains adapter；`tunnelStep` 的 dig/move/jump/sleep/event/error 顺序和副作用保持不变（adapter 前后函数体 byte-identical）。
+- focused: `tunnel_policy_unit 25/25`、`test_tunnel 41/41`、`test_climb 21/21`、`step_runner_unit 5/5`、`skills_atom_parity_unit 14/14`、`skills_import_graph_unit 27 passed` PASS。
+- full: `unit_all 215/215，5 skipped`；`npm run gate` PASS；`npm run lint:tools` PASS。
+- `skills_import_graph_unit` 复核 18 个 manifest、catalog、always-show 集合不变。
+- W5.2d wait policy 为下一项；W5.2 整体仍未完成。
 
 **目标**
 
