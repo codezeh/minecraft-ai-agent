@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-12-03T13:53:27Z",
+  "verifiedAt": "2026-12-04T06:07:50Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "dbc4793f2edc2ae19d2cce70932769bd0f6e5a58",
-    "short": "dbc4793",
+    "commit": "c433dee355c61b68a8f61ca1f9f6ef76cf0f7578",
+    "short": "c433dee",
     "branch": "codex/p1-board-contract",
-    "subject": "docs(w5): record tunnel policy slice",
+    "subject": "docs(w5): complete atom policy slices",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -19,10 +19,10 @@
     "uiSourceFiles": 50
   },
   "mindcraft": {
-    "commit": "5ff140dedab23ef194668c502db18bb2b7fa7184",
-    "short": "5ff140d",
+    "commit": "35c1ec8da9b3fa94ec92358e49d9e6010cd17807",
+    "short": "35c1ec8",
     "branch": "codex/p1-board-contract",
-    "subject": "refactor(w5): make tunnel policy an agent adapter",
+    "subject": "refactor(w5): make wait policy an agent adapter",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
