@@ -16,10 +16,14 @@
  *   谓词返回**其它任何值**（含 false / 0 / ''） = 完成，立即返回该值
  */
 import { ok, fail } from './contract.js';
+import {
+    DEFAULT_INTERVAL_MS,
+    waitUntilPolicy,
+} from '../../logic/atoms/wait_policy.js';
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
-export const DEFAULT_INTERVAL_MS = 80;
+export { DEFAULT_INTERVAL_MS };
 
 /**
  * 等谓词返回非 undefined/null 的值。
@@ -50,27 +54,23 @@ export async function waitUntil(predicate, opts = {}) {
         return fail('INTERNAL', `waitUntil 的 timeoutMs 非法（${timeoutMs}）`);
     }
 
-    const t0 = Date.now();
-    while (Date.now() - t0 < timeoutMs) {
-        if (interruptible && bot?.interrupt_code) {
-            return fail('INTERRUPTED', '被取消了', { waitedMs: Date.now() - t0 });
-        }
+    const deadline = Date.now() + timeoutMs;
+    const decision = await waitUntilPolicy({
+        predicate,
+        deadline,
+        intervalMs,
+        now: Date.now,
+        sleep,
+        isInterrupted: () => interruptible && !!bot?.interrupt_code,
+    });
 
-        let value;
-        try {
-            value = predicate();
-        } catch (e) {
-            return fail('INTERNAL', `谓词抛错：${String(e?.message ?? e)}`, { waitedMs: Date.now() - t0 });
-        }
-
-        // 只有 undefined / null 表示"还没好"，其它一律算完成（含 false）
-        if (value !== undefined && value !== null) {
-            return ok({ value, waitedMs: Date.now() - t0 });
-        }
-        await sleep(intervalMs);
+    if (decision.ok) {
+        return ok({ value: decision.value, waitedMs: decision.waitedMs });
     }
-
-    return fail('TIMEOUT', `等了 ${Date.now() - t0}ms 条件没成立`, { waitedMs: Date.now() - t0 });
+    if (decision.code === 'INTERRUPTED') {
+        return fail('INTERRUPTED', '被取消了', { waitedMs: decision.waitedMs });
+    }
+    return fail(decision.code, decision.message, { waitedMs: decision.waitedMs });
 }
 
 /**

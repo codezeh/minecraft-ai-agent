@@ -49,6 +49,22 @@ function createPureClock(startMs = START_MS) {
     };
 }
 
+function toPlainDecision(result) {
+    if (result.ok) {
+        return {
+            ok: true,
+            value: result.data.value,
+            waitedMs: result.data.waitedMs,
+        };
+    }
+    return {
+        ok: false,
+        code: result.code,
+        message: result.message,
+        waitedMs: result.data.waitedMs,
+    };
+}
+
 let passed = 0;
 let failed = 0;
 
@@ -306,6 +322,111 @@ try {
         assert.equal(result, false);
         assert.equal(predicateCalls, 1);
         assert.deepStrictEqual(sleepCalls, [80]);
+    });
+
+    // Adapter parity: the public ActionResult must be a lossless mapping of the pure decision.
+    await run('waitUntil delegates to waitUntilPolicy', () => {
+        assert.match(waitUntil.toString(), /waitUntilPolicy\s*\(/);
+    });
+
+    await run('waitUntil adapter parity: completion values', async () => {
+        for (const value of [42, false, 0, '']) {
+            const result = await waitUntil(() => value, { timeoutMs: 500 });
+            const clock = createPureClock();
+            const decision = await waitUntilPolicy({
+                predicate: () => value,
+                deadline: START_MS + 500,
+                now: clock.now,
+                sleep: clock.sleep,
+            });
+
+            assert.deepStrictEqual(toPlainDecision(result), decision);
+            assert.deepStrictEqual(sleepCalls, clock.sleepCalls);
+            resetClock();
+        }
+    });
+
+    await run('waitUntil adapter parity: timeout', async () => {
+        const result = await waitUntil(() => undefined, { timeoutMs: 20 });
+        const clock = createPureClock();
+        const decision = await waitUntilPolicy({
+            predicate: () => undefined,
+            deadline: START_MS + 20,
+            now: clock.now,
+            sleep: clock.sleep,
+        });
+
+        assert.deepStrictEqual(toPlainDecision(result), decision);
+        assert.deepStrictEqual(sleepCalls, clock.sleepCalls);
+    });
+
+    await run('waitUntil adapter parity: interrupt', async () => {
+        const agentBot = { interrupt_code: false };
+        const result = await waitUntil(() => {
+            agentBot.interrupt_code = true;
+            return undefined;
+        }, {
+            timeoutMs: 500,
+            bot: agentBot,
+        });
+
+        const pureBot = { interrupt_code: false };
+        const clock = createPureClock();
+        const decision = await waitUntilPolicy({
+            predicate: () => {
+                pureBot.interrupt_code = true;
+                return undefined;
+            },
+            deadline: START_MS + 500,
+            now: clock.now,
+            sleep: clock.sleep,
+            isInterrupted: () => !!pureBot.interrupt_code,
+        });
+
+        assert.deepStrictEqual(toPlainDecision(result), decision);
+        assert.deepStrictEqual(sleepCalls, clock.sleepCalls);
+    });
+
+    await run('waitUntil adapter parity: predicate throw', async () => {
+        const result = await waitUntil(() => {
+            throw new Error('boom');
+        }, { timeoutMs: 300 });
+        const clock = createPureClock();
+        const decision = await waitUntilPolicy({
+            predicate: () => {
+                throw new Error('boom');
+            },
+            deadline: START_MS + 300,
+            now: clock.now,
+            sleep: clock.sleep,
+        });
+
+        assert.deepStrictEqual(toPlainDecision(result), decision);
+        assert.deepStrictEqual(sleepCalls, clock.sleepCalls);
+    });
+
+    await run('waitUntil adapter parity: zero timeout', async () => {
+        let predicateCalls = 0;
+        const result = await waitUntil(() => {
+            predicateCalls++;
+            return 'must not run';
+        }, { timeoutMs: 0 });
+
+        const clock = createPureClock();
+        let purePredicateCalls = 0;
+        const decision = await waitUntilPolicy({
+            predicate: () => {
+                purePredicateCalls++;
+                return 'must not run';
+            },
+            deadline: START_MS,
+            now: clock.now,
+            sleep: clock.sleep,
+        });
+
+        assert.deepStrictEqual(toPlainDecision(result), decision);
+        assert.equal(predicateCalls, purePredicateCalls);
+        assert.deepStrictEqual(sleepCalls, clock.sleepCalls);
     });
 
     // Pure policy: injected clock/sleep only, with hand-written plain decisions.
