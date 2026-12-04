@@ -52,6 +52,17 @@ try {
         assert.equal(DEFAULT_INTERVAL_MS, 80);
     });
 
+    await run('waitUntil returns immediate truthy completion with the exact ActionResult', async () => {
+        const result = await waitUntil(() => 42);
+        assert.deepStrictEqual(result, {
+            ok: true,
+            code: 'OK',
+            message: '',
+            data: { value: 42, waitedMs: 0 },
+        });
+        assert.deepStrictEqual(sleepCalls, []);
+    });
+
     await run('waitUntil treats false as completion with the exact ActionResult', async () => {
         const result = await waitUntil(() => false, { timeoutMs: 500 });
         assert.deepStrictEqual(result, {
@@ -171,6 +182,28 @@ try {
         });
         assert.equal(predicateCalls, 0);
         assert.deepStrictEqual(sleepCalls, []);
+    });
+
+    await run('waitUntil checks interruption again after sleeping before the next predicate', async () => {
+        let predicateCalls = 0;
+        const bot = { interrupt_code: false };
+        const result = await waitUntil(() => {
+            predicateCalls++;
+            bot.interrupt_code = true;
+            return undefined;
+        }, {
+            timeoutMs: 500,
+            bot,
+        });
+
+        assert.deepStrictEqual(result, {
+            ok: false,
+            code: 'INTERRUPTED',
+            message: '被取消了',
+            data: { waitedMs: 80 },
+        });
+        assert.equal(predicateCalls, 1);
+        assert.deepStrictEqual(sleepCalls, [80]);
     });
 
     await run('waitUntil invalid predicate returns exact INTERNAL shape', async () => {
