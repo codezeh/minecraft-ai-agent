@@ -1,9 +1,9 @@
 /**
- * W5.2d Task 1 baseline for the current waitUntil/waitBool behavior.
+ * W5.2d wait policy tests.
  *
- * This fixture calls the existing agent exports directly. Date.now and setTimeout are
- * replaced with a small fake clock so timeout overshoot and waitedMs are deterministic.
- * It intentionally does not import the future pure wait policy module.
+ * The baseline section calls the existing agent exports directly. Date.now and setTimeout
+ * are replaced with a small fake clock so timeout overshoot and waitedMs are deterministic.
+ * The pure section injects its own clock/sleep and asserts hand-written plain decisions.
  */
 import assert from 'node:assert/strict';
 import {
@@ -11,6 +11,11 @@ import {
     waitBool,
     waitUntil,
 } from '../src/agent/library/atom_wait.js';
+import {
+    DEFAULT_INTERVAL_MS as PURE_DEFAULT_INTERVAL_MS,
+    waitBoolPolicy,
+    waitUntilPolicy,
+} from '../src/logic/atoms/wait_policy.js';
 
 const START_MS = 1000;
 const realNow = Date.now;
@@ -29,6 +34,19 @@ globalThis.setTimeout = (callback, ms) => {
 function resetClock() {
     now = START_MS;
     sleepCalls = [];
+}
+
+function createPureClock(startMs = START_MS) {
+    let currentMs = startMs;
+    const calls = [];
+    return {
+        now: () => currentMs,
+        sleep: (ms) => {
+            calls.push(ms);
+            currentMs += ms;
+        },
+        sleepCalls: calls,
+    };
 }
 
 let passed = 0;
@@ -289,6 +307,324 @@ try {
         assert.equal(predicateCalls, 1);
         assert.deepStrictEqual(sleepCalls, [80]);
     });
+
+    // Pure policy: injected clock/sleep only, with hand-written plain decisions.
+    await run('pure DEFAULT_INTERVAL_MS is frozen at 80', () => {
+        assert.equal(PURE_DEFAULT_INTERVAL_MS, 80);
+    });
+
+    await run('waitUntilPolicy treats 42 as immediate completion', async () => {
+        const clock = createPureClock();
+        const result = await waitUntilPolicy({
+            predicate: () => 42,
+            deadline: START_MS + 80,
+            now: clock.now,
+            sleep: clock.sleep,
+        });
+
+        assert.deepStrictEqual(result, {
+            ok: true,
+            value: 42,
+            waitedMs: 0,
+        });
+        assert.deepStrictEqual(clock.sleepCalls, []);
+    });
+
+    await run('waitUntilPolicy treats false as immediate completion', async () => {
+        const clock = createPureClock();
+        const result = await waitUntilPolicy({
+            predicate: () => false,
+            deadline: START_MS + 80,
+            now: clock.now,
+            sleep: clock.sleep,
+        });
+
+        assert.deepStrictEqual(result, {
+            ok: true,
+            value: false,
+            waitedMs: 0,
+        });
+        assert.deepStrictEqual(clock.sleepCalls, []);
+    });
+
+    await run('waitUntilPolicy treats 0 as immediate completion', async () => {
+        const clock = createPureClock();
+        const result = await waitUntilPolicy({
+            predicate: () => 0,
+            deadline: START_MS + 80,
+            now: clock.now,
+            sleep: clock.sleep,
+        });
+
+        assert.deepStrictEqual(result, {
+            ok: true,
+            value: 0,
+            waitedMs: 0,
+        });
+        assert.deepStrictEqual(clock.sleepCalls, []);
+    });
+
+    await run("waitUntilPolicy treats '' as immediate completion", async () => {
+        const clock = createPureClock();
+        const result = await waitUntilPolicy({
+            predicate: () => '',
+            deadline: START_MS + 80,
+            now: clock.now,
+            sleep: clock.sleep,
+        });
+
+        assert.deepStrictEqual(result, {
+            ok: true,
+            value: '',
+            waitedMs: 0,
+        });
+        assert.deepStrictEqual(clock.sleepCalls, []);
+    });
+
+    await run('waitUntilPolicy treats undefined as incomplete until the deadline', async () => {
+        let predicateCalls = 0;
+        const clock = createPureClock();
+        const result = await waitUntilPolicy({
+            predicate: () => {
+                predicateCalls++;
+                return undefined;
+            },
+            deadline: START_MS + 80,
+            now: clock.now,
+            sleep: clock.sleep,
+        });
+
+        assert.deepStrictEqual(result, {
+            ok: false,
+            code: 'TIMEOUT',
+            message: '等了 80ms 条件没成立',
+            waitedMs: 80,
+        });
+        assert.equal(predicateCalls, 1);
+        assert.deepStrictEqual(clock.sleepCalls, [80]);
+    });
+
+    await run('waitUntilPolicy treats null as incomplete until the deadline', async () => {
+        let predicateCalls = 0;
+        const clock = createPureClock();
+        const result = await waitUntilPolicy({
+            predicate: () => {
+                predicateCalls++;
+                return null;
+            },
+            deadline: START_MS + 80,
+            now: clock.now,
+            sleep: clock.sleep,
+        });
+
+        assert.deepStrictEqual(result, {
+            ok: false,
+            code: 'TIMEOUT',
+            message: '等了 80ms 条件没成立',
+            waitedMs: 80,
+        });
+        assert.equal(predicateCalls, 1);
+        assert.deepStrictEqual(clock.sleepCalls, [80]);
+    });
+
+    await run('waitUntilPolicy returns a delayed value after the expected polls', async () => {
+        let predicateCalls = 0;
+        const clock = createPureClock();
+        const result = await waitUntilPolicy({
+            predicate: () => {
+                predicateCalls++;
+                return predicateCalls === 3 ? 'ready' : undefined;
+            },
+            deadline: START_MS + 240,
+            now: clock.now,
+            sleep: clock.sleep,
+        });
+
+        assert.deepStrictEqual(result, {
+            ok: true,
+            value: 'ready',
+            waitedMs: 160,
+        });
+        assert.equal(predicateCalls, 3);
+        assert.deepStrictEqual(clock.sleepCalls, [80, 80]);
+    });
+
+    await run('waitUntilPolicy maps a predicate exception to INTERNAL', async () => {
+        const clock = createPureClock();
+        const result = await waitUntilPolicy({
+            predicate: () => {
+                throw new Error('boom');
+            },
+            deadline: START_MS + 80,
+            now: clock.now,
+            sleep: clock.sleep,
+        });
+
+        assert.deepStrictEqual(result, {
+            ok: false,
+            code: 'INTERNAL',
+            message: '谓词抛错：boom',
+            waitedMs: 0,
+        });
+        assert.deepStrictEqual(clock.sleepCalls, []);
+    });
+
+    await run('waitUntilPolicy checks interruption before the first predicate', async () => {
+        let predicateCalls = 0;
+        let interruptCalls = 0;
+        const clock = createPureClock();
+        const result = await waitUntilPolicy({
+            predicate: () => {
+                predicateCalls++;
+                return 'must not run';
+            },
+            deadline: START_MS + 80,
+            now: clock.now,
+            sleep: clock.sleep,
+            isInterrupted: () => {
+                interruptCalls++;
+                return true;
+            },
+        });
+
+        assert.deepStrictEqual(result, {
+            ok: false,
+            code: 'INTERRUPTED',
+            message: '被取消了',
+            waitedMs: 0,
+        });
+        assert.equal(interruptCalls, 1);
+        assert.equal(predicateCalls, 0);
+        assert.deepStrictEqual(clock.sleepCalls, []);
+    });
+
+    await run('waitUntilPolicy checks interruption before every later predicate', async () => {
+        let predicateCalls = 0;
+        let interrupted = false;
+        const events = [];
+        const clock = createPureClock();
+        const result = await waitUntilPolicy({
+            predicate: () => {
+                events.push('predicate');
+                predicateCalls++;
+                interrupted = true;
+                return undefined;
+            },
+            deadline: START_MS + 160,
+            now: clock.now,
+            sleep: clock.sleep,
+            isInterrupted: () => {
+                events.push('interrupt');
+                return interrupted;
+            },
+        });
+
+        assert.deepStrictEqual(result, {
+            ok: false,
+            code: 'INTERRUPTED',
+            message: '被取消了',
+            waitedMs: 80,
+        });
+        assert.equal(predicateCalls, 1);
+        assert.deepStrictEqual(events, ['interrupt', 'predicate', 'interrupt']);
+        assert.deepStrictEqual(clock.sleepCalls, [80]);
+    });
+
+    await run('waitUntilPolicy treats deadline equal to now as immediate TIMEOUT', async () => {
+        let predicateCalls = 0;
+        let interruptCalls = 0;
+        const clock = createPureClock();
+        const result = await waitUntilPolicy({
+            predicate: () => {
+                predicateCalls++;
+                return 'must not run';
+            },
+            deadline: START_MS,
+            now: clock.now,
+            sleep: clock.sleep,
+            isInterrupted: () => {
+                interruptCalls++;
+                return true;
+            },
+        });
+
+        assert.deepStrictEqual(result, {
+            ok: false,
+            code: 'TIMEOUT',
+            message: '等了 0ms 条件没成立',
+            waitedMs: 0,
+        });
+        assert.equal(interruptCalls, 0);
+        assert.equal(predicateCalls, 0);
+        assert.deepStrictEqual(clock.sleepCalls, []);
+    });
+
+    await run('waitUntilPolicy rejects a non-function predicate', async () => {
+        const clock = createPureClock();
+        const result = await waitUntilPolicy({
+            predicate: null,
+            deadline: START_MS + 80,
+            now: clock.now,
+            sleep: clock.sleep,
+        });
+
+        assert.deepStrictEqual(result, {
+            ok: false,
+            code: 'INTERNAL',
+            message: 'waitUntil 需要一个谓词函数',
+            waitedMs: 0,
+        });
+        assert.deepStrictEqual(clock.sleepCalls, []);
+    });
+
+    await run('waitUntilPolicy rejects a non-finite deadline', async () => {
+        const clock = createPureClock();
+        const result = await waitUntilPolicy({
+            predicate: () => 'must not run',
+            deadline: NaN,
+            now: clock.now,
+            sleep: clock.sleep,
+        });
+
+        assert.deepStrictEqual(result, {
+            ok: false,
+            code: 'INTERNAL',
+            message: 'waitUntil 的 deadline 非法',
+            waitedMs: 0,
+        });
+        assert.deepStrictEqual(clock.sleepCalls, []);
+    });
+
+    await run('waitBoolPolicy returns true when false is the completed value', async () => {
+        const clock = createPureClock();
+        const result = await waitBoolPolicy({
+            predicate: () => false,
+            deadline: START_MS + 80,
+            now: clock.now,
+            sleep: clock.sleep,
+        });
+
+        assert.equal(result, true);
+        assert.deepStrictEqual(clock.sleepCalls, []);
+    });
+
+    await run('waitBoolPolicy returns false when the policy times out', async () => {
+        let predicateCalls = 0;
+        const clock = createPureClock();
+        const result = await waitBoolPolicy({
+            predicate: () => {
+                predicateCalls++;
+                return undefined;
+            },
+            deadline: START_MS + 80,
+            now: clock.now,
+            sleep: clock.sleep,
+        });
+
+        assert.equal(result, false);
+        assert.equal(predicateCalls, 1);
+        assert.deepStrictEqual(clock.sleepCalls, [80]);
+    });
 } finally {
     Date.now = realNow;
     globalThis.setTimeout = realSetTimeout;
@@ -298,6 +634,6 @@ const total = passed + failed;
 if (failed === 0) {
     console.log(`\nWAIT_POLICY: ${passed}/${total} passed`);
 } else {
-    console.log(`\nFAIL ${failed}/${total} wait policy baseline cases`);
+    console.log(`\nFAIL ${failed}/${total} wait policy cases`);
     process.exitCode = 1;
 }
