@@ -10,7 +10,7 @@
 
 **Spec:** `docs/adr/ADR-0002-后端分层与service双形态.md`、`docs/arch/00-分层设计.md`；本文件 §0-2 是当前 mindcraft 代码盘点基线。
 
-> 状态：**W5.0 基线冻结、W5.1 task policy、W5.2a dig policy、W5.2b attack policy（含 no-player security fix）、W5.2c tunnel policy 已完成（W5.2c：2026-12-03）；W5.2d wait policy 为下一项，W5.2 整体未完成**
+> 状态：**W5.0 基线冻结、W5.1 task policy、W5.2a dig policy、W5.2b attack policy（含 no-player security fix）、W5.2c tunnel policy、W5.2d wait policy 已完成（W5.2d：2026-12-04）；W5.2 整体完成（W5.2 overall complete）；下一阶段为 W5.3 manifest/registry/catalog；W5 整体仍未完成（W5 overall incomplete）**
 > 基于：`E:\我的世界ai\mindcraft` 当前真实代码，而不是早期架构草图  
 > 约束：遵循 `docs/adr/ADR-0002-后端分层与service双形态.md`；本文件只定义迁移顺序，不修改业务代码  
 > 目标：把 `agent/library/skills.js` 的巨型实现按可回滚切片迁入 `logic/skills/**`、`logic/atoms/**`、`logic/tasks/**`，同时保留模型可调用的 skill catalog 和现有 `skills.*` API。
@@ -507,7 +507,7 @@ node tools/atom_input_unit.mjs
 
 ### W5.2 Atom policy / adapter 拆分
 
-**状态（2026-12-03）：W5.2a dig policy、W5.2b attack policy（含 no-player security fix）、W5.2c tunnel policy 完成；W5.2d wait policy 为下一项，W5.2 整体未完成。**
+**状态（2026-12-04）：W5.2a dig policy、W5.2b attack policy（含 no-player security fix）、W5.2c tunnel policy、W5.2d wait policy 完成；W5.2 整体完成（W5.2 overall complete）。下一阶段为 W5.3 manifest/registry/catalog；W5 整体仍未完成（W5 overall incomplete）。**
 
 W5.2a dig policy 已完成：
 - `src/logic/atoms/dig_policy.js` 纯逻辑已落地，无 agent/controller/mineflayer/vec3/settings import。
@@ -532,7 +532,15 @@ W5.2c tunnel policy 已完成（2026-12-03，child `5ff140d`；pure policy/adapt
 - focused: `tunnel_policy_unit 25/25`、`test_tunnel 41/41`、`test_climb 21/21`、`step_runner_unit 5/5`、`skills_atom_parity_unit 14/14`、`skills_import_graph_unit 27 passed` PASS。
 - full: `unit_all 215/215，5 skipped`；`npm run gate` PASS；`npm run lint:tools` PASS。
 - `skills_import_graph_unit` 复核 18 个 manifest、catalog、always-show 集合不变。
-- W5.2d wait policy 为下一项；W5.2 整体仍未完成。
+- W5.2d wait policy 随后完成（见下）；W5.2 整体完成。
+
+W5.2d wait policy 已完成（2026-12-04，child `35c1ec8`；pure policy/adapter 落于 `e33a298` / `35c1ec8`）：
+- `src/logic/atoms/wait_policy.js` 纯逻辑已落地，无 agent/controller/mineflayer/vec3/settings import；只接收注入的 `predicate`、`deadline`、`now`、`sleep`、`isInterrupted`。
+- `atom_wait.js` remains adapter；负责计算绝对 deadline、读取 bot interrupt、执行真实 sleep，并映射既有 `ActionResult`；`waitUntil` / `waitBool` 的公开签名、完成值语义（`false`/`0`/`''` 算完成）、错误码和消息保持不变。
+- focused: `wait_policy_unit 39/39`、`atom_wait 14/14`、`act_p0_unit 32/32`、`act_p1_unit 45/45`、`skills_atom_parity_unit 14/14`、`skills_import_graph_unit 27 passed` PASS。
+- full: `unit_all 216/216，5 skipped`；`npm run gate` PASS；`npm run lint:tools` PASS。
+- `skills_import_graph_unit` 复核 18 个 manifest、catalog、always-show 集合不变；无 production 层 API/catalog/manifest 变化。
+- 下一阶段为 W5.3 manifest/registry/catalog；W5 整体仍未完成。
 
 **目标**
 
@@ -568,8 +576,9 @@ computeSafeZone({ center, radius, bounds })
 checkStep({ zone, from, to, blockAt })
   -> { ok, code, reason }
 
-waitUntilPolicy({ predicate, deadline, intervalMs, now, sleep })
-  -> { ok, code, data }
+waitUntilPolicy({ predicate, deadline, intervalMs, now, sleep, isInterrupted })
+  -> { ok, code, value, message, waitedMs }
+waitBoolPolicy(...) -> boolean
 ```
 
 **测试**
@@ -613,6 +622,8 @@ node tools/atom_stuck_detect_unit.mjs
 ---
 
 ### W5.3 Skill manifest / registry / catalog 抽离
+
+**状态（2026-12-04）：下一阶段；manifest/registry/catalog 尚未开始。**
 
 **目标**
 
