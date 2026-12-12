@@ -1,5 +1,17 @@
 ﻿# 我的世界 AI 陪玩 —— 仓库总览
 
+一台 Windows 自托管的小规模 Minecraft 服务器，加一群可以被"派活"的 AI 队友。
+她们能导航、采集、合成、跟人走；任务板负责把"派给她的活"变成可追踪的作业；
+面板（`web/`）把 bot 的状态、任务板、3D 地形和聊天放到一个页面上。
+
+当前能力的边界（有意为之）：
+
+- **有**：路径导航与 3D 地形视图、采集/合成/跟随、任务板（认领/租约/取消/重试）、
+  多 bot 按名路由、第一夜策略（找木头 → 做工具 → 搭庇护所）做成首页一键玩法、
+  作业级真实状态（已接单 → 执行中 x/y → 成功/失败原因/已取消）、世界冷备与恢复演练。
+- **没有 / 暂不做**：远程部署、后端分层重构、寻路重写。挂机时 bot **不会**自己找活干
+  （空闲自造板单默认关闭，见 `MC_IDLE_SELF_JOBS`）。
+
 这个工作区是**两个 git 仓库**叠在一起的：
 
 | 路径 | 仓库 | 装什么 |
@@ -16,6 +28,33 @@
 文件不存在 ⇒ 第 1 步没做（或做了一半）。此时 `scripts/e2e.ps1` 会在**启动前体检**里直接报
 `mindcraft 子仓缺失` 并给出补法，而不是等到起服时才炸。
 `-LocalSource` 模式要在**父仓检出**里执行（它用「本脚本所在仓库根}/mindcraft」当子仓源）。
+
+## 两个仓怎么推（推送目标不同，别搞混）
+
+两个仓的远端**是同一个地址**（`git@github.com:codezeh/minecraft-ai-agent.git`），
+但它们是**两套互不相关的提交历史**（父仓在 2026-11-05 重新初始化过，根提交 `22c41e8`；
+远端旧历史上的 `9b316c7` 与本地没有任何共同祖先）。所以**不能两个都推同一个分支**，
+后一个会覆盖前一个：
+
+| 仓 | 远端名 | 推送到哪个分支 | 说明 |
+|---|---|---|---|
+| 父仓 `./` | `origin` | **`main`** | 启动/关服脚本、备份、`web/` 源码、文档 |
+| 子仓 `./mindcraft/` | `mine` | **`main-mindcraft`** | bot 运行时、mindserver、Dockerfile、`web-dist/` |
+
+```powershell
+# 父仓
+git push origin main:main
+# 子仓（注意分支名不同！）
+git -C mindcraft push mine main:main-mindcraft
+```
+
+- 因为两仓历史无关，**首次**把本地 main 推上去需要 `--force-with-lease`（覆盖远端旧 main）。
+  覆盖前建议先把远端旧 main 备份成独立分支：`git push origin <旧提交>:refs/heads/backup-<日期>`。
+  本仓库已存有一份 `backup-main-20261031`（= 被覆盖前的 `9b316c7`）。
+- `panel-main` / `main-local` 等分支是历史遗留，**不要在它们上面继续开发**，
+  也不要指望它们与 `main` 能快进合并。
+- 子仓 push 会触发它自己的 **pre-push 全量门禁**（正则自检 + preflight + lint + unit_all），
+  门禁不过就推不上去——这是正常的，不是网络问题。
 
 ## 从零开始（4 步，照做即可）
 
@@ -114,6 +153,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/provision.ps1 `
 # 起服自检：e2e 的启动前体检会先列出「缺什么 + 怎么补」，再决定是否起服
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/e2e.ps1 -Scenario restart
 ```
+
+`e2e.ps1` 的场景（每个都独立起服、独立运行目录 `data/tmp/e2e/<scenario>`，互不干扰）：
+
+| 场景 | 验什么 | 大约耗时 |
+|---|---|---|
+| `-Scenario restart` | 起服 + 重启后世界/任务板状态不丢 | 短 |
+| `-Scenario claims` | 任务板认领/租约语义 | 短 |
+| `-Scenario chest` | 团队箱子读写 | 短 |
+| `-Scenario idle` | **空闲不自造板单**（双向断言：开关关时零自造，开时自造≥1） | 约 4 分钟 |
+| `-Scenario w4g` | W4g 真机项：隧道掘进、梯子攀爬、10 轮深水横渡 | 较长 |
+| `-Scenario firstnight` | **第一夜真机回归**：新建 bot → 入服 → 跟随 → 采集核对背包 → 取消 → 停服并校验备份 | 较长（起 agent + 冷备 + 三维度校验） |
+| `-Scenario all` | `claims` / `restart` / `chest` / `idle` 四个都跑（**不含** `firstnight`，它成本不同量级） | 中 |
+
+排查失败时加 `-KeepRun` 保留现场（`data/tmp/e2e/<scenario>/`，含 `agent.log`、`server.log`）；
+不加也会在失败时自动保留。
 
 `e2e.ps1` 的路径全部来自 `scripts/lib/repo_paths.ps1` 的 `data/` 布局
 （`data/server` 的 jar、`data/server-test` 的 `libraries|versions|cache` 复用源、`data/tmp/e2e/<scenario>`
