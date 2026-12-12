@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-12-04T06:07:50Z",
+  "verifiedAt": "2026-12-12T11:17:45Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "c433dee355c61b68a8f61ca1f9f6ef76cf0f7578",
-    "short": "c433dee",
-    "branch": "codex/p1-board-contract",
-    "subject": "docs(w5): complete atom policy slices",
+    "commit": "2997005d94916b2b8e41a0bc92dabcf5d46eecb2",
+    "short": "2997005",
+    "branch": "main",
+    "subject": "docs(readme): 补全项目定位、e2e 场景表与「两个仓怎么推」",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -21,7 +21,7 @@
   "mindcraft": {
     "commit": "35c1ec8da9b3fa94ec92358e49d9e6010cd17807",
     "short": "35c1ec8",
-    "branch": "codex/p1-board-contract",
+    "branch": "main",
     "subject": "refactor(w5): make wait policy an agent adapter",
     "dirty": false,
     "dirtyCount": 0,
