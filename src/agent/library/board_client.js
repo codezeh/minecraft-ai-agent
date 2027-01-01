@@ -26,6 +26,8 @@
  *   服务端 ack 为准（失败就不改缓存），读操作有 `refresh()` 强制拉一次。
  * ═══════════════════════════════════════════════════════════════════════════
  */
+import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { ok, fail, CODES } from './contract.js';
 // ★ BOARD-002 / BOARD-003：与**服务端同一份**纯函数（去重限长的物品名归一化、尝试序号口径）。
 //   从 board_claims 取而不是各写一份：那个文件不碰 node:sqlite，agent 侧引用是安全的。
@@ -108,6 +110,7 @@ export class BoardClient {
         /** 本地镜像：服务端最近一次告诉我们的事（读缓存，不是第二份真相）。 */
         this._jobs = [];
         this._byId = new Map();
+        this.terminalCacheMax = Math.max(0, Math.floor(Number(deps.terminalCacheMax) >= 0 ? Number(deps.terminalCacheMax) : 200));
         /**
          * ★ BOARD-003：本客户端**当前尝试**的序号（jobId → attemptSeq）。
          *   来源是 store 在领单时写进 `checkpoint.attemptSeq` 的那一个数。
@@ -252,7 +255,7 @@ export class BoardClient {
         const cur = this._byId.get(id);
         if (cur) {
             // 先用推送里的字段更新（够控制层判状态），完整字段靠 getAsync 补
-            this._byId.set(id, { ...cur, state: payload.state ?? cur.state, priority: payload.priority ?? cur.priority });
+            this._rememberJob({ ...cur, state: payload.state ?? cur.state, priority: payload.priority ?? cur.priority });
         }
     }
 
@@ -301,81 +304,62 @@ export class BoardClient {
         // 乐观更新本地镜像，失败时以 ack 为准回滚（见 .then）
         const prev = this._byId.get(String(id));
         if (prev && patch && typeof patch === 'object') {
-            this._byId.set(String(id), { ...prev, ...stripLease(patch) });
+            this._rememberJob({ ...prev, ...stripLease(patch) });
         }
         return this._call('board:update', { id: String(id), patch }).then((r) => {
-            if (r.ok && r.data?.job) this._byId.set(String(id), r.data.job);
-            else if (!r.ok && prev) this._byId.set(String(id), prev);   // 失败回滚
+            if (r.ok && r.data?.job) this._rememberJob(r.data.job);
+            else if (!r.ok && prev) this._rememberJob(prev);   // 失败回滚
             return r;
         });
     }
 
-    /** 【不等】加一张单。 */
+    /** 每次创建使用独立编号，超时只回查这个编号。 */
     add(job) {
-        // R6 #67：client 侧先校验 claim key 形状 —— 非法 key 在这里带日志拒掉，不送进账本
         if (job?.claims != null) {
             const norm = normalizeClaimKeys(job.claims);
             if (!norm.ok) {
-                console.warn(`[board] board:add 本地被拒：claims 非法 —— ${norm.error}`);
+                console.warn(`[board] board:add 本地被拒，claims 非法：${norm.error}`);
                 return Promise.resolve(fail('INTERNAL', `claims 里有非法 key：${norm.error}`));
             }
         }
-        return this._call('board:add', job).then(async (r) => {
-            if (r.ok && r.data?.job) { this._byId.set(r.data.job.id, r.data.job); return r; }
-            // ★★ 2026-11-03（t58）：**ack 超时 ≠ 没建成** —— 超时后必须回查一次。
-            //
-            //   真机证据（verify 实测）：`[!do first_night] 失败 INTERNAL：父单没下进去：
-            //   board:add 5000ms 没有 ack` —— **但服务端其实已经把父单建出来了**
-            //   （库里 3 张 `running`，各自子单 0/0/1）。
-            //
-            //   客户端判失败 → `firstNight` 直接 `return fail(...)` → **子单一张都不建**
-            //   → 父单永久变"孤儿 running"（没人跑它，也没人收它）。
-            //
-            //   根子是"超时"和"没成功"被混为一谈。回查一次很便宜：
-            //   按 `skill + why + source + assignee` 找同形状的 `ready/running` 单，
-            //   找到就说明**它其实建成了**，按成功返回（并标明 `recoveredFromTimeout`）。
-            if (r?.code === 'TIMEOUT') {
-                const found = await this._findJustAdded(job);
-                if (found) {
-                    this._byId.set(found.id, found);
-                    return ok({ id: found.id, job: found, recoveredFromTimeout: true });
-                }
+        const payload = { ...job, id: job?.id ?? `j_client_${randomUUID()}` };
+        return this._call('board:add', payload).then(async (result) => {
+            if (result.ok) {
+                if (result.data?.job) this._rememberJob(result.data.job);
+                return result;
             }
-            return r;
+            if (result.code === 'TIMEOUT') {
+                const found = await this._findJustAdded(payload);
+                if (found) return ok({ id: found.id, job: found, recoveredFromTimeout: true });
+            }
+            return result;
         });
     }
 
-    /**
-     * ack 超时后回查："这张单其实建成了吗？"
-     *
-     * 判据（保守 —— 宁可漏认，不可错认）：
-     *   同一 `skill` + `why` + `source` + `assignee`，状态 `ready`/`running`。
-     *   有 `at` 时优先取最近 60 秒内的；找不到就返回 `null`（**不假装成功**）。
-     */
     async _findJustAdded(job) {
         try {
-            if (!job?.skill) return null;
-            if (typeof this.refreshAsync === 'function') {
-                try { await this.refreshAsync({ scope: 'mine' }); } catch { /* refresh 失败也继续用现有镜像 */ }
+            const result = await this.getAsync(job.id);
+            const found = result.ok ? result.data?.job : null;
+            if (!found || found.id !== job.id) return null;
+            for (const key of ['skill', 'assignee', 'parentId', 'why', 'source']) {
+                if ((found[key] ?? null) !== (job[key] ?? null)) return null;
             }
-            const list = this.list?.({ scope: 'mine' }) ?? [];
-            const cand = (list ?? []).filter((j) => (
-                j
-                && j.skill === job.skill
-                && (j.why ?? null) === (job.why ?? null)
-                && (j.source ?? null) === (job.source ?? null)
-                && (j.assignee ?? null) === (job.assignee ?? null)
-                && ['ready', 'running'].includes(String(j.state))
-            ));
-            if (!cand.length) return null;
-            const withAt = cand.filter((j) => Number.isFinite(Number(j.at)));
-            if (withAt.length) {
-                const nowSec = Date.now() / 1000;
-                const recent = withAt.filter((j) => nowSec - Number(j.at) <= 60);
-                return (recent.length ? recent : withAt)[0] ?? cand[0] ?? null;
-            }
-            return cand[0] ?? null;
+            if (!isDeepStrictEqual(found.args ?? {}, job.args ?? {})) return null;
+            return found;
         } catch { return null; }
+    }
+
+    _rememberJob(job) {
+        if (!job?.id) return;
+        this._byId.delete(job.id);
+        this._byId.set(job.id, job);
+        const terminal = [...this._byId.values()].filter(row => ['done', 'failed', 'cancelled'].includes(row.state));
+        for (const row of terminal.slice(0, Math.max(0, terminal.length - this.terminalCacheMax))) {
+            this._byId.delete(row.id);
+            this._attempts.delete(String(row.id));
+            this._stoppedJobs.delete(String(row.id));
+            this._dirty.delete(row.id);
+        }
     }
 
     /** 【不等】开关自动领单（玩家喊停时暂停）。 */
@@ -506,7 +490,7 @@ export class BoardClient {
         const jobs = r.data?.jobs ?? [];
         for (const job of jobs) {
             if (job?.id) {
-                this._byId.set(job.id, job);
+                this._rememberJob(job);
                 // ★ PERF-09：这就是 `_dirty` 的**消费侧** —— 这次拉回来的字段是完整的，
                 //   那些"字段可能不全"的标记就该消失了（原来这里什么都不做，标记只增不减）。
                 this._dirty.delete(job.id);
@@ -529,7 +513,7 @@ export class BoardClient {
         }
         const r = await this._call('board:get', { id: key });
         if (r.ok && r.data?.job) {
-            this._byId.set(r.data.job.id, r.data.job);
+            this._rememberJob(r.data.job);
             // ★ PERF-09：单张补齐即消费掉脏标记（与 refresh 的消费侧同一口径）
             this._dirty.delete(r.data.job.id);
         }
@@ -578,11 +562,11 @@ export class BoardClient {
     _rememberAttempt(job) {
         const id = job?.id;
         if (id == null) return;
-        this._byId.set(id, job);
         // 序号口径与服务端/store 同一份实现（`attemptSeqOfJob`），不在客户端另判一遍
         const seq = attemptSeqOfJob(job);
         if (seq != null) this._attempts.set(String(id), seq);
         else this._attempts.delete(String(id));
+        this._rememberJob(job);
     }
 
     /** 取这张单本次尝试的序号（没有就返回 undefined，服务端按老行为处理）。 */
@@ -664,7 +648,7 @@ export class BoardClient {
         const seq = this._attemptOf(id);
         if (seq !== undefined) payload.attemptSeq = seq;
         const r = await this._call('board:set-state', payload);
-        if (r.ok && r.data?.job) this._byId.set(r.data.job.id, r.data.job);
+        if (r.ok && r.data?.job) this._rememberJob(r.data.job);
         return r;
     }
 
