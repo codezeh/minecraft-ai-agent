@@ -1,11 +1,11 @@
 {
   "schemaVersion": 2,
   "generatedFrom": "web/dist (Vue3 + Vite console)",
-  "generatedAt": "2027-01-01T10:28:50Z",
+  "generatedAt": "2027-01-01T11:03:09Z",
   "source": {
     "root": "web/",
     "files": 51,
-    "hash": "sha256:8f3db022bd30d3074897f9c08def86bb1183a1feb8ec8b35a8f717cbcacb81aa",
+    "hash": "sha256:36c502357c7a9e179b46fa555f12536b74f3333a6fc69d88bd08ef1366a78643",
     "inputs": [
       "src",
       "index.html",
