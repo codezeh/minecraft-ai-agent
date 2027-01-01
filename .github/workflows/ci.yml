@@ -58,6 +58,11 @@ jobs:
             mindcraft/package-lock.json
             web/package-lock.json
 
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
       - name: Install mindcraft dependencies
         working-directory: mindcraft
         shell: pwsh
@@ -78,6 +83,6 @@ jobs:
       # second, drifting list of test commands.
       - name: Run unified test gate
         shell: pwsh
-        run: ./scripts/test-all.ps1
+        run: ./scripts/test-all.ps1 -OnlineAudit
 
 

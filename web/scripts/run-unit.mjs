@@ -1,21 +1,15 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process'
 import path from 'node:path'
+import { readdirSync } from 'node:fs'
 
 const SCRIPT_DIR = import.meta.dirname
 const WEB_ROOT = path.resolve(SCRIPT_DIR, '..')
-const TESTS = [
-  'ack-offline-unit.mjs',
-  'config-patch-unit.mjs',
-  'diag-cursor-unit.mjs',
-  'first-night-core-unit.mjs',
-  'first-night-store-unit.mjs',
-  'identity-receipt-unit.mjs',
+const TESTS = [...new Set([
+  ...readdirSync(SCRIPT_DIR).filter(name => name.endsWith('-unit.mjs') && name !== 'run-unit.mjs'),
   'offline-audit-web-batch2.mjs',
   'offline-audit-web001.mjs',
-  'state-freshness-unit.mjs',
-  'world-events-race-unit.mjs',
-]
+])].sort()
 
 const failures = []
 for (const test of TESTS) {

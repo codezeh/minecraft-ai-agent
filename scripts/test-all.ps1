@@ -20,7 +20,8 @@
 #>
 [CmdletBinding()]
 param(
-    [switch]$DryRun
+    [switch]$DryRun,
+    [switch]$OnlineAudit
 )
 
 $ErrorActionPreference = 'Stop'
@@ -244,13 +245,37 @@ $steps = @(
         Arguments = @('run', 'gate:full')
     },
     [pscustomobject]@{
+        Title = 'Python auxiliary regressions'
+        WorkingDirectory = $MindcraftRoot
+        DisplayExecutable = 'python'
+        Executable = 'python'
+        Arguments = @('tools/python_auxiliary_test.py')
+    },
+    [pscustomobject]@{
         Title = 'web 前端测试'
         WorkingDirectory = $WebRoot
         DisplayExecutable = 'node'
         Executable = $nodeCommand.Source
         Arguments = @('scripts/run-unit.mjs')
+    },
+    [pscustomobject]@{
+        Title = 'web production build'
+        WorkingDirectory = $WebRoot
+        DisplayExecutable = 'npm'
+        Executable = $npmCommand.Source
+        Arguments = @('run', 'build')
     }
 )
+
+if ($OnlineAudit) {
+    $steps += [pscustomobject]@{
+        Title = 'Required online dependency audit'
+        WorkingDirectory = $MindcraftRoot
+        DisplayExecutable = 'npm'
+        Executable = $npmCommand.Source
+        Arguments = @('run', 'gate:audit')
+    }
+}
 
 $totalTimer = [System.Diagnostics.Stopwatch]::StartNew()
 
