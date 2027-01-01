@@ -325,8 +325,8 @@ export async function refreshNightBoard(agentName?: string): Promise<void> {
   night.loading = true
   try {
     const [openRes, allRes] = await Promise.all([
-      request<BoardListResponse>('board:list', { scope: 'all', openOnly: true, limit: 500 }),
-      request<BoardListResponse>('board:list', { scope: 'all', openOnly: false, limit: 500 }),
+      request<BoardListResponse>('board:list', { scope: 'mine', mine: name, openOnly: true, limit: 500 }),
+      request<BoardListResponse>('board:list', { scope: 'mine', mine: name, openOnly: false, limit: 500 }),
     ])
     if (seq !== nightSeq || name !== night.agent) return
     const rows: Job[] = []
@@ -371,10 +371,10 @@ export async function refreshNight(agentName?: string): Promise<void> {
         'job:list', name, { limit: 50 },
       ),
       request<BoardListResponse>(
-        'board:list', { scope: 'all', openOnly: true, limit: 500 },
+        'board:list', { scope: 'mine', mine: name, openOnly: true, limit: 500 },
       ),
       request<BoardListResponse>(
-        'board:list', { scope: 'all', openOnly: false, limit: 500 },
+        'board:list', { scope: 'mine', mine: name, openOnly: false, limit: 500 },
       ),
     ])
     if (seq !== nightSeq || name !== night.agent) return // RACE-GUARD night
@@ -411,7 +411,9 @@ export async function refreshNight(agentName?: string): Promise<void> {
 async function supplementNightRows(rows: Job[]): Promise<void> {
   if (!night.parentId) return
   const present = new Set(rows.map(row => row.id))
+  const known = new Map(night.boardJobs.map(row => [row.id, row]))
   const ids = [...new Set([night.parentId, ...night.boardJobs.map(row => row.id)])]
+    .filter(id => !TERMINAL.has(known.get(id)?.state ?? ''))
     .filter(id => !present.has(id)).slice(0, 64)
   const replies = await Promise.allSettled(ids.map(id => request<{ ok: boolean; job?: Job | null }>('board:get', { id })))
   for (const reply of replies) {
