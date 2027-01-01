@@ -357,6 +357,9 @@ export class Prompter {
         }
         this.most_recent_msg_time = Date.now();
         const currentMessageTime = this.most_recent_msg_time;
+        this._conversationController?.abort();
+        this._conversationController = new AbortController();
+        callOpts.signal = combineSignals(callOpts.signal, this._conversationController.signal);
         this._conversationSequence = (this._conversationSequence ?? 0) + 1;
         const sequence = this._conversationSequence;
 

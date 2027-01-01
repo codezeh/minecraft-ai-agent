@@ -83,4 +83,24 @@ await test('two conversations starting in the same clock tick still supersede in
         assert.equal(stale.hasContent, false);
     } finally { Date.now = realNow; }
 });
+
+await test('a newer conversation cancels the obsolete provider request', async () => {
+    let calls = 0;
+    let releaseOld;
+    let aborted = false;
+    const prompter = fixture((_turns, _prompt, _stop, options) => {
+        if (++calls > 1) return Promise.resolve('new reply');
+        return new Promise(resolve => {
+            releaseOld = () => resolve('old reply');
+            options.signal?.addEventListener('abort', () => { aborted = true; resolve('cancelled reply'); }, { once: true });
+        });
+    });
+    const old = prompter.promptConvoResult([]);
+    await delay(0);
+    try {
+        const latest = await prompter.promptConvoResult([]);
+        assert.equal(latest.content, 'new reply');
+        assert.equal(aborted, true, 'the obsolete provider call must receive cancellation');
+    } finally { releaseOld(); await old; }
+});
 process.exitCode = failures ? 1 : 0;
