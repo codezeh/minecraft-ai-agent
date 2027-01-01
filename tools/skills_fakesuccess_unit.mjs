@@ -215,7 +215,8 @@ function makeBot(over = {}) {
             slots: inventorySlots,
             items: () => inventorySlots,
             emptySlotCount: () => 20,
-            findInventoryItem: (n) => (n === 'iron_ingot' ? itemObj : null),
+            // Mineflayer 的 findInventoryItem 使用数字物品类型。
+            findInventoryItem: (n) => (n === 265 ? itemObj : null),
         },
         blockAt: () => ({ name: 'chest', position: new Vec3(1, 64, 1) }),
         // 真 bot.openContainer 返回 Promise；这里同样返回 Promise，但不写 async（无 await）

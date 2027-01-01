@@ -4464,8 +4464,9 @@ export async function storeItem(bot, itemName, num = -1) {
      * @example
      * await skills.storeItem(bot, "iron_ingot");
      **/
+    itemName = String(itemName).replace(/^minecraft:/, '');
     const cat = storage.categorize(itemName);
-    const item = bot.inventory.findInventoryItem(itemName);
+    const item = bot.inventory.items().find(entry => entry.name === itemName);
     if (!item) {
         log(bot, `You do not have any ${itemName}.`);
         return { ok: false, reason: 'not_in_inventory', category: cat };
@@ -4507,10 +4508,8 @@ export async function storeItem(bot, itemName, num = -1) {
                 log(bot, `放不进这个箱子：${winOk.message}`);
                 continue;
             }
-            const free = storage.freeSlotsIn(container);
-            if (free <= 0) continue;
-            // 每个空格最多放一组(64)，保守按 free*64 算容量
-            const capacity = free * 64;
+            const capacity = storage.capacityForItem(container, item);
+            if (capacity <= 0) continue;
             const put = Math.min(remaining, capacity);
             // ★ S40：过去 `storedTotal += put` —— `put` 是**打算放多少**，不是**真的放进去多少**。
             //   deposit 可能只成功一部分（箱子满、并发抢格、服务端拒收），

@@ -19,6 +19,7 @@
  */
 
 import * as landmarks from './landmarks.js';
+import { isDeepStrictEqual } from 'node:util';
 
 // ---------------------------------------------------------------------------
 // 分类规则
@@ -112,7 +113,20 @@ export const CHEST_SLOTS = 27; // 单个箱子 27 格
  */
 export function freeSlotsIn(container) {
     const used = container.containerItems().length;
-    return Math.max(0, CHEST_SLOTS - used);
+    const slots = Number(container.inventoryStart ?? container.window?.inventoryStart);
+    return Math.max(0, (Number.isInteger(slots) && slots >= 0 ? slots : CHEST_SLOTS) - used);
+}
+
+export function capacityForItem(container, item) {
+    const stackSize = Math.max(1, Number(item.stackSize) || 64);
+    let capacity = freeSlotsIn(container) * stackSize;
+    for (const stored of container.containerItems()) {
+        if (stored.type !== item.type || (stored.metadata ?? 0) !== (item.metadata ?? 0)) continue;
+        if (!isDeepStrictEqual(stored.nbt ?? null, item.nbt ?? null)
+            || !isDeepStrictEqual(stored.components ?? null, item.components ?? null)) continue;
+        capacity += Math.max(0, stackSize - stored.count);
+    }
+    return capacity;
 }
 
 /**
