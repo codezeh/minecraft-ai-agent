@@ -83,6 +83,12 @@ try {
         assert.equal(claimFor(counted, 'Dan').id, 'run-now');
         assert.ok(loadedRows <= 128, `loaded ${loadedRows} complete tasks for an immediate claim`);
     });
+    test('a malformed historical dependency cannot poison an otherwise runnable claim batch', () => {
+        addJob(db, { id: 'malformed-history', skill: 'craft', priority: 1, assignee: 'Erin', dependsOn: [{ unexpected: 'legacy value' }] });
+        addJob(db, { id: 'valid-first', skill: 'obtain', priority: 9, assignee: 'Erin' });
+        assert.equal(claimFor(db, 'Erin').id, 'valid-first');
+        assert.equal(claimFor(db, 'Erin'), null);
+    });
 } finally {
     db.close();
     rmSync(directory, { recursive: true, force: true });

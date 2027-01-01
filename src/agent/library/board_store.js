@@ -665,6 +665,11 @@ function attemptGuardSql(attemptSeq) {
     return boardDao.attemptGuard(attemptSeq);
 }
 
+function dependencyKey(id) {
+    if (typeof id === 'string' || (typeof id === 'number' && Number.isFinite(id))) return String(id);
+    return null;
+}
+
 /**
  * 领单（**原子**）。
  *
@@ -706,7 +711,8 @@ export function claimFor(db, bot, opts = {}) {
         const batchIds = ids.slice(offset, offset + 64);
         const rows = new Map(boardDao.selectJobsByIds(db, batchIds).map(row => [row.id, rowToJob(row)]));
         const candidates = batchIds.map(id => rows.get(id)).filter(Boolean);
-        const missingDependencies = [...new Set(candidates.flatMap(job => Array.isArray(job.dependsOn) ? job.dependsOn : []))]
+        const missingDependencies = [...new Set(candidates.flatMap(job => Array.isArray(job.dependsOn) ? job.dependsOn : [])
+            .map(dependencyKey).filter(id => id !== null))]
             .filter(id => !dependencyStates.has(id));
         for (let index = 0; index < missingDependencies.length; index += 400) {
             const group = missingDependencies.slice(index, index + 400);
@@ -717,8 +723,8 @@ export function claimFor(db, bot, opts = {}) {
             const converged = convergeIfSatisfied(db, candJob.id, now, 'claim-sweep', candJob);
             if (converged) { dependencyStates.set(candJob.id, converged.state); continue; }
             if (!meetsRequires(candJob, who)) continue;
-            const dependencies = Array.isArray(candJob.dependsOn) ? candJob.dependsOn : [];
-            if (!dependencies.every(id => dependencyStates.get(id) === JOB_STATE.DONE)) continue;
+            const dependencies = (Array.isArray(candJob.dependsOn) ? candJob.dependsOn : []).map(dependencyKey);
+            if (!dependencies.every(id => id !== null && dependencyStates.get(id) === JOB_STATE.DONE)) continue;
             // 尝试序号只随成功认领前进，防止上一次执行的迟到心跳写入新租约。
             const checkpoint = j({
                 ...(candJob.checkpoint && typeof candJob.checkpoint === 'object' ? candJob.checkpoint : {}),
