@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2027-01-01T09:40:05Z",
+  "verifiedAt": "2027-01-01T09:44:37Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "ac0c134f0207cd74bf0600a873083f07f31013a7",
-    "short": "ac0c134",
+    "commit": "13ccefbbb5ba430bbcd2c6dd6c4089e744144905",
+    "short": "13ccefb",
     "branch": "main",
-    "subject": "docs(review): record follow-up repairs and bounded runtime defaults",
+    "subject": "docs(review): record startup readiness log isolation",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -19,10 +19,10 @@
     "uiSourceFiles": 50
   },
   "mindcraft": {
-    "commit": "92a61f7343cf31779f52ee24b04e6dc3cae70416",
-    "short": "92a61f7",
+    "commit": "9705ebff8842f2f5a8d2ddb3ce0b0aa0225d6b0f",
+    "short": "9705ebf",
     "branch": "main",
-    "subject": "build(panel): refresh race-safe console assets and source manifest",
+    "subject": "fix(launcher): isolate readiness output from previous process launches",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
