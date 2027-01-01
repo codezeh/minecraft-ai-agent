@@ -1,28 +1,28 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2027-01-01T08:36:32Z",
+  "verifiedAt": "2027-01-01T09:40:05Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "a10b5d7fd64fff8d9d788ab91dad4c69f2d9788e",
-    "short": "a10b5d7",
+    "commit": "ac0c134f0207cd74bf0600a873083f07f31013a7",
+    "short": "ac0c134",
     "branch": "main",
-    "subject": "docs(review): record repairs, validation and deployment limits",
+    "subject": "docs(review): record follow-up repairs and bounded runtime defaults",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
     "untrackedCount": 0,
     "untrackedSample": [],
-    "uiSourceHash": "sha256:74c26fe9043d37d97f576c699aab162d52e68fb289f503e266aed8209e4f36be",
+    "uiSourceHash": "sha256:1b9a5778c0e34e06f71342be93043d0876c8942fdd0e80b8ede5b0a1ae0a85bf",
     "uiSourceFiles": 50
   },
   "mindcraft": {
-    "commit": "e25463189b314081f304418c7f8faa5da5f110bf",
-    "short": "e254631",
+    "commit": "92a61f7343cf31779f52ee24b04e6dc3cae70416",
+    "short": "92a61f7",
     "branch": "main",
-    "subject": "build(panel): publish rebuilt console and matching source manifest",
+    "subject": "build(panel): refresh race-safe console assets and source manifest",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -238,7 +238,7 @@
       },
       {
         "path": "web/src/stores/board.ts",
-        "sha256": "3ba15af3c24b25c25221dea90a6d86011a86fdd33dc689ecd5adc8418176e3dd"
+        "sha256": "bd648b6c10ad2691c993a91d6319783907a6c7f73d1b11909f522747d20aad32"
       },
       {
         "path": "web/src/stores/clock.ts",
@@ -250,7 +250,7 @@
       },
       {
         "path": "web/src/stores/config.ts",
-        "sha256": "fdfc6a526097d84f4a6dd0359e9c661d20ce40aa38174f043bbf80c073a1496b"
+        "sha256": "b7b30051cd26465f86861dffe0c55b91e4ef99cb7f746872dbc5fd1cd4a6a4f4"
       },
       {
         "path": "web/src/stores/diag.ts",
@@ -270,7 +270,7 @@
       },
       {
         "path": "web/src/stores/vault.ts",
-        "sha256": "8ca8c15c3ebaab2e32714c41d7b6b3420f12cefe2b41bb80cb9571ddf9ac8736"
+        "sha256": "46a5bcbaa524fea62080ed7f88b0b437aef124b6108d7b3e918d2ffb4277a4b0"
       },
       {
         "path": "web/src/stores/world.ts",
@@ -315,14 +315,23 @@
     ],
     "uiEvents": [
       {
+        "event": "board:get",
+        "sideEffect": false,
+        "uiSites": [
+          "web/src/stores/board.ts:416"
+        ],
+        "serverHandler": "mindcraft/src/agent/library/board_server.js:736",
+        "serverHandlerCount": 1
+      },
+      {
         "event": "board:list",
         "sideEffect": false,
         "uiSites": [
           "web/src/stores/board.ts:118",
           "web/src/stores/board.ts:328",
           "web/src/stores/board.ts:329",
-          "web/src/stores/board.ts:371",
-          "web/src/stores/board.ts:374"
+          "web/src/stores/board.ts:373",
+          "web/src/stores/board.ts:376"
         ],
         "serverHandler": "mindcraft/src/agent/library/board_server.js:710",
         "serverHandlerCount": 1
@@ -439,7 +448,7 @@
         "event": "job:list",
         "sideEffect": false,
         "uiSites": [
-          "web/src/stores/board.ts:368"
+          "web/src/stores/board.ts:370"
         ],
         "serverHandler": "mindcraft/src/agent/library/panel_job_server.js:108",
         "serverHandlerCount": 1
@@ -448,7 +457,7 @@
         "event": "job:retry",
         "sideEffect": true,
         "uiSites": [
-          "web/src/stores/board.ts:649"
+          "web/src/stores/board.ts:666"
         ],
         "serverHandler": "mindcraft/src/agent/library/panel_job_server.js:118",
         "serverHandlerCount": 1
@@ -457,8 +466,8 @@
         "event": "job:stop",
         "sideEffect": true,
         "uiSites": [
-          "web/src/stores/board.ts:540",
-          "web/src/stores/board.ts:606"
+          "web/src/stores/board.ts:557",
+          "web/src/stores/board.ts:623"
         ],
         "serverHandler": "mindcraft/src/agent/library/panel_job_server.js:113",
         "serverHandlerCount": 1
@@ -489,7 +498,7 @@
         "sideEffect": true,
         "uiSites": [
           "web/src/stores/agents.ts:491",
-          "web/src/stores/board.ts:467"
+          "web/src/stores/board.ts:484"
         ],
         "serverHandler": "mindcraft/src/controller/messaging_controller.js:43",
         "serverHandlerCount": 1
@@ -546,18 +555,17 @@
       }
     ],
     "counts": {
-      "uiEvents": 21,
+      "uiEvents": 22,
       "serverEvents": 90,
       "uiFiles": 44
     },
     "otherRegistrars": [
-      "mindcraft/src/agent/library/rcon_client.js",
       "mindcraft/src/agent/mindserver_proxy.js",
       "mindcraft/src/api/events.js",
       "mindcraft/src/api/index.js",
       "mindcraft/src/api/terrain.js",
-      "mindcraft/src/mindcraft/mcserver.js",
-      "mindcraft/src/mindcraft/proc_control.js"
+      "mindcraft/src/infra/rcon.js",
+      "mindcraft/src/mindcraft/mcserver.js"
     ],
     "missingSources": []
   }
