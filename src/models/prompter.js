@@ -10,7 +10,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { selectAPI, createModel } from './_model_map.js';
 // 第31条：模型层失败会以 `[LLM_ERROR] …` 回来，prompter 必须把它当"失败"而不是"回答"
-import { isFailedReply, noCodeReply, LLM_MAX_CALL_MS } from './_shared.js';
+import { isFailedReply, noCodeReply, LLM_MAX_CALL_MS, combineSignals } from './_shared.js';
 // 架构收敛项(1)：模型结果的类型化（A5 §3）。步 1 = prompter 内部统一成 ModelResult，
 // 公开的旧方法名继续返回 string（toString() 兼容），新代码读 *Result()。
 import {
@@ -19,6 +19,24 @@ import {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+function stoppedCallResult(options) {
+    const cancelled = options.externalSignal?.aborted === true;
+    const timedOut = options.expired || options.signal?.reason?.name === 'TimeoutError'
+        || (options.deadline !== null && options.deadline <= Date.now());
+    if (!cancelled && !timedOut && !options.signal?.aborted) {
+        if (options.deadline !== null) options.timeoutMs = Math.max(1, Math.min(LLM_MAX_CALL_MS, options.deadline - Date.now()));
+        return null;
+    }
+    const status = cancelled || !timedOut ? STATUS.CANCELLED : STATUS.TIMEOUT;
+    const result = new ModelResult({
+        status,
+        errorCode: status === STATUS.TIMEOUT ? ERROR_CODE.TIMEOUT : ERROR_CODE.CANCELLED,
+        errorMessage: status === STATUS.TIMEOUT ? '操作已超过期限，结果已丢弃' : '操作已被取消，结果已丢弃',
+    });
+    result.operationId = options.operationId;
+    return result;
+}
 
 /**
  * 把 agent 名字解析成 `bots/` 下的目录，**并断言没跑出 botsRoot**（第一轮审查 第2条）。
@@ -338,11 +356,13 @@ export class Prompter {
             return this._convoResult(expired);
         }
         this.most_recent_msg_time = Date.now();
-        let current_msg_time = this.most_recent_msg_time;
+        const currentMessageTime = this.most_recent_msg_time;
+        this._conversationSequence = (this._conversationSequence ?? 0) + 1;
+        const sequence = this._conversationSequence;
 
         for (let i = 0; i < 3; i++) { // try 3 times to avoid hallucinations
             await this.checkCooldown();
-            if (current_msg_time !== this.most_recent_msg_time) {
+            if (sequence !== this._conversationSequence || currentMessageTime !== this.most_recent_msg_time) {
                 return this._convoResult(new ModelResult({
                     status: STATUS.CANCELLED, errorCode: ERROR_CODE.CANCELLED, errorMessage: '已被更新的消息取代',
                 }));
@@ -355,7 +375,11 @@ export class Prompter {
 
             try {
                 // ★ t4 第 4 跳：opts 作为第 4 个可选参数下传（适配器忽略它就是旧行为）。
+                const beforeRequest = stoppedCallResult(callOpts);
+                if (beforeRequest) return this._convoResult(beforeRequest);
                 const generation = await this.chat_model.sendRequest(messages, prompt, undefined, callOpts);
+                const afterRequest = stoppedCallResult(callOpts);
+                if (afterRequest) return this._convoResult(afterRequest);
                 if (typeof generation !== 'string' && !(generation instanceof ModelResult)) {
                     console.error('Error: Generated response is not a string', generation);
                     throw new Error('Generated response is not a string');
@@ -392,13 +416,15 @@ export class Prompter {
                 continue;
             }
 
+            const afterLogging = stoppedCallResult(callOpts);
+            if (afterLogging) return this._convoResult(afterLogging);
             // Check for hallucination or invalid output
             if (typed.content.includes('(FROM OTHER BOT)')) {
                 console.warn('LLM hallucinated message as another bot. Trying again...');
                 continue;
             }
 
-            if (current_msg_time !== this.most_recent_msg_time) {
+            if (sequence !== this._conversationSequence || currentMessageTime !== this.most_recent_msg_time) {
                 console.warn(`${this.agent.name} received new message while generating, discarding old response.`);
                 return this._convoResult(new ModelResult({
                     status: STATUS.CANCELLED, errorCode: ERROR_CODE.CANCELLED, errorMessage: '生成期间收到新消息',
@@ -440,7 +466,7 @@ export class Prompter {
      * @returns {{signal:AbortSignal|null, timeoutMs:number, operationId:string|null}}
      */
     _callOptions(opts = {}) {
-        const signal = opts?.signal ?? null;
+        const externalSignal = opts?.signal ?? null;
         const operationId = opts?.operationId ?? null;
         const deadline = Number.isFinite(opts?.deadline) ? Number(opts.deadline) : null;
         let timeoutMs = LLM_MAX_CALL_MS;
@@ -449,9 +475,12 @@ export class Prompter {
         //   照样发一次模型请求（白花调用；若该路径 signal 为空，还能拿到一条"过期回答"写进 history）。
         //   语义上"已超期"应当是**立即失败**，不是"给 1 秒碰运气"。
         //   这里只算标志，短路在各个 promptXxxResult 入口（那里才知道该包成哪种 ModelResult）。
-        const expired = deadline !== null && deadline - Date.now() <= 0;
-        if (deadline) timeoutMs = Math.max(1000, Math.min(LLM_MAX_CALL_MS, deadline - Date.now()));
-        return { signal, timeoutMs, operationId, expired };
+        const remaining = deadline === null ? null : deadline - Date.now();
+        const expired = remaining !== null && remaining <= 0;
+        if (remaining !== null) timeoutMs = Math.max(1, Math.min(LLM_MAX_CALL_MS, remaining));
+        const deadlineSignal = remaining !== null && remaining > 0 ? AbortSignal.timeout(Math.max(1, Math.ceil(timeoutMs))) : null;
+        const signal = combineSignals(externalSignal, deadlineSignal);
+        return { signal, externalSignal, timeoutMs, operationId, expired, deadline };
     }
 
     /**
@@ -538,10 +567,16 @@ export class Prompter {
             let prompt = this.profile.coding;
             prompt = await this.replaceStrings(prompt, messages, this.coding_examples);
 
+            const beforeRequest = stoppedCallResult(callOpts);
+            if (beforeRequest) return this._codeResult(beforeRequest);
             const resp = await this.code_model.sendRequest(messages, prompt, undefined, callOpts);
+            const afterRequest = stoppedCallResult(callOpts);
+            if (afterRequest) return this._codeResult(afterRequest);
             const typed = toModelResult(resp, { elapsedMs: Date.now() - started });
             await this._saveLog(prompt, messages, typed.hasContent ? typed.content : typed.toString(),
                 typed.failed ? 'coding-failed' : (typed.truncated ? 'coding-truncated' : 'coding'));
+            const afterLogging = stoppedCallResult(callOpts);
+            if (afterLogging) return this._codeResult(afterLogging);
             if (typed.truncated) {
                 console.warn(`[llm] ${this.agent.name} 代码生成被输出额度截断：拒绝执行半截代码（原文已记日志）`);
                 // H2：这里必须给**不含反引号**的无代码信号 —— coder.js 抽码前认它，
@@ -604,17 +639,19 @@ export class Prompter {
         let prompt = this.profile.saving_memory;
         prompt = await this.replaceStrings(prompt, null, null, to_summarize);
         // ★ t29：第 4 参把 {signal,timeoutMs,operationId} 交给适配器（与 promptConvo/Coding 同口径）
+        const beforeRequest = stoppedCallResult(callOpts);
+        if (beforeRequest) return this._memResult(beforeRequest);
         const resp = await this.chat_model.sendRequest([], prompt, undefined, callOpts);
+        const afterRequest = stoppedCallResult(callOpts);
+        if (afterRequest) return this._memResult(afterRequest);
         const typed = toModelResult(resp, { elapsedMs: Date.now() - started });
         await this._saveLog(prompt, to_summarize, typed.hasContent ? typed.content : typed.toString(),
             typed.failed ? 'memSaving-failed' : (typed.truncated ? 'memSaving-truncated' : 'memSaving'));
         // ★ t29：生成期间被取消 ⇒ 这段内容不作数（否则"停下来了"却照样把摘要写进 memory）
-        if (callOpts.signal?.aborted) {
+        const afterLogging = stoppedCallResult(callOpts);
+        if (afterLogging) {
             console.warn(`[llm] ${this.agent.name} 记忆摘要期间被取消 ⇒ 丢弃本次摘要`);
-            return this._memResult(new ModelResult({
-                status: STATUS.CANCELLED, errorCode: ERROR_CODE.CANCELLED,
-                errorMessage: '记忆摘要期间被取消',
-            }));
+            return this._memResult(afterLogging);
         }
         // 第31条：失败**绝不能**当成"新记忆摘要"存进去（会覆盖上一轮真实摘要）。
         if (typed.failed) {
@@ -674,7 +711,11 @@ export class Prompter {
         let messages = this.agent.history.getHistory();
         messages.push({ role: 'user', content: new_message });
         prompt = await this.replaceStrings(prompt, null, null, messages);
+        const beforeRequest = stoppedCallResult(callOpts);
+        if (beforeRequest) return coerceModelResult(beforeRequest, 'promptShouldRespondToBot');
         const res = await this.chat_model.sendRequest([], prompt, undefined, callOpts);
+        const afterRequest = stoppedCallResult(callOpts);
+        if (afterRequest) return coerceModelResult(afterRequest, 'promptShouldRespondToBot');
         const typed = toModelResult(res, { elapsedMs: Date.now() - started });
         // 第31条：失败标记不是 "respond"（旧实现靠字符串比较，现在靠 status）
         if (typed.failed) {
@@ -727,7 +768,11 @@ export class Prompter {
         let prompt = this.profile.image_analysis;
         prompt = await this.replaceStrings(prompt, messages, null, null, null);
         // ★ t29：第 4 参 opts 透传到适配器（11 个实现的签名同步加了 `opts = {}`）
+        const beforeRequest = stoppedCallResult(callOpts);
+        if (beforeRequest) return coerceModelResult(beforeRequest, 'promptVision');
         const raw = await this.vision_model.sendVisionRequest(messages, prompt, imageBuffer, callOpts);
+        const afterRequest = stoppedCallResult(callOpts);
+        if (afterRequest) return coerceModelResult(afterRequest, 'promptVision');
         // ★ t29：生成期间被取消 ⇒ 这张图的描述不作数
         if (callOpts.signal?.aborted) {
             const cancelled = coerceModelResult(new ModelResult({

@@ -3,8 +3,8 @@
  *
  * ══════════════════════════════════════════════════════════════════════════
  * 这条要证明的三件事（队长按此验收）：
- *   ① **signal 真的到了最底层**：适配器拿到的是**同一个** AbortSignal 实例
- *      （不是"传了个对象"），且 `timeoutMs` 由 deadline 反算（≤ LLM_MAX_CALL_MS）。
+ *   ① 外部取消必须实际传到适配器；同时有期限时允许合并取消信号，
+ *      `timeoutMs` 由 deadline 反算（≤ LLM_MAX_CALL_MS）。
  *   ② **deadline / 取消真的能中断底层**：`fetchWithDeadline` 在期限到期与"外部取消"
  *      两条路径上都以 abort 结束（`LLM_TIMEOUT` / 取消文案），不再是把 Promise 放着不管。
  *   ③ **迟到结果三重不得**：operationId 已过期 ⇒ 不写 history、不说给玩家、不 finish 租约。
@@ -70,18 +70,19 @@ function makePrompter({ adapter }) {
         signal: ac.signal, deadline, operationId: 't4bot:7',
     });
 
-    const sameInstance = seen?.signal === ac.signal;
+    ac.abort('cancellation propagation probe');
+    const cancellationPropagated = seen?.signal?.aborted === true;
     const timeoutOk = Number.isFinite(seen?.timeoutMs)
         && seen.timeoutMs > 1000 && seen.timeoutMs <= LLM_MAX_CALL_MS
         && seen.timeoutMs <= 30_000 + 50;
     const opIdOk = seen?.operationId === 't4bot:7';
     const statusOk = r?.status === STATUS.OK && r?.content === 'hi';
 
-    if (sameInstance && timeoutOk && opIdOk && statusOk) {
-        okCase('★ ① 适配器收到**同一个** AbortSignal 实例；timeoutMs 由 deadline 反算（不是 120s 硬编码）',
-            `same=${sameInstance} timeoutMs=${seen?.timeoutMs} op=${seen?.operationId}`);
+    if (cancellationPropagated && timeoutOk && opIdOk && statusOk) {
+        okCase('★ ① 外部取消传到适配器，timeoutMs 由 deadline 反算',
+            `aborted=${cancellationPropagated} timeoutMs=${seen?.timeoutMs} op=${seen?.operationId}`);
     } else {
-        badCase('① signal 没按实例透传 / 期限没折算', { sameInstance, timeoutOk, opIdOk, statusOk, seen, r });
+        badCase('① 取消没有传到适配器或期限没有折算', { cancellationPropagated, timeoutOk, opIdOk, statusOk, seen, r });
     }
 }
 
