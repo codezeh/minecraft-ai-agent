@@ -1,6 +1,7 @@
 import { spawn } from 'child_process';
 // ★ 2026-11-17：子进程独立日志（排查用）
-import { createWriteStream, mkdirSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
+import { createRotatingLog } from '../infra/rotating_log.js';
 import { join, dirname } from 'node:path';
 // F-EXEC-102：停子进程要"等 + 强杀 + 确认"，不是发个信号就返回
 import { stopChildAndWait } from './proc_lifecycle.js';
@@ -160,13 +161,13 @@ export class AgentProcess {
         //   —— 面板体验不变，但下次再有静默秒退能直接看到原因。
         const agentLogPath = (() => {
             try {
-                const logsDir = join(dirname(fileURLToPath(import.meta.url)), '../../../data/logs');
+                const logsDir = process.env.MC_LOG_DIR || join(dirname(fileURLToPath(import.meta.url)), '../../../data/logs');
                 mkdirSync(logsDir, { recursive: true });
                 return join(logsDir, `agent-${this.name}.log`);
             } catch { return null; }
         })();
         const childStream = (() => {
-            try { return agentLogPath ? createWriteStream(agentLogPath, { flags: 'a' }) : null; } catch { return null; }
+            try { return agentLogPath ? createRotatingLog(agentLogPath) : null; } catch { return null; }
         })();
         let logWritable = !!childStream;
         let logFinished = false;
@@ -183,11 +184,26 @@ export class AgentProcess {
         });
         const relay = (stream, sink) => {
             if (!stream) return;
+            const waiting = new Set();
+            const waitForDrain = destination => {
+                if (waiting.has(destination)) return;
+                waiting.add(destination);
+                stream.pause?.();
+                const resume = () => {
+                    destination.removeListener?.('drain', resume);
+                    destination.removeListener?.('error', resume);
+                    waiting.delete(destination);
+                    if (!waiting.size) stream.resume?.();
+                };
+                destination.once?.('drain', resume);
+                destination.once?.('error', resume);
+            };
             stream.setEncoding('utf8');
             stream.on('data', (chunk) => {
-                try { sink.write(chunk); } catch { /* 父流已关不致命 */ }
+                try { if (sink.write(chunk) === false) waitForDrain(sink); } catch { /* 父流已关不致命 */ }
                 if (logWritable) {
-                    try { childStream.write(chunk); } catch { logWritable = false; closeLog(); }
+                    try { if (childStream.write(chunk) === false) waitForDrain(childStream); }
+                    catch { logWritable = false; closeLog(); }
                 }
             });
         };
