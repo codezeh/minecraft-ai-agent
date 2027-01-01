@@ -336,6 +336,8 @@ export async function refreshNightBoard(agentName?: string): Promise<void> {
       night.error = `任务板读不到：${openRes?.reason || allRes?.reason || '服务端没回原因'}`
       return
     }
+    await supplementNightRows(rows)
+    if (seq !== nightSeq || name !== night.agent) return
     ingestNightRows(rows)
   } catch (e: any) {
     if (seq !== nightSeq || name !== night.agent) return
@@ -389,6 +391,8 @@ export async function refreshNight(agentName?: string): Promise<void> {
     if (!openRes?.ok && !allRes?.ok) {
       problems.push(`任务板读不到：${openRes?.reason || allRes?.reason || '服务端没回原因'}`)
     }
+    await supplementNightRows(rows)
+    if (seq !== nightSeq || name !== night.agent) return
     ingestNightRows(rows)
     night.error = problems.join(' · ')
   } catch (e: any) {
@@ -404,11 +408,24 @@ export async function refreshNight(agentName?: string): Promise<void> {
 }
 
 /** 把一次 `board:list` 的结果并进 `night.boardJobs`（**父单换了才清空**，否则只增不删）。 */
+async function supplementNightRows(rows: Job[]): Promise<void> {
+  if (!night.parentId) return
+  const present = new Set(rows.map(row => row.id))
+  const ids = [...new Set([night.parentId, ...night.boardJobs.map(row => row.id)])]
+    .filter(id => !present.has(id)).slice(0, 64)
+  const replies = await Promise.allSettled(ids.map(id => request<{ ok: boolean; job?: Job | null }>('board:get', { id })))
+  for (const reply of replies) {
+    if (reply.status === 'fulfilled' && reply.value?.ok && reply.value.job) rows.push(reply.value.job)
+  }
+}
+
 function ingestNightRows(rows: Job[]): void {
   if (!rows.length) return
   /** 只认这只 bot 的单（板上还有别的 bot 的、以及共享单）。 */
   const mine = (j: Job) => String(j.assignee ?? '') === night.agent
-  const parent = findNightParent(rows.filter(mine) as any) as Job | null
+  let parent = findNightParent(rows.filter(mine) as any) as Job | null
+  const current = night.boardJobs.find(row => row.id === night.parentId)
+  if (current && (!parent || Number(parent.createdAt ?? 0) < Number(current.createdAt ?? 0))) parent = current
   const keepIds = new Set<string>()
   if (parent?.id) {
     if (night.parentId && night.parentId !== parent.id) {

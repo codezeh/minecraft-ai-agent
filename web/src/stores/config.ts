@@ -216,15 +216,20 @@ async function call<T>(path: string, guard: (v: unknown) => T, init?: RequestIni
   return guard(data)   // ★ 不再 `data as T`
 }
 
+let loadSequence = 0
+let saveSequence = 0
+
 export async function loadConfig(): Promise<void> {
+  const sequence = ++loadSequence
   config.loading = true
   config.error = ''
   try {
-    config.data = await call('', assertConfigResponse)
+    const data = await call('', assertConfigResponse)
+    if (sequence === loadSequence) config.data = data
   } catch (e) {
-    config.error = (e as ConfigError).message
+    if (sequence === loadSequence) config.error = (e as ConfigError).message
   } finally {
-    config.loading = false
+    if (sequence === loadSequence) config.loading = false
   }
 }
 
@@ -238,6 +243,9 @@ export async function saveGroup(
   patch: Record<string, unknown>,
   opts: { confirm?: boolean } = {},
 ): Promise<void> {
+  const operation = ++saveSequence
+  ++loadSequence
+  config.loading = false
   config.saving = true
   config.error = ''
   config.notice = ''
@@ -246,11 +254,13 @@ export async function saveGroup(
   const body = opts.confirm ? { ...patch, confirm: true } : patch
   try {
     const r = await call(`/${group}`, assertSaveResponse, { method: 'PUT', body: JSON.stringify(body) })
+    if (operation !== saveSequence) return
     const appliedKeys = Object.keys(r.applied || {}).join(', ')
     const bak = r.backup ? `（已备份 ${r.backup.split(/[\\/]/).pop()}）` : ''
     config.notice = `已保存 ${group}：${appliedKeys}${bak}`
     await loadConfig()
   } catch (e) {
+    if (operation !== saveSequence) throw e
     const err = e as ConfigError
     if (err.code === 'CONFIG_CONFIRM_REQUIRED') {
       config.error = '开启高危项需要二次确认：在确认框里选「我明白风险，开启」后会自动重试保存。'
@@ -263,7 +273,7 @@ export async function saveGroup(
     }
     throw e
   } finally {
-    config.saving = false
+    if (operation === saveSequence) config.saving = false
   }
 }
 

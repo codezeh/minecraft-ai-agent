@@ -30,6 +30,15 @@ assert.equal(night.parentId, 'alice-parent')
 assert.deepEqual(night.boardJobs.map(j => j.id).sort(), ['alice-parent', 'alice-step'])
 console.log('PASS a newer first-night job belonging to another agent cannot enter the current view')
 
+responder = async event => ({ ok: true, jobs: event === 'job:list' ? [] : [
+  { id: 'alice-older-parent', skill: 'first_night', assignee: 'Alice', state: 'done', createdAt: 10 },
+  { id: 'alice-older-step', parentId: 'alice-older-parent', skill: 'obtain', assignee: 'Alice', state: 'done', createdAt: 11 },
+] })
+await refreshNightBoard()
+assert.equal(night.parentId, 'alice-parent')
+assert.ok(night.boardJobs.some(row => row.id === 'alice-step'))
+console.log('PASS a truncated history list cannot replace the current first-night run with an older run')
+
 module.selectNightAgent('Bob')
 responder = async (event) => ({ ok: true, jobs: event === 'job:list' ? [] : rows.filter(j => j.assignee === 'Alice') })
 await refreshNight('Bob')

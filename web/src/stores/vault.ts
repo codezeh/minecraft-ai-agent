@@ -140,18 +140,25 @@ export function vaultValueBytes(value: string): number {
 }
 
 /** 拉状态 + （解锁时）条目列表。 */
+let refreshSequence = 0
+
 export async function refreshVault(): Promise<void> {
+  const sequence = ++refreshSequence
   vault.error = ''
   try {
-    vault.status = await call<VaultStatus>('/status')
-    if (vault.status.initialized && !vault.status.locked) {
+    const status = await call<VaultStatus>('/status')
+    if (sequence !== refreshSequence) return
+    let items: VaultItem[] = []
+    if (status.initialized && !status.locked) {
       // ★ WEB-15：非数组 ⇒ []
-      vault.items = normalizeVaultItems(await call<unknown>('/items'))
-    } else {
-      vault.items = []
+      items = normalizeVaultItems(await call<unknown>('/items'))
     }
+    if (sequence !== refreshSequence) return
+    vault.status = status
+    vault.items = items
     vault.loaded = true
   } catch (e) {
+    if (sequence !== refreshSequence) return
     vault.error = (e as VaultError).message
     vault.loaded = true
   }
@@ -159,6 +166,7 @@ export async function refreshVault(): Promise<void> {
 
 /** 首次初始化（建 salt + verifier）。成功后即为解锁态。 */
 export async function initVault(passphrase: string): Promise<void> {
+  ++refreshSequence
   vault.busy = true
   vault.error = ''
   vault.notice = ''
@@ -175,6 +183,7 @@ export async function initVault(passphrase: string): Promise<void> {
 }
 
 export async function unlockVault(passphrase: string): Promise<void> {
+  ++refreshSequence
   vault.busy = true
   vault.error = ''
   vault.notice = ''
@@ -194,6 +203,8 @@ export async function unlockVault(passphrase: string): Promise<void> {
 }
 
 export async function lockVault(): Promise<void> {
+  ++refreshSequence
+  vault.items = []
   vault.busy = true
   vault.error = ''
   try {
