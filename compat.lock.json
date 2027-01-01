@@ -1,28 +1,28 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2027-01-01T10:44:49Z",
+  "verifiedAt": "2027-01-01T11:04:48Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "4e2ee615e106d668be24bef0bfb26dd6ace71a07",
-    "short": "4e2ee61",
+    "commit": "e9f26fd8d2bdb58a59427a904e224cbe84b3118d",
+    "short": "e9f26fd",
     "branch": "main",
-    "subject": "docs(board): document malformed legacy dependency isolation",
+    "subject": "fix(release): reject noncanonical frontend bytes before build and lock stamping",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
     "untrackedCount": 0,
     "untrackedSample": [],
-    "uiSourceHash": "sha256:8f3db022bd30d3074897f9c08def86bb1183a1feb8ec8b35a8f717cbcacb81aa",
+    "uiSourceHash": "sha256:36c502357c7a9e179b46fa555f12536b74f3333a6fc69d88bd08ef1366a78643",
     "uiSourceFiles": 51
   },
   "mindcraft": {
-    "commit": "69236c6be3d66e2bbff93039d853d1c33ee5a045",
-    "short": "69236c6",
+    "commit": "27845d6b34f4eab3074fa533c758a720804e85b5",
+    "short": "27845d6",
     "branch": "main",
-    "subject": "fix(board): isolate malformed legacy dependencies in batched claims",
+    "subject": "build(panel): bind the console manifest to canonical checked-out source bytes",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -254,7 +254,7 @@
       },
       {
         "path": "web/src/stores/config.ts",
-        "sha256": "6a7b78b5c9f06c971df98d9aa83f6e80e288efe8d54c814a20f9f50bf89fd513"
+        "sha256": "acbb0823c2a240bd54e869f1cfb8469c680e712252f79b2dcbabbe6cda592de5"
       },
       {
         "path": "web/src/stores/diag.ts",
@@ -274,7 +274,7 @@
       },
       {
         "path": "web/src/stores/vault.ts",
-        "sha256": "7f806cade96c15fae4d8513b9d25c9b484985f7cdf5daecc14b885f12eefd301"
+        "sha256": "a91a75f4d22d6bebb6fd2e62536c2b29fd850aa3c6edaa0e0b8467ab9e872d08"
       },
       {
         "path": "web/src/stores/world.ts",
