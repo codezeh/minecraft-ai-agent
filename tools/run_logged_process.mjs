@@ -15,7 +15,7 @@ if (!stdoutFile || !stderrFile || !executable) {
     console.error('Usage: node run_logged_process.mjs <stdout file> <stderr file> <executable> [arguments]');
     process.exitCode = 2;
 } else {
-    const logs = [createRotatingLog(stdoutFile), createRotatingLog(stderrFile)];
+    const logs = [createRotatingLog(stdoutFile, { rotateOnOpen: true }), createRotatingLog(stderrFile, { rotateOnOpen: true })];
     let child;
     for (const log of logs) log.on('error', error => {
         console.error(`File logging disabled: ${error?.code ?? error?.message ?? 'write failed'}`);

@@ -66,6 +66,7 @@ export function createRotatingLog(file, options = {}) {
                     handle = result;
                     size = (await handle.stat()).size;
                     await trimOversized();
+                    if (options.rotateOnOpen && size > 0) await rotate();
                     callback();
                     stream.emit('ready');
                 })

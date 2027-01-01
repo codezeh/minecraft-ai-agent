@@ -49,4 +49,15 @@ try {
     assert.equal(readFileSync(join(directory, 'child.err.log'), 'utf8'), 'error');
     for (const name of readdirSync(directory).filter(name => name.startsWith('child.log'))) assert.ok(statSync(join(directory, name)).size <= 32);
     console.log('PASS the process logger captures bounded output and preserves the child exit code');
+
+    const startupFile = join(directory, 'startup.log');
+    writeFileSync(startupFile, 'Done (old launch)!');
+    const fresh = spawn(process.execPath, [process.platform === 'win32'
+        ? decodeURIComponent(wrapper.pathname.slice(1)) : decodeURIComponent(wrapper.pathname),
+    startupFile, join(directory, 'startup.err.log'), process.execPath, '-e', 'process.stdout.write("new launch");'],
+    { stdio: 'ignore', windowsHide: true });
+    assert.equal(await new Promise((resolve, reject) => { fresh.once('exit', resolve); fresh.once('error', reject); }), 0);
+    assert.equal(readFileSync(startupFile, 'utf8'), 'new launch');
+    assert.equal(readFileSync(startupFile + '.1', 'utf8'), 'Done (old launch)!');
+    console.log('PASS new process logs cannot expose a previous launch readiness marker');
 } finally { rmSync(directory, { recursive: true, force: true }); }
