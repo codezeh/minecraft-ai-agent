@@ -10,7 +10,7 @@ import * as store from '../library/memory_store.js';
 import convoManager from '../conversation.js';
 import { checkLevelBlueprint, checkBlueprint } from '../tasks/construction_tasks.js';
 import { mapSummary } from '../library/map_query.js';
-import { load } from 'cheerio';
+import { wikiText } from '../../utils/wiki_text.js';
 // 复合技能注册表（基础设施，不带前缀）。commands 只许 import 流程/查询/基础设施，
 // 所以这里 import 注册表是合规的；**不许**在这里 import act_* / atom_*。
 import { listSkills } from '../library/composite_registry.js';
@@ -334,15 +334,7 @@ export const queryList = [
                   return `${query} was not found on the Minecraft Wiki. Try adjusting your search term.`;
                 }
                 const html = await response.text();
-                const $ = load(html);
-            
-                const parserOutput = $("div.mw-parser-output");
-                
-                parserOutput.find("table.navbox").remove();
-
-                const divContent = parserOutput.text();
-            
-                return divContent.trim();
+                return wikiText(html);
               } catch (error) {
                 console.error("Error fetching or parsing HTML:", error);
                 return `The following error occurred: ${error}`;
