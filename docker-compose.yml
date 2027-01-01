@@ -23,6 +23,7 @@ services:
       #   否则发布出去的端口永远连不到（容器里的 localhost 是容器自己的回环）。
       #   默认值保持不变（只绑 localhost），这里的放开只影响本容器。
       MIND_SERVER_HOST: "0.0.0.0"
+      MINDSERVER_PORT: "${MINDSERVER_PORT:-8091}"
       # ★ F3（2026-11-07 真机验收）：把控制台令牌显式交给容器，宿主机才拿得到。
       #   为什么选 env 而不是 bind-mount `.mindserver-token`：
       #     mindserver 在**进程退出时会删掉** token 文件（F-RT-003 减少留存窗口）。
@@ -73,7 +74,7 @@ services:
       #   原来写 `- 8080`（不指定宿主端口）⇒ 宿主随机映射，脚本里硬编码的 8080 对不上，
       #   而且会绑到 0.0.0.0 让局域网都能访问控制台。
       #   现在：宿主 127.0.0.1:8080 → 容器 8080，访问地址始终是 http://127.0.0.1:8080/?token=…
-      - "127.0.0.1:8091:8091" # Mindserver port (loopback only: 8080 常被别的 dev server 占)
+      - "127.0.0.1:${MINDSERVER_PORT:-8091}:${MINDSERVER_PORT:-8091}" # 与容器环境使用同一端口
     extra_hosts:
     - "host.docker.internal:host-gateway"
 

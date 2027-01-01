@@ -126,6 +126,8 @@ for (const { src } of copyTargets) {
     if (src.includes('*')) continue;
     const exists = fs.existsSync(path.join(REPO, src.replace(/^\.\//, '')));
     check(`COPY 源存在：${src}`, exists, '→ 路径不存在会让 docker build 直接失败');
+    check(`COPY 源未被排除：${src}`, !isIgnored(src.replace(/^\.\//, '')),
+        '→ 被 .dockerignore 排除的文件无法进入镜像');
 }
 
 // 私有/凭据路径不许出现在 COPY 清单里

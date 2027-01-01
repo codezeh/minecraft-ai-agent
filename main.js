@@ -4,6 +4,7 @@ import yargs from 'yargs';
 import { hideBin } from 'yargs/helpers';
 import { readFileSync } from 'fs';
 import { parseInsecureCoding, insecureCodingBanner, toInt, toBool, parseJsonEnv } from './src/utils/env_flags.js';
+import { resolveMindserverPort } from './src/utils/mindserver_endpoint.js';
 
 /**
  * 读一个 JSON 文件并解析（★ R11 CORE-15）。
@@ -84,9 +85,6 @@ if (args.task_path) {
 if (process.env.MINECRAFT_PORT !== undefined) {
     settings.port = toInt(process.env.MINECRAFT_PORT, settings.port, 1, 65535);
 }
-if (process.env.MINDSERVER_PORT !== undefined) {
-    settings.mindserver_port = toInt(process.env.MINDSERVER_PORT, settings.mindserver_port, 1, 65535);
-}
 // ★ CORE-15：`PROFILES` 原来被 JSON.parse 了**两次**（判断一次、赋值一次），且坏 JSON 直接抛。
 {
     const parsed = parseJsonEnv(process.env.PROFILES, null, 'PROFILES');
@@ -142,6 +140,7 @@ if (process.env.SETTINGS_JSON) {
 }
 
 
+settings.mindserver_port = resolveMindserverPort(process.env, settings.mindserver_port);
 Mindcraft.init(false, settings.mindserver_port, settings.auto_open_ui);
 
 // ★★★ R11 CORE-15（2026-11-15）：启动循环必须**先全部解析成功、再统一创建**。

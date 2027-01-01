@@ -44,6 +44,7 @@ COPY patches ./patches
 #   文件，MODULE_NOT_FOUND ⇒ npm ci 失败 ⇒ 镜像根本构建不出来。
 #   该脚本只依赖 Node 内置模块（fs/url/path），所以只拷它一个即可，不必提前拷整个 tools/。
 COPY tools/verify_patches.mjs ./tools/
+COPY tools/mindserver_endpoint.mjs ./tools/
 
 # ★ OPS-007（2026-11-07）：`npm install` → `npm ci`。
 #   lock 已入库且与 package.json 逐项一致（lockfileVersion=3 / 549 包），
@@ -127,6 +128,6 @@ RUN chown -R node:node /app
 USER node
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \
-    CMD node -e "fetch('http://127.0.0.1:8080/').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"
+    CMD node tools/mindserver_endpoint.mjs --health
 
 CMD ["node", "main.js"]

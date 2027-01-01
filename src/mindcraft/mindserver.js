@@ -3,6 +3,7 @@ import express from 'express';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { createHash } from 'node:crypto';
 // ★★ R10 环拆解（第 5 条既有环）：**不再 import mindcraft.js**。
 //   原状：mindcraft.js → mindserver.js（要 createMindServer/registerAgent/token 那几个），
 //   而 mindserver.js → mindcraft.js（面板的 create/start/stop/destroy/shutdown 要落到进程表）。
@@ -988,7 +989,7 @@ export const IDEMPOTENT_ACK_MAX = 1000;
 const IDEMPOTENT_SWEEP_EVERY_MS = 60 * 1000;
 
 /**
- * `Map<requestId, {payload, at}>`。
+ * 按凭据及请求编号保存操作、目标、执行中的等待者和最终结果。
  *
  * ★ 为什么这条**必须**有真实调用点（PERF-05 的教训）：
  *   "写了清理函数但生产零接线"正是本轮审计里 fail 表膨胀的根因。
@@ -1002,7 +1003,10 @@ let idempotentSweeperTimer = null;
 export function sweepIdempotentAcks(now = Date.now()) {
     let removed = 0;
     for (const [id, rec] of IDEMPOTENT_ACKS) {
-        if (now - rec.at > IDEMPOTENT_ACK_TTL_MS) { IDEMPOTENT_ACKS.delete(id); removed += 1; }
+        if (!rec.pending && now - rec.at > IDEMPOTENT_ACK_TTL_MS) {
+            IDEMPOTENT_ACKS.delete(id);
+            removed += 1;
+        }
     }
     return removed;
 }
@@ -1027,31 +1031,30 @@ export function resetIdempotentAcks() {
 
 /** 测试/诊断：当前表内容快照（只读）。 */
 export function idempotentAckStats() {
-    return { size: IDEMPOTENT_ACKS.size, ids: [...IDEMPOTENT_ACKS.keys()], max: IDEMPOTENT_ACK_MAX, ttlMs: IDEMPOTENT_ACK_TTL_MS };
+    return {
+        size: IDEMPOTENT_ACKS.size,
+        ids: [...IDEMPOTENT_ACKS.values()].map((rec) => rec.requestId),
+        max: IDEMPOTENT_ACK_MAX,
+        ttlMs: IDEMPOTENT_ACK_TTL_MS,
+    };
 }
 
 /**
- * 记一条"副作用已落地"的回执。
- *
- * 只缓存的判据见 `cacheableControlAck()`：参数非法 / 限流 / 未命中这类
- * **副作用没发生**的结果不缓存 —— 重试应该重新校验、重新尝试。
+ * 预留执行中的请求，容量不足时只清理已经完成的记录。
+ * 完成后由 cacheableControlAck 决定是否继续保留结果。
  */
-function rememberIdempotentAck(requestId, payload) {
-    if (!requestId || typeof requestId !== 'string') return;
-    const now = Date.now();
-    // 插入前顺手清过期（容量压力下先清再淘汰）
+function rememberIdempotentAck(key, record) {
     if (IDEMPOTENT_ACKS.size >= IDEMPOTENT_ACK_MAX) {
-        sweepIdempotentAcks(now);
-        while (IDEMPOTENT_ACKS.size >= IDEMPOTENT_ACK_MAX) {
-            const oldest = IDEMPOTENT_ACKS.keys().next().value;
-            if (oldest === undefined) break;
-            IDEMPOTENT_ACKS.delete(oldest);
+        sweepIdempotentAcks();
+        for (const [id, rec] of IDEMPOTENT_ACKS) {
+            if (IDEMPOTENT_ACKS.size < IDEMPOTENT_ACK_MAX) break;
+            if (!rec.pending) IDEMPOTENT_ACKS.delete(id);
         }
     }
-    // 删除再插入：让 Map 的插入顺序 = 最近一次使用（LRU-ish，与 RATE_BUCKETS 同口径）
-    IDEMPOTENT_ACKS.delete(requestId);
-    IDEMPOTENT_ACKS.set(requestId, { payload, at: now });
+    if (IDEMPOTENT_ACKS.size >= IDEMPOTENT_ACK_MAX) return false;
+    IDEMPOTENT_ACKS.set(key, record);
     ensureIdempotentSweeper();
+    return true;
 }
 
 /**
@@ -1131,28 +1134,50 @@ export function parseControlArgs(args) {
 export function idempotentHandler(socket, event, handler) {
     return (...args) => {
         const { agentName, requestId, ack, meta } = parseControlArgs(args);
-        // ── 向后兼容：没有 meta ⇒ 老逻辑（这一步就是"哪一行判断没有 meta 就走老路"）
-        if (!requestId) { handler(agentName, ack, null); return; }
-
-        const hit = IDEMPOTENT_ACKS.get(requestId);
-        if (hit && Date.now() - hit.at <= IDEMPOTENT_ACK_TTL_MS) {
-            // 命中：**回放**，不执行副作用。异步回放，保持与正常 ack 相同的时序（不在 emit 栈里重入）
-            console.log(`[mindserver] ${event} 命中幂等键 ${requestId}：回放上次回执，不再执行`);
-            setTimeout(() => { try { ack(hit.payload); } catch { /* 客户端已断开 */ } }, 0);
+        const reply = (payload) => {
+            try { ack(payload); } catch { /* 客户端已断开 */ }
+        };
+        if (socketRole(socket) !== ROLE_PANEL) {
+            requirePanelRole(socket, event);
+            reply({ ok: false, code: CONTROL_CODE.PANEL_ONLY, message: '只有面板能执行控制操作' });
             return;
         }
-        if (hit) IDEMPOTENT_ACKS.delete(requestId);   // 过期项：当未命中处理
-
+        if (requestId && requestId.length > 128) {
+            reply({ ok: false, code: CONTROL_CODE.BAD_REQUEST, message: 'requestId 不能超过 128 字符' });
+            return;
+        }
+        const subject = tokenFromSocket(socket) || socket.id || 'panel';
+        const key = requestId ? `${createHash('sha256').update(subject).digest('hex')}:${requestId}` : null;
+        const fingerprint = JSON.stringify([event, typeof agentName === 'string' ? agentName : null]);
+        const hit = key ? IDEMPOTENT_ACKS.get(key) : null;
+        if (hit && (hit.pending || Date.now() - hit.at <= IDEMPOTENT_ACK_TTL_MS)) {
+            if (hit.fingerprint !== fingerprint) {
+                reply({ ok: false, code: CONTROL_CODE.BAD_REQUEST, message: '这个 requestId 已用于其他操作或目标' });
+            } else if (!hit.pending) {
+                reply(hit.payload);
+            } else if (hit.waiters.length < 64) {
+                hit.waiters.push(reply);
+            } else {
+                reply({ ok: false, code: CONTROL_CODE.RATE_LIMITED, message: '相同请求的等待者过多' });
+            }
+            return;
+        }
+        if (hit) IDEMPOTENT_ACKS.delete(key);
+        const record = { requestId, fingerprint, pending: true, payload: null, at: Date.now(), waiters: [reply] };
+        if (key && !rememberIdempotentAck(key, record)) {
+            reply({ ok: false, code: CONTROL_CODE.RATE_LIMITED, message: '进行中的控制请求过多，请稍后重试' });
+            return;
+        }
         let replied = false;
         const ackOnce = (payload) => {
             if (replied) return;                       // 一次执行只允许一条回执
             replied = true;
-            let out = payload;
-            if (payload && typeof payload === 'object') out = { ...payload, requestId };
-            if (cacheableControlAck(payload)) rememberIdempotentAck(requestId, out);
-            try { ack(out); } catch (e) {
-                console.warn(`[mindserver] ${event} 回执失败（客户端可能已断开）：${e?.message ?? e}`);
-            }
+            const out = requestId && payload && typeof payload === 'object' ? { ...payload, requestId } : payload;
+            record.pending = false;
+            record.payload = out;
+            record.at = Date.now();
+            if (key && !cacheableControlAck(payload)) IDEMPOTENT_ACKS.delete(key);
+            for (const waiter of record.waiters.splice(0)) waiter(out);
         };
         try {
             const r = handler(agentName, ackOnce, meta);

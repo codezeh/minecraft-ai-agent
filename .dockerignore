@@ -81,6 +81,7 @@ tools
 #   `patch-package && node tools/verify_patches.mjs`（R5-007 的补丁复验）。
 #   这一条放行它一个自包含脚本（只依赖 fs/url/path），否则 npm ci 阶段必挂。
 !tools/verify_patches.mjs
+!tools/mindserver_endpoint.mjs
 coverage
 dist
 web

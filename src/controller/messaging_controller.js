@@ -28,8 +28,14 @@
 export function registerMessagingController(socket, deps) {
     const {
         CONTROL_CODE, ackFn, botOutputBuffers, deliverSendMessage, io, isAgentIdentity, knownAgent,
-        pushBotOutput, takeToken,
+        pushBotOutput, takeToken, agentNameOfSocket,
     } = deps;
+
+    const currentSource = (claimedName) => {
+        if (!isAgentIdentity(socket)) return null;
+        const name = typeof agentNameOfSocket === 'function' ? agentNameOfSocket(socket) : null;
+        return name && name === claimedName && knownAgent(name) ? name : null;
+    };
 
     // ⚠️ 以下整段从 mindserver.js 的 `io.on('connection')` 内**原样搬来**（连缩进都没动）。
     //    外层这个裸块就是为了保住原缩进 ⇒ 与拆分前逐字节可比。
@@ -45,14 +51,14 @@ export function registerMessagingController(socket, deps) {
             // 任何持 token 的面板客户端都能伪造"某个 bot 说了某句话"，把排障日志污染成假象。
             // 只有 **agent 自己的连接** 有权发这两类事件：agent 走 `auth:{token}`（见 mindserver_proxy），
             // 面板走 HttpOnly cookie（web/src/api/socket.ts 不带 auth payload）⇒ 两者可区分。
-            if (!isAgentIdentity(socket)) {
+            if (!currentSource(agentName)) {
                 console.warn(`[mindserver] 丢弃伪造的 bot-output：连接未以 agent 身份（auth.token）互联，声称 agent=${JSON.stringify(agentName)}`);
                 return;
             }
             // 落一份进环形缓冲：面板后接上时用 get-output?since= 补历史，不看漏已经刷过去的行。
             // 只给已注册的 agent 建缓冲 —— 否则任意 agentName 都能新增一个键，缓冲"有界"就形同虚设。
-            const bufName = knownAgent(agentName);
-            if (bufName) pushBotOutput(bufName, message);
+            const bufName = currentSource(agentName);
+            pushBotOutput(bufName, message);
             io.emit('bot-output', agentName, message);
         });
 
@@ -76,7 +82,7 @@ export function registerMessagingController(socket, deps) {
         socket.on('agent-event', (agentName, e) => {
             // ★ F-WEB-101：同 bot-output —— 只有 agent 自己的连接能发结构化事件，
             // 否则面板客户端可以伪造"挖矿失败/离线/单子卡住"这类诊断事件，误导排障。
-            if (!isAgentIdentity(socket)) {
+            if (!currentSource(agentName)) {
                 console.warn(`[mindserver] 丢弃伪造的 agent-event：连接未以 agent 身份互联，声称 agent=${JSON.stringify(agentName)}`);
                 return;
             }

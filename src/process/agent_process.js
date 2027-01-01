@@ -168,28 +168,47 @@ export class AgentProcess {
         const childStream = (() => {
             try { return agentLogPath ? createWriteStream(agentLogPath, { flags: 'a' }) : null; } catch { return null; }
         })();
+        let logWritable = !!childStream;
+        let logFinished = false;
+        const closeLog = () => {
+            if (logFinished) return;
+            logFinished = true;
+            logWritable = false;
+            try { childStream?.end(); } catch { /* 日志释放失败不影响进程收尾 */ }
+        };
+        childStream?.on('error', (error) => {
+            logWritable = false;
+            console.warn(`[agent:${this.name}] 日志写入失败，已停用文件输出：${error?.code ?? error?.message ?? error}`);
+            try { childStream.destroy(); } catch { /* 已关闭 */ }
+        });
         const relay = (stream, sink) => {
             if (!stream) return;
             stream.setEncoding('utf8');
             stream.on('data', (chunk) => {
                 try { sink.write(chunk); } catch { /* 父流已关不致命 */ }
-                try { childStream?.write(chunk); } catch { /* 磁盘满不致命 */ }
+                if (logWritable) {
+                    try { childStream.write(chunk); } catch { logWritable = false; closeLog(); }
+                }
             });
         };
 
-        const agentProcess = this._spawn(process.execPath, args, {
-            stdio: ['ignore', 'pipe', 'pipe'],
-            // ★ F-EXEC-102（2026-11-06）：把自己的 pid 告诉子进程，子进程据此做**孤儿自杀**。
-            // 为什么需要：agent 用 stdio:'inherit' 起，**没有 IPC**（拿不到 'disconnect'），
-            // 而 Windows 上父进程死掉后 process.ppid 不会变成 1 ⇒ 只能靠"定期问 pid 还活着吗"。
-            env: {
-                ...process.env,
-                MINDSERVER_PID: String(process.pid),
-                // 有独立凭据就用它：同一台机器上跑多只 bot 时，各自的凭据互不相同，
-                // 服务端据此拒绝"拿别人的凭据占别人的名字"。
-                ...(this.agentToken ? { MINDSERVER_TOKEN: this.agentToken } : {}),
-            },
-        });
+        let agentProcess;
+        try {
+            agentProcess = this._spawn(process.execPath, args, {
+                stdio: ['ignore', 'pipe', 'pipe'],
+                // 子进程监测父进程，防止父进程退出后继续领单。
+                env: {
+                    ...process.env,
+                    MINDSERVER_PID: String(process.pid),
+                    ...(this.agentToken ? { MINDSERVER_TOKEN: this.agentToken } : {}),
+                },
+            });
+        } catch (error) {
+            this.running = false;
+            closeLog();
+            throw error;
+        }
+        agentProcess.once('close', closeLog);
         relay(agentProcess.stdout, process.stdout);
         relay(agentProcess.stderr, process.stderr);
 
