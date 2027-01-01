@@ -19,7 +19,7 @@
  *
  * 退出码：0 = 干净或 SKIP（默认模式下即使有告警也返回 0）；--strict 时按高/严重告警返回 1。
  */
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,6 +30,7 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 const argv = process.argv.slice(2);
 const forWeb = argv.includes('--web');
 const strict = argv.includes('--strict');
+const required = argv.includes('--require-online');
 // ★ 默认 registry 是 npmmirror，它**没有实现** audit 接口 ⇒ 这里必须能指定官方源，
 //   否则这个脚本在默认配置下永远只能 SKIP（那等于没有这个工具）。
 //   两种写法都认：`--registry <url>` 与 `--registry=<url>`（后者是单 token，别只按下标取）。
@@ -41,21 +42,25 @@ const cwd = forWeb ? path.join(REPO_ROOT, '..', 'web') : REPO_ROOT;
 
 if (!existsSync(path.join(cwd, 'package.json'))) {
     console.log(`SKIP 找不到 package.json：${cwd}`);
-    process.exit(0);
+    process.exit(required ? 2 : 0);
 }
 
 let raw = null;
 try {
-    // ★ Windows 上 `npm` 是 .cmd 包装脚本：execFileSync('npm.cmd') 在部分环境直接 EINVAL，
-    //   所以这里用**固定命令字符串**走 shell（registry 只接受本脚本内联的白名单值，见下）。
-    // registry 值只允许 http(s) URL，避免把任意字符串拼进命令。
-    const regArg = /^https?:\/\/[^\s"'&|<>]+$/.test(registry) ? ` --registry=${registry}` : '';
-    if (registry && !regArg) {
+    const registryValid = /^https?:\/\/[^\s"'&|<>]+$/.test(registry);
+    if (registry && !registryValid) {
         console.log(`SKIP --registry 只接受 http(s) URL，收到：${registry}`);
-        process.exit(0);
+        process.exit(required ? 2 : 0);
     }
-    raw = execSync(`npm audit --json${regArg}`, {
-        cwd, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
+    const nodeDirectory = path.dirname(process.execPath);
+    const npmCli = [
+        process.env.npm_execpath,
+        path.join(nodeDirectory, 'node_modules/npm/bin/npm-cli.js'),
+        path.resolve(nodeDirectory, '../lib/node_modules/npm/bin/npm-cli.js'),
+    ].find(file => file && existsSync(file) && path.basename(file) === 'npm-cli.js');
+    if (!npmCli) throw new Error('npm CLI was not found beside Node.js');
+    raw = execFileSync(process.execPath, [npmCli, 'audit', '--json', ...(registry ? [`--registry=${registry}`] : [])], {
+        cwd, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, timeout: 120000, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
     });
 } catch (e) {
     // npm audit 在"有漏洞"时退出码就是非零，stdout 仍是合法 JSON —— 先尝试解析
@@ -64,7 +69,7 @@ try {
         const why = String(e?.code || e?.message || e);
         console.log(`SKIP npm audit 没能返回 JSON（多半是离线/registry 不可达）：${why}`);
         console.log('      —— 这不是"依赖干净"，只是本次没查成。联网后再跑一次。');
-        process.exit(0);
+        process.exit(required ? 2 : 0);
     }
 }
 
@@ -73,7 +78,7 @@ try { parsed = JSON.parse(raw); } catch { /* 交给下面的 SKIP */ }
 if (!parsed) {
     console.log('SKIP npm audit 输出不是 JSON（registry 不可达或被代理改写）。');
     console.log('      —— 这不代表依赖干净。');
-    process.exit(0);
+    process.exit(required ? 2 : 0);
 }
 
 // ★ 本项目实测的关键事实（2026-11-06）：默认 registry 是 **npmmirror**，
@@ -87,13 +92,13 @@ if (parsed?.message && /NOT_IMPLEMENTED|audit endpoint returned an error|404/i.t
     console.log('      → 要用官方源查一次：');
     console.log('        npm audit --json --registry=https://registry.npmjs.org');
     console.log('      （报告里的 25 条后端告警就是这样在只读临时目录里查到的）');
-    process.exit(0);
+    process.exit(required ? 2 : 0);
 }
 
 const v = parsed?.metadata?.vulnerabilities ?? null;
 if (!v) {
     console.log('SKIP 输出里没有 metadata.vulnerabilities（npm 版本较旧？）');
-    process.exit(0);
+    process.exit(required ? 2 : 0);
 }
 
 const order = ['critical', 'high', 'moderate', 'low', 'info'];
