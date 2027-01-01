@@ -584,8 +584,8 @@ export function countOpenJobs(db) {
  *
  * @returns {object|null} 收敛后的单；没达标返回 null
  */
-function convergeIfSatisfied(db, id, now, reason = 'satisfied') {
-    const job = getJob(db, id);
+function convergeIfSatisfied(db, id, now, reason = 'satisfied', snapshot = null) {
+    const job = snapshot ?? getJob(db, id);
     if (!job) return null;
     const want = Number(job.progress?.want ?? job.want ?? 0);
 
@@ -699,37 +699,36 @@ export function claimFor(db, bot, opts = {}) {
     //   第 1 张就结束）。`MAX_SCAN` 只是防御病态积压（10 万张单不该让一次 claim 卡住），
     //   不是调度窗口 —— 它比原来的 16 大三个数量级，不会重新引入饿死。
     const MAX_SCAN = 5000;
-    const cands = boardDao.selectClaimCandidates(db, bot, now, MAX_SCAN);
-
-    for (const c of cands) {
-        // ★ 先看"是不是已经跑够了"：跑够的直接收敛成 done，**不派发**（t20 修的就是这里）
-        const converged = convergeIfSatisfied(db, c.id, now, 'claim-sweep');
-        if (converged) continue;
-
-        // ★ B3 资格过滤（06 §9.4）：角色/物品不满足 → 跳过这张，继续看下一张。
-        //   注意顺序：**在原子 UPDATE 之前**过滤，抢不到的不该白占 leases。
-        const candJob = getJob(db, c.id);
-        if (!candJob) continue;
-        if (!meetsRequires(candJob, who)) continue;
-        // ★ dependsOn：前置没 done → 这张还不能领（06 §9.1 按工序拆单）
-        if (!dependsSatisfied(db, candJob)) continue;
-        // ★★★ 第15条（R1 收尾）：**每次领单 = 新的一次尝试**，在这里打一个只增的序号。
-        //
-        //   为什么需要它：`attempts` 不足以区分"**同一次尝试被重复 finish**"和"**下一次尝试**"
-        //   —— 因为 `attempts` 只在 finish 计数的**那一刻**才 +1，两次 finish 之间它是不动的。
-        //   而产出账必须分清这两件事：重复 finish 不许多记账，换了一次尝试必须累加。
-        //   领单是**唯一**能开始新尝试的入口，所以序号打在这里。（老 row 没有 `attemptSeq`
-        //   → `settleCraftLedger` 按"不同尝试"处理，即**只会少记、不会虚记**。）
-        const cpForClaim = j({
-            ...(candJob.checkpoint && typeof candJob.checkpoint === 'object' ? candJob.checkpoint : {}),
-            attemptSeq: (Number(candJob.checkpoint?.attemptSeq) || 0) + 1,
-        });
-        // 原子抢：**这一条**就是全部关键。changes===1 → 我抢到了；0 → 别人先抢走了，试下一个
-        const r = boardDao.claimJobRow(db, {
-            bot, leaseUntil: now + leaseMs, checkpoint: cpForClaim, now, id: c.id,
-        });
-        if (r.changes === 1) return getJob(db, c.id);
-        // 没抢到（被别人抢先/状态已变）→ 继续试下一个候选
+    const ids = boardDao.selectClaimCandidates(db, bot, now, MAX_SCAN).map(row => row.id);
+    const dependencyStates = new Map();
+    // Read bounded groups so a runnable first task does not deserialize the entire queue.
+    for (let offset = 0; offset < ids.length; offset += 64) {
+        const batchIds = ids.slice(offset, offset + 64);
+        const rows = new Map(boardDao.selectJobsByIds(db, batchIds).map(row => [row.id, rowToJob(row)]));
+        const candidates = batchIds.map(id => rows.get(id)).filter(Boolean);
+        const missingDependencies = [...new Set(candidates.flatMap(job => Array.isArray(job.dependsOn) ? job.dependsOn : []))]
+            .filter(id => !dependencyStates.has(id));
+        for (let index = 0; index < missingDependencies.length; index += 400) {
+            const group = missingDependencies.slice(index, index + 400);
+            for (const id of group) dependencyStates.set(id, null);
+            for (const row of boardDao.selectJobIdStates(db, group)) dependencyStates.set(row.id, row.state);
+        }
+        for (const candJob of candidates) {
+            const converged = convergeIfSatisfied(db, candJob.id, now, 'claim-sweep', candJob);
+            if (converged) { dependencyStates.set(candJob.id, converged.state); continue; }
+            if (!meetsRequires(candJob, who)) continue;
+            const dependencies = Array.isArray(candJob.dependsOn) ? candJob.dependsOn : [];
+            if (!dependencies.every(id => dependencyStates.get(id) === JOB_STATE.DONE)) continue;
+            // 尝试序号只随成功认领前进，防止上一次执行的迟到心跳写入新租约。
+            const checkpoint = j({
+                ...(candJob.checkpoint && typeof candJob.checkpoint === 'object' ? candJob.checkpoint : {}),
+                attemptSeq: (Number(candJob.checkpoint?.attemptSeq) || 0) + 1,
+            });
+            const result = boardDao.claimJobRow(db, {
+                bot, leaseUntil: now + leaseMs, checkpoint, now, id: candJob.id,
+            });
+            if (result.changes === 1) return getJob(db, candJob.id);
+        }
     }
     return null;
 }

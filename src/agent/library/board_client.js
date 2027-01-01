@@ -110,6 +110,7 @@ export class BoardClient {
         /** 本地镜像：服务端最近一次告诉我们的事（读缓存，不是第二份真相）。 */
         this._jobs = [];
         this._byId = new Map();
+        this._terminalIds = new Set();
         this.terminalCacheMax = Math.max(0, Math.floor(Number(deps.terminalCacheMax) >= 0 ? Number(deps.terminalCacheMax) : 200));
         /**
          * ★ BOARD-003：本客户端**当前尝试**的序号（jobId → attemptSeq）。
@@ -353,12 +354,15 @@ export class BoardClient {
         if (!job?.id) return;
         this._byId.delete(job.id);
         this._byId.set(job.id, job);
-        const terminal = [...this._byId.values()].filter(row => ['done', 'failed', 'cancelled'].includes(row.state));
-        for (const row of terminal.slice(0, Math.max(0, terminal.length - this.terminalCacheMax))) {
-            this._byId.delete(row.id);
-            this._attempts.delete(String(row.id));
-            this._stoppedJobs.delete(String(row.id));
-            this._dirty.delete(row.id);
+        this._terminalIds.delete(job.id);
+        if (['done', 'failed', 'cancelled'].includes(job.state)) this._terminalIds.add(job.id);
+        while (this._terminalIds.size > this.terminalCacheMax) {
+            const oldest = this._terminalIds.values().next().value;
+            this._terminalIds.delete(oldest);
+            this._byId.delete(oldest);
+            this._attempts.delete(String(oldest));
+            this._stoppedJobs.delete(String(oldest));
+            this._dirty.delete(oldest);
         }
     }
 

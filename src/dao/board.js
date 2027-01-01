@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state, priority, createdAt);
 CREATE INDEX IF NOT EXISTS idx_jobs_lease ON jobs(lease_until);
+CREATE INDEX IF NOT EXISTS idx_jobs_parent ON jobs(parentId, state) WHERE parentId IS NOT NULL;
 
 -- 预约表（06 §9.2）。B1 建表未填，B3 起真正使用：
 --   id    = 持有它的任务单 id
@@ -416,6 +417,10 @@ export function selectJobIdStates(db, ids) {
     return db.prepare(
         `SELECT id, state FROM jobs WHERE id IN (${ids.map(() => '?').join(',')})`,
     ).all(...ids);
+}
+
+export function selectJobsByIds(db, ids) {
+    return db.prepare(`SELECT * FROM jobs WHERE id IN (${ids.map(() => '?').join(',')})`).all(...ids);
 }
 
 /** ready 且有 `dependsOn` 的单 id（新单优先；`sweepDeadDepJobs` 兜底扫描）。 */
