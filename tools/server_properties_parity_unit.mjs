@@ -67,6 +67,23 @@ try {
         assert.equal(serverPropertiesCandidates({ root })[0], expected);
         assert.equal(authority.serverPropertiesPath(), expected);
     });
+    test('an explicit missing file cannot fall back to another server configuration', () => {
+        delete process.env.MINDCRAFT_DATA_ROOT;
+        const missing = join(root, 'missing.properties');
+        process.env.MC_SERVER_PROPERTIES = missing;
+        assert.equal(authority.serverPropertiesPath(), missing);
+        assert.equal(defaultRconConfig({ root }), null);
+        assert.equal(authority.readServerOnlineMode().onlineMode, null);
+        delete process.env.MC_SERVER_PROPERTIES;
+    });
+    test('identity probing never treats a test server as the main server', () => {
+        const data = join(root, 'test-only');
+        process.env.MINDCRAFT_DATA_ROOT = data;
+        mkdirSync(join(data, 'server-test'), { recursive: true });
+        writeFileSync(join(data, 'server-test/server.properties'), 'online-mode=true\n');
+        assert.equal(authority.serverPropertiesPath(), join(data, 'server/server.properties'));
+        assert.equal(authority.readServerOnlineMode().onlineMode, null);
+    });
 } finally {
     for (const key of variables) {
         if (saved[key] === undefined) delete process.env[key];

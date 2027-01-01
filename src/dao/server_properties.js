@@ -39,24 +39,30 @@ export function parseProperties(text) {
     return values;
 }
 
-export function serverPropertiesCandidates({ root = PROJECT_ROOT, env = process.env } = {}) {
+export function serverPropertiesCandidates({ root = PROJECT_ROOT, env = process.env, includeTest = true } = {}) {
     const candidates = [];
     for (const key of ['MC_SERVER_PROPERTIES', 'MC_SERVER_PROPS']) {
-        if (String(env[key] ?? '').trim()) candidates.push(path.resolve(env[key].trim()));
+        if (String(env[key] ?? '').trim()) return [path.resolve(env[key].trim())];
     }
     if (String(env.MC_SERVER_DIR ?? '').trim()) {
         const dir = path.resolve(env.MC_SERVER_DIR.trim());
-        candidates.push(path.join(dir, 'server.properties'), path.join(dir, 'config/server.properties'));
+        return [path.join(dir, 'server.properties'), path.join(dir, 'config/server.properties')];
     }
     const data = env.MINDCRAFT_DATA_ROOT ? path.resolve(root, env.MINDCRAFT_DATA_ROOT) : path.join(root, 'data');
-    for (const dir of [path.join(data, 'server'), path.join(data, 'server-test'), path.join(root, 'server'), path.join(root, 'server-test')]) {
+    const directories = [path.join(data, 'server')];
+    if (includeTest) directories.push(path.join(data, 'server-test'));
+    if (!env.MINDCRAFT_DATA_ROOT) {
+        directories.push(path.join(root, 'server'));
+        if (includeTest) directories.push(path.join(root, 'server-test'));
+    }
+    for (const dir of directories) {
         candidates.push(path.join(dir, 'server.properties'), path.join(dir, 'config/server.properties'));
     }
     return [...new Set(candidates)];
 }
 
 export function serverPropertiesPath(opts = {}) {
-    const candidates = serverPropertiesCandidates(opts);
+    const candidates = serverPropertiesCandidates({ ...opts, includeTest: false });
     return candidates.find(file => existsSync(file)) ?? candidates[0];
 }
 
