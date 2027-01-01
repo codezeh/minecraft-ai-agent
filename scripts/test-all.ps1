@@ -10,7 +10,7 @@
     任一步失败会立即停止，后续步骤不再执行，并返回该步的非零退出码。
 
 .PARAMETER DryRun
-    只打印 6 个步骤及将要执行的命令，不运行 node/npm 测试。
+    只打印各步骤及将要执行的命令，不运行 node/npm 测试。
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-all.ps1 -DryRun
@@ -201,6 +201,13 @@ if ($problems.Count -gt 0) {
 Write-Host '环境预检通过。' -ForegroundColor Green
 
 $steps = @(
+    [pscustomobject]@{
+        Title = '根仓 review-regression'
+        WorkingDirectory = $RepoRoot
+        DisplayExecutable = 'node'
+        Executable = $nodeCommand.Source
+        Arguments = @('scripts/tests/review-regression.mjs')
+    },
     [pscustomobject]@{
         Title = '根仓 ops-regression'
         WorkingDirectory = $RepoRoot

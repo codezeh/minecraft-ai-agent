@@ -73,7 +73,6 @@ $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 #   换机必挂，而且从不校验版本。现在 Node 由 scripts/lib/node_toolchain.ps1 解析
 #   （MC_NODE_EXE → PATH → .tools\node*\node.exe），并在环境检查段真的执行 node --version
 #   要求 major >= 22。下方 $node 是**解析结果**，不再是常量。
-$panel = 'http://localhost:8091/console'
 $logDir = Join-Path $root 'data/logs'
 if (-not (Test-Path $logDir)) {
     # ★ t20：EAP=Stop 之后这里会真的抛 —— 日志目录建不出来就别假装能启动（"日志全部重定向到
@@ -270,6 +269,9 @@ if (-not $nodeState.Ok) {
     exit 1
 }
 $node = $nodeState.Path
+. (Join-Path $PSScriptRoot 'lib/mindserver_config.ps1')
+$panelPort = Get-MindserverPort -Root $root -Node $node
+$panel = "http://localhost:${panelPort}/console"
 # 启动前打一行"用的哪个 node／什么版本／从哪来"—— 换机排障第一现场就是它（第 5 项要求）。
 Write-Ok ('node：' + $nodeState.Path + '   版本=' + $nodeState.Version + '   来源=' + $nodeState.Source)
 if (-not (Test-Path (Join-Path $root 'data\server\server.jar'))) {
@@ -460,18 +462,18 @@ Write-Step '2/4' 'mindserver + bot'
 #   8080 被别的服务占时，浏览器打开的是别人的页面，而脚本说"已启动完成"。
 #   现在：探一次 GET /console，只认本项目 mindserver 的应答
 #   （无 token 时它回 401 + "unauthorized: 需要握手 token…"；闸门放开时回 Vue 外壳）。
-$panelListening = Test-Port 8091
+$panelListening = Test-Port $panelPort
 $panelState = 'free'
 if ($panelListening) {
-    $probe = Get-PanelProbe -Port 8091
-    $panelState = Resolve-PanelPortState -Listening $true -Probe $probe -Port 8091
+    $probe = Get-PanelProbe -Port $panelPort
+    $panelState = Resolve-PanelPortState -Listening $true -Probe $probe -Port $panelPort
 }
 if ($panelState -eq 'ours') {
-    Write-Ok '本项目 mindserver 已在运行（8091 应答本项目握手门），跳过'
+    Write-Ok ("本项目 mindserver 已在运行（${panelPort} 应答本项目握手门），跳过")
 } elseif ($panelState -eq 'foreign') {
-    Write-Bad '[错误] 8091 已被**别的东西**占用：端口在监听，但应答的不是本项目面板。'
+    Write-Bad ("[错误] ${panelPort} 已被其他服务占用，应答的不是本项目面板。")
     Write-Bad ("        探测结果：HTTP {0} {1}" -f $probe.Status, $(if ($probe.Ok) { '' } else { '（' + $probe.Error + '）' }))
-    Write-Bad '        继续下去会在一个陌生页面上说"已启动完成"。请先让出 8091 再重跑。'
+    Write-Bad ("        请先让出 ${panelPort} 再重跑。")
     exit 1
 } else {
     # ★ F-REG-004（2026-11-06）：**启动前预检 mindcraft\node_modules**。
@@ -524,7 +526,7 @@ if ($panelState -eq 'ours') {
     if ($dryRun) {
         Write-Ok '[DRYRUN] 本应启动（已短路，不会 spawn）'
         Write-DryRun ('Start-Process -FilePath "' + $node + '" -ArgumentList "main.js" -WorkingDirectory "' + $mcDir + '" -RedirectStandardOutput "' + $mcOut + '" -WindowStyle Hidden')
-        Write-DryRun ('端口：8091（面板 /console）')
+        Write-DryRun ("端口：${panelPort}（面板 /console）")
     } else {
     Write-Ok '正在启动'
     Start-Process -FilePath $node -ArgumentList 'main.js' `
@@ -532,7 +534,7 @@ if ($panelState -eq 'ours') {
         -RedirectStandardOutput $mcOut `
         -RedirectStandardError (Join-Path $logDir 'mindcraft-console.err.log') `
         -WindowStyle Hidden | Out-Null
-    if (-not (Wait-Port 8091 90 'mindserver')) { exit 1 }
+    if (-not (Wait-Port $panelPort 90 'mindserver')) { exit 1 }
     }
 }
 

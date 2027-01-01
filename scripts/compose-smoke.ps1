@@ -135,7 +135,12 @@ if ($SmokeId -notmatch '^[a-z0-9][a-z0-9-]{0,31}$') {
 $SmokeRoot  = Join-Path (Join-Path $MindDir 'tmp') ('smoke-' + $SmokeId)
 $WorldDir   = Join-Path $SmokeRoot 'world'                  # 覆盖文件： ./tmp/smoke-<id>/world:/app/world
 $BotsDir    = Join-Path $SmokeRoot 'bots'                   # 覆盖文件： ./tmp/smoke-<id>/bots:/app/bots
-$ConsolePort = 8091                                        # compose 里写死 127.0.0.1:8090:8090（8080 常被别的 dev server 占）
+$ConsolePort = 8091
+if ($env:MINDSERVER_PORT) {
+    if (-not [int]::TryParse($env:MINDSERVER_PORT, [ref]$ConsolePort) -or $ConsolePort -lt 1 -or $ConsolePort -gt 65535) {
+        throw 'MINDSERVER_PORT must be an integer between 1 and 65535.'
+    }
+}
 
 # ──────────────────────────────────────────────────────────────
 # 输出 / 退出
@@ -539,7 +544,7 @@ Write-Host ('  生产目录    : ' + $ProdWorldDir + ' 与 ' + $ProdBotsDir + '�
 Write-Host ('  project     : ' + $ProjectName + '（独立 project；结束时只 down 它自己）')
 Write-Host ('  docker      : ' + $DockerExe)
 Write-Host ('  探测命令    : ' + $ProbeExe)
-Write-Host ('  宿主端口    : 127.0.0.1:' + $ConsolePort + '（compose 里固定映射，不能改）')
+Write-Host ('  宿主端口    : 127.0.0.1:' + $ConsolePort + '（与 compose 的 MINDSERVER_PORT 一致）')
 
 # ──────────────────────────────────────────────────────────────
 # [1/8] 前置检查 —— 任何一条不满足都是 SKIP（未验证），不是 FAIL
@@ -736,7 +741,7 @@ if ($dockerCmd[0] -eq 'wsl') {
     # SMOKE_ID 与 MINDSERVER_TOKEN 走完全相同的三道墙（wsl.exe 只转发 WSLENV 点名的变量）。
     # 漏了它 ⇒ 覆盖文件里的 ${SMOKE_ID:?…} 立刻报错 —— 好在这种失败是"起不来"，
     # 不是"起来了但挂生产"（后者才是不可接受的失败）。
-    foreach ($name in @('MINDSERVER_TOKEN', 'SMOKE_ID')) {
+    foreach ($name in @('MINDSERVER_TOKEN', 'SMOKE_ID', 'MINDSERVER_PORT')) {
         $alreadyNamed = @($wslEnvParts | Where-Object { ($_ -split '/')[0] -eq $name })
         if ($alreadyNamed.Count -eq 0) { $wslEnvParts += ($name + '/u') }
     }

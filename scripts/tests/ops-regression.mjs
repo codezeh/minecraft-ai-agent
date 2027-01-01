@@ -872,6 +872,12 @@ ConvertTo-Json -InputObject $out -Depth 8 -Compress
       fs.copyFileSync(path.join(ROOT, 'scripts/lib', f), path.join(tplLib, f))
     }
     fs.copyFileSync(path.join(ROOT, 'scripts/start-panel.ps1'), path.join(tplScripts, 'start-panel.ps1'))
+    for (const rel of ['settings.js', 'src/utils/mindserver_endpoint.js', 'tools/mindserver_endpoint.mjs']) {
+      const target = path.join(tpl, 'mindcraft', rel)
+      fs.mkdirSync(path.dirname(target), { recursive: true })
+      fs.copyFileSync(path.join(ROOT, 'mindcraft', rel), target)
+    }
+    fs.writeFileSync(path.join(tpl, 'mindcraft/package.json'), '{"type":"module"}')
     // 门禁之前的两个前置检查：java 与 server.jar 只要"存在"就能过（-DryRun 不执行它们）
     fs.mkdirSync(path.join(tpl, '.tools', 'jdk-fake', 'bin'), { recursive: true })
     fs.writeFileSync(path.join(tpl, '.tools', 'jdk-fake', 'bin', 'java.exe'), '')
@@ -894,6 +900,7 @@ ConvertTo-Json -InputObject $out -Depth 8 -Compress
 
     const rb = runPanel([])
     const outB = strip(rb.stdout) + strip(rb.stderr)
+    if (!outB.includes('[0/4]')) console.error(outB)
     // ★ r12（2026-11-16，用户决策）：契约**反向** —— RCON 未验证时不再拦人。
     //   这个模板刻意不放 deny-rcon 脚本 ⇒ VerifyExitCode=-1 ⇒ 判据必然 block；
     //   旧契约是"在门禁处 exit 1、且不能到 [0/4]"，新契约是"打印警告、继续到 [0/4]"。

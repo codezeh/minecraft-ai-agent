@@ -1,5 +1,6 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
+import { mindserverUrl } from '../mindcraft/src/utils/mindserver_endpoint.js'
 
 // dev: 跑在 5173，socket.io 与贴图代理都转发到 mindserver(8080)
 // prod: 产物 base=/console/，由 mindserver 静态托管
@@ -28,12 +29,12 @@ export default defineConfig(({ command }) => ({
     proxy: {
       // 必须写 127.0.0.1 而不是 localhost：mindserver 只绑 IPv4，
       // 而 Node 18+ 的 localhost 会优先解析成 ::1，导致 ECONNREFUSED（踩过）。
-      '/socket.io': { target: 'http://127.0.0.1:8080', ws: true, changeOrigin: true },
-      '/assets': { target: 'http://127.0.0.1:8080', changeOrigin: true },
+      '/socket.io': { target: mindserverUrl(), ws: true, changeOrigin: true },
+      '/assets': { target: mindserverUrl(), changeOrigin: true },
       // 凭据保管库（/api/vault/*）等控制面 HTTP 接口：也是 mindserver 提供（8080）。
       // 缺这条时 `npm run dev`(5173) 下凭据页会直接 404/CORS，prod 不受影响（同源 /console/）。
       // 同样必须 127.0.0.1，理由见上。
-      '/api': { target: 'http://127.0.0.1:8080', changeOrigin: true },
+      '/api': { target: mindserverUrl(), changeOrigin: true },
     },
   },
   build: {

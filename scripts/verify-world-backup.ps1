@@ -647,7 +647,7 @@ try {
                 if ([string]$d.absolute -eq [string]$nowAbs) {
                     Ok "维度 $name 记录的绝对路径与当前布局一致" $d.absolute
                 } else {
-                    Bad "维度 $name 记录的绝对路径与当前布局一致" ("manifest=$($d.absolute) 当前布局=$nowAbs —— 布局已变或这份备份来自别处；按它恢复会落到错误位置")
+                    Warn "维度 $name 的来源路径与当前机器不同" ("manifest=$($d.absolute) 当前布局=$nowAbs，恢复目标由当前布局决定")
                 }
             } else {
                 Bad "维度 $name 是已知的维度名" "manifest 里有布局表不认识的维度 '$name'（只应该有 world/world_nether/world_the_end）"
@@ -707,9 +707,10 @@ if ($script:fail -eq 0) {
     Write-Host ''
     Write-Host '恢复步骤（**确认服务器已停**再执行，本脚本不代做）：'
     Write-Host '  1) 关服（scripts\stop-panel.ps1）并确认 java 进程已退出'
-    Write-Host '  2) 把现有 server\world* 改名留底（例如 world.bak-<时间戳>）'
-    Write-Host '  3) 解压备份里的 world*.zip 到 server\'
-    Write-Host '  4) 解压 bots.zip 到 mindcraft\，任务板只还原 board.sqlite + board.sqlite-wal（**丢掉 -shm**，SQLite 会重建）'
+    $restoreServer = Get-RepoPath 'server' -Root $root
+    Write-Host ("  2) 将 $restoreServer 下的现有 world* 目录改名留底")
+    Write-Host ("  3) 解压备份里的 world*.zip 到 $restoreServer")
+    Write-Host '  4) 解压 bots.zip 到 mindcraft\，任务板使用包内 SQLite 快照，勿混入恢复前的旧 -wal 或 -shm 文件'
     Write-Host '  5) 启动并检查日志里没有 chunk/level 相关报错'
     exit 0
 } else {

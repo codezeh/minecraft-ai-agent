@@ -29,8 +29,10 @@ import { readFileSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { decideAfterStop, decideAfterExitWait, STOP_EXIT } from './stop-policy.mjs';
+import { mindserverUrl, resolveMindserverPort } from '../../mindcraft/src/utils/mindserver_endpoint.js';
 
-const URL = 'http://127.0.0.1:8080';
+const URL = mindserverUrl();
+const managementPort = resolveMindserverPort();
 
 function readToken() {
     if (process.env.MINDSERVER_TOKEN) return process.env.MINDSERVER_TOKEN.trim();
@@ -193,10 +195,10 @@ async function waitPortClosed(port, timeoutMs = 15000) {
     return !(await isPortOpen(port));
 }
 
-const mgmtGone = await waitPortClosed(8080, 15000);
+const mgmtGone = await waitPortClosed(managementPort, 15000);
 if (!mgmtGone) {
     console.log('');
-    console.log('[ERROR] 已发出 shutdown，但管理端（8080）在 15 秒内仍未关闭 —— **无法确认**它退出了。');
+    console.log(`[ERROR] 已发出 shutdown，但管理端（${managementPort}）在 15 秒内仍未关闭，无法确认它退出了。`);
     console.log('        此时 Minecraft 通常已停止；请在面板/任务管理器确认 mindserver 进程，');
     console.log('        或查看 mindcraft-console.log 的退出信息。不要直接关窗口（可能丢未刷盘数据）。');
     try { s.close(); } catch { /* ignore */ }

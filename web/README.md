@@ -27,7 +27,7 @@ D:\Node\npm.cmd install --ignore-scripts --cache .\.npm-cache   # 首次
 D:\Node\node.exe .\node_modules\vite\bin\vite.js dev            # → http://localhost:5173
 ```
 
-dev 模式下 `/socket.io` 与 `/assets` 由 vite 代理到 `localhost:8080`，不用改代码。
+dev 模式下 `/socket.io`、`/assets` 与 `/api` 使用运行时的同一份端口配置，默认连接 `127.0.0.1:8091`。设置 `MINDSERVER_PORT` 可同时覆盖运行时、启动与停止脚本、开发代理和 Docker compose 端口。
 
 ## 上线（由 mindserver 托管）
 
@@ -37,8 +37,8 @@ D:\Node\node.exe .\node_modules\vite\bin\vite.js build   # → web/dist
 ```
 
 `mindserver.js` 启动时若发现 `../web/dist` 存在，会自动挂到
-**http://localhost:8080/console** （SPA fallback 已处理，`/console/terrain` 这类前端路由可直接刷新）。
-旧面板仍在 `http://localhost:8080/`，两者互不影响。
+**http://localhost:8091/console** （SPA fallback 已处理，`/console/terrain` 这类前端路由可直接刷新）。
+旧面板仍在 `http://localhost:8091/`，两者互不影响。
 
 ## 页面
 
@@ -59,7 +59,7 @@ D:\Node\node.exe .\node_modules\vite\bin\vite.js build   # → web/dist
 ## 两个已踩的坑（改配置时别改回去）
 
 1. **代理目标必须是 `127.0.0.1`，不能写 `localhost`**
-   mindserver 只绑 IPv4（`127.0.0.1:8080`），而 Node 18+ 解析 `localhost` 会优先给 `::1`，
+   mindserver 只绑 IPv4（`127.0.0.1:8091`），而 Node 18+ 解析 `localhost` 会优先给 `::1`，
    于是 vite 代理报 `xhr poll error` / ECONNREFUSED，面板显示连不上。
 2. **`server.watch.ignored` 必须排除 `poc/`**
    在 `poc/` 里跑脚本会产生临时文件，vite 的 watcher 撞上会抛 `EBUSY` 并**把整个 dev server 带崩**
@@ -69,7 +69,7 @@ D:\Node\node.exe .\node_modules\vite\bin\vite.js build   # → web/dist
 
 ```powershell
 # 1) 三个端口在不在
-foreach ($p in 25565,8080,5173) { if (Get-NetTCPConnection -LocalPort $p -State Listen -EA SilentlyContinue) {"$p UP"} else {"$p DOWN"} }
+foreach ($p in 25565,8091,5173) { if (Get-NetTCPConnection -LocalPort $p -State Listen -EA SilentlyContinue) {"$p UP"} else {"$p DOWN"} }
 # 2) 直连 mindserver（绕过代理）
 D:\Node\node.exe poc\probe-terrain.mjs
 # 3) 走 5173 代理（等同浏览器）
