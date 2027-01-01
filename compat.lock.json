@@ -1,28 +1,28 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2026-12-12T11:17:45Z",
+  "verifiedAt": "2027-01-01T08:36:32Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "2997005d94916b2b8e41a0bc92dabcf5d46eecb2",
-    "short": "2997005",
+    "commit": "a10b5d7fd64fff8d9d788ab91dad4c69f2d9788e",
+    "short": "a10b5d7",
     "branch": "main",
-    "subject": "docs(readme): 补全项目定位、e2e 场景表与「两个仓怎么推」",
+    "subject": "docs(review): record repairs, validation and deployment limits",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
     "untrackedCount": 0,
     "untrackedSample": [],
-    "uiSourceHash": "sha256:e663e172203ead8b4f8dfb2adbcfe0b6155ce354627f401ecb22669ccf217775",
+    "uiSourceHash": "sha256:74c26fe9043d37d97f576c699aab162d52e68fb289f503e266aed8209e4f36be",
     "uiSourceFiles": 50
   },
   "mindcraft": {
-    "commit": "35c1ec8da9b3fa94ec92358e49d9e6010cd17807",
-    "short": "35c1ec8",
+    "commit": "e25463189b314081f304418c7f8faa5da5f110bf",
+    "short": "e254631",
     "branch": "main",
-    "subject": "refactor(w5): make wait policy an agent adapter",
+    "subject": "build(panel): publish rebuilt console and matching source manifest",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -118,7 +118,7 @@
       },
       {
         "path": "mindcraft/src/controller/messaging_controller.js",
-        "sha256": "2e840eb5452a58457073a19c9e02f3b1048bc93bbb36f7e0ce5f6af659186151"
+        "sha256": "ec3adfc81c8fbcfe7a3020453b178f95167e31587e7b7799947e8a0965c20dc0"
       },
       {
         "path": "mindcraft/src/controller/relay_controller.js",
@@ -134,7 +134,7 @@
       },
       {
         "path": "mindcraft/src/mindcraft/mindserver.js",
-        "sha256": "bd383761529edf037fa0e0031da28a82c704ab2c41a41e114c496ba02296e101"
+        "sha256": "dc6d1e2322f4ea424f88f7cb804cc5ab955ce8a269d9a1ff8a1605cb450eb375"
       },
       {
         "path": "web/src/App.vue",
@@ -182,7 +182,7 @@
       },
       {
         "path": "web/src/components/FirstNightCard.vue",
-        "sha256": "f75960d5f6ce524a9f309ed862c56ddb894f6a1998ae29c275079afd2bbf8615"
+        "sha256": "920ca6371dd9896dcfc561ac58b4728a91a3ce10cdd3f80aa9934e59c55a8e6c"
       },
       {
         "path": "web/src/components/IdentityPanel.vue",
@@ -238,7 +238,7 @@
       },
       {
         "path": "web/src/stores/board.ts",
-        "sha256": "d1c5557cff2b5cfd6a70e53cd88ee188cc30c8312bf6e4d9cd149ba1c4c828bc"
+        "sha256": "3ba15af3c24b25c25221dea90a6d86011a86fdd33dc689ecd5adc8418176e3dd"
       },
       {
         "path": "web/src/stores/clock.ts",
@@ -319,10 +319,10 @@
         "sideEffect": false,
         "uiSites": [
           "web/src/stores/board.ts:118",
-          "web/src/stores/board.ts:306",
-          "web/src/stores/board.ts:307",
-          "web/src/stores/board.ts:348",
-          "web/src/stores/board.ts:351"
+          "web/src/stores/board.ts:328",
+          "web/src/stores/board.ts:329",
+          "web/src/stores/board.ts:371",
+          "web/src/stores/board.ts:374"
         ],
         "serverHandler": "mindcraft/src/agent/library/board_server.js:710",
         "serverHandlerCount": 1
@@ -439,7 +439,7 @@
         "event": "job:list",
         "sideEffect": false,
         "uiSites": [
-          "web/src/stores/board.ts:345"
+          "web/src/stores/board.ts:368"
         ],
         "serverHandler": "mindcraft/src/agent/library/panel_job_server.js:108",
         "serverHandlerCount": 1
@@ -448,7 +448,7 @@
         "event": "job:retry",
         "sideEffect": true,
         "uiSites": [
-          "web/src/stores/board.ts:611"
+          "web/src/stores/board.ts:649"
         ],
         "serverHandler": "mindcraft/src/agent/library/panel_job_server.js:118",
         "serverHandlerCount": 1
@@ -457,8 +457,8 @@
         "event": "job:stop",
         "sideEffect": true,
         "uiSites": [
-          "web/src/stores/board.ts:510",
-          "web/src/stores/board.ts:571"
+          "web/src/stores/board.ts:540",
+          "web/src/stores/board.ts:606"
         ],
         "serverHandler": "mindcraft/src/agent/library/panel_job_server.js:113",
         "serverHandlerCount": 1
@@ -489,9 +489,9 @@
         "sideEffect": true,
         "uiSites": [
           "web/src/stores/agents.ts:491",
-          "web/src/stores/board.ts:440"
+          "web/src/stores/board.ts:467"
         ],
-        "serverHandler": "mindcraft/src/controller/messaging_controller.js:37",
+        "serverHandler": "mindcraft/src/controller/messaging_controller.js:43",
         "serverHandlerCount": 1
       },
       {
