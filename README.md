@@ -183,6 +183,9 @@ pwsh -NoProfile -File scripts/test-all.ps1 -DryRun
 # 完整跑：根仓回归 + 组合锁 + mindcraft 全量门禁 + web 单测
 pwsh -NoProfile -File scripts/test-all.ps1
 
+# 加上联网依赖审计，GitHub Actions 使用此模式
+pwsh -NoProfile -File scripts/test-all.ps1 -OnlineAudit
+
 # 只跑前端离线单测
 node web/scripts/run-unit.mjs
 ```
