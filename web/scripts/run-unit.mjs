@@ -9,6 +9,7 @@ const TESTS = [
   'config-patch-unit.mjs',
   'diag-cursor-unit.mjs',
   'first-night-core-unit.mjs',
+  'first-night-store-unit.mjs',
   'identity-receipt-unit.mjs',
   'offline-audit-web-batch2.mjs',
   'offline-audit-web001.mjs',

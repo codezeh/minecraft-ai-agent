@@ -24,7 +24,7 @@
 import { computed, onMounted, onUnmounted, watch } from 'vue'
 import { store, currentAgent } from '../stores/agents'
 import {
-  night, nightView, initNight, refreshNight,
+  night, nightView, initNight, refreshNight, selectNightAgent,
   startFirstNight, stopNightJob, retryNightJob, retryNightStep, recheckStop,
   FIRST_NIGHT_COMMAND,
 } from '../stores/board'
@@ -93,7 +93,7 @@ function retryStep(id: string) {
 
 onMounted(() => {
   initNight()
-  night.agent = currentAgent.value?.name || ''
+  selectNightAgent(currentAgent.value?.name || '')
   night.watching = true
   void refreshNight()
 })
@@ -101,14 +101,8 @@ onUnmounted(() => { night.watching = false })
 
 // 顶部切换 bot：卡片要跟着换（旧 bot 的单/作业不能混进来）
 watch(() => currentAgent.value?.name, (name) => {
-  if (!name || name === night.agent) return
-  night.agent = name
-  night.parentId = ''
-  night.boardJobs = []
-  night.panelJobs = []
-  night.notice = ''
-  night.error = ''
-  void refreshNight(name)
+  selectNightAgent(name || '')
+  if (name) void refreshNight(name)
 })
 </script>
 

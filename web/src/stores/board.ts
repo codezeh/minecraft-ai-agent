@@ -278,6 +278,27 @@ export const nightView = computed(() => {
 let nightSeq = 0
 let nightTimer: ReturnType<typeof setTimeout> | null = null
 let nightDirty = false
+let nightContext = 0
+
+export function selectNightAgent(agentName: string): void {
+  const name = String(agentName ?? '').trim()
+  if (name === night.agent) return
+  nightContext++
+  nightSeq++
+  if (nightTimer) clearTimeout(nightTimer)
+  if (stopRecheckTimer) clearTimeout(stopRecheckTimer)
+  nightTimer = null
+  stopRecheckTimer = null
+  nightDirty = false
+  Object.assign(night, {
+    agent: name, parentId: '', boardJobs: [], panelJobs: [],
+    loading: false, busy: false, notice: '', error: '', stopAck: null,
+  })
+}
+
+function isNightContext(name: string, context: number): boolean {
+  return night.agent === name && nightContext === context
+}
 
 /**
  * 防抖刷新（调度器跑单时 `board:changed` 很密）。
@@ -298,6 +319,7 @@ export function scheduleNightRefresh(delayMs = 600, boardOnly = false): void {
 export async function refreshNightBoard(agentName?: string): Promise<void> {
   const name = String(agentName ?? night.agent ?? '').trim()
   if (!name) return
+  if (name !== night.agent) selectNightAgent(name)
   if (night.loading) { nightDirty = true; return }
   const seq = ++nightSeq
   night.loading = true
@@ -306,7 +328,7 @@ export async function refreshNightBoard(agentName?: string): Promise<void> {
       request<BoardListResponse>('board:list', { scope: 'all', openOnly: true, limit: 500 }),
       request<BoardListResponse>('board:list', { scope: 'all', openOnly: false, limit: 500 }),
     ])
-    if (seq !== nightSeq) return
+    if (seq !== nightSeq || name !== night.agent) return
     const rows: Job[] = []
     if (openRes?.ok && Array.isArray(openRes.jobs)) rows.push(...openRes.jobs)
     if (allRes?.ok && Array.isArray(allRes.jobs)) rows.push(...allRes.jobs)
@@ -316,7 +338,7 @@ export async function refreshNightBoard(agentName?: string): Promise<void> {
     }
     ingestNightRows(rows)
   } catch (e: any) {
-    if (seq !== nightSeq) return
+    if (seq !== nightSeq || name !== night.agent) return
     night.error = '读取第一夜步骤失败：' + (e?.message || String(e))
   } finally {
     if (seq === nightSeq) night.loading = false
@@ -336,6 +358,7 @@ export async function refreshNightBoard(agentName?: string): Promise<void> {
 export async function refreshNight(agentName?: string): Promise<void> {
   const name = String(agentName ?? night.agent ?? '').trim()
   if (!name) return
+  if (name !== night.agent) selectNightAgent(name)
   if (night.loading) { nightDirty = true; return }
   const seq = ++nightSeq
   night.loading = true
@@ -352,10 +375,11 @@ export async function refreshNight(agentName?: string): Promise<void> {
         'board:list', { scope: 'all', openOnly: false, limit: 500 },
       ),
     ])
-    if (seq !== nightSeq) return // RACE-GUARD night：旧回执到达 ⇒ 丢弃（不覆盖新的）
+    if (seq !== nightSeq || name !== night.agent) return // RACE-GUARD night
     const problems: string[] = []
     if (jobsRes?.ok) {
-      night.panelJobs = Array.isArray(jobsRes.jobs) ? jobsRes.jobs : []
+      night.panelJobs = Array.isArray(jobsRes.jobs)
+        ? jobsRes.jobs.filter(job => !job.agent || String(job.agent) === name) : []
     } else {
       problems.push(`作业状态读不到：${jobsRes?.message || jobsRes?.code || '服务端没回原因'}`)
     }
@@ -368,7 +392,7 @@ export async function refreshNight(agentName?: string): Promise<void> {
     ingestNightRows(rows)
     night.error = problems.join(' · ')
   } catch (e: any) {
-    if (seq !== nightSeq) return
+    if (seq !== nightSeq || name !== night.agent) return
     night.error = '读取第一夜状态失败：' + (e?.message || String(e))
   } finally {
     if (seq === nightSeq) night.loading = false
@@ -383,8 +407,8 @@ export async function refreshNight(agentName?: string): Promise<void> {
 function ingestNightRows(rows: Job[]): void {
   if (!rows.length) return
   /** 只认这只 bot 的单（板上还有别的 bot 的、以及共享单）。 */
-  const mine = (j: Job) => !night.agent || !j.assignee || String(j.assignee) === night.agent
-  const parent = findNightParent(rows as any) as Job | null
+  const mine = (j: Job) => String(j.assignee ?? '') === night.agent
+  const parent = findNightParent(rows.filter(mine) as any) as Job | null
   const keepIds = new Set<string>()
   if (parent?.id) {
     if (night.parentId && night.parentId !== parent.id) {
@@ -393,7 +417,8 @@ function ingestNightRows(rows: Job[]): void {
     }
     night.parentId = parent.id
     for (const j of rows) {
-      if (j.id === parent.id || String(j.parentId ?? '') === parent.id) keepIds.add(j.id)
+      if ((j.id === parent.id || String(j.parentId ?? '') === parent.id)
+        && (!j.assignee || mine(j))) keepIds.add(j.id)
     }
   } else if (night.parentId) {
     // 板上一张第一夜父单都没读到时，不要顺手把已有视图清空（可能是窗口被历史挤掉了）
@@ -405,7 +430,7 @@ function ingestNightRows(rows: Job[]): void {
   const byId = new Map<string, Job>()
   for (const j of night.boardJobs) byId.set(j.id, j)
   for (const j of rows) {
-    if (keepIds.size && !keepIds.has(j.id)) continue
+    if (!keepIds.has(j.id)) continue
     byId.set(j.id, { ...(byId.get(j.id) ?? {}), ...j })
   }
   night.boardJobs = Array.from(byId.values())
@@ -429,7 +454,9 @@ function upsertPanelJob(view: PanelJob): void {
 export async function startFirstNight(agentName: string): Promise<boolean> {
   const name = String(agentName || '').trim()
   if (!name) { night.error = '没有选中的 bot'; return false }
+  selectNightAgent(name)
   if (night.busy) return false
+  const context = nightContext
   night.busy = true
   night.error = ''
   night.notice = ''
@@ -438,6 +465,7 @@ export async function startFirstNight(agentName: string): Promise<boolean> {
   night.stopAck = null
   try {
     const r = await emitControl('send-message', name, { from: '面板', message: FIRST_NIGHT_COMMAND })
+    if (!isNightContext(name, context)) return false
     if (!r.ok) {
       night.error = humanizeControl(r.code, (r as any).message)
       return false
@@ -461,10 +489,11 @@ export async function startFirstNight(agentName: string): Promise<boolean> {
     scheduleNightRefresh(300)
     return true
   } catch (e: any) {
+    if (!isNightContext(name, context)) return false
     night.error = '发送失败：' + (e?.message || String(e))
     return false
   } finally {
-    night.busy = false
+    if (isNightContext(name, context)) night.busy = false
   }
 }
 
@@ -502,12 +531,14 @@ export async function stopNightJob(): Promise<boolean> {
   const name = night.agent
   if (!job?.id || !name) return false
   if (night.busy) return false
+  const context = nightContext
   const jobId = job.id
   night.busy = true
   night.error = ''
   night.notice = ''
   try {
     const r = await request<StopAckPayload>('job:stop', name, jobId)
+    if (!isNightContext(name, context)) return false
     if (!r?.ok) {
       // `job_terminal`：其实已经结束、也没有在跑的动作 —— 这不是"失败"，是"没什么可停的"
       if (r?.reason === 'job_terminal') {
@@ -530,10 +561,11 @@ export async function stopNightJob(): Promise<boolean> {
     if (r.stillExecuting === true) scheduleStopRecheck(jobId, 4000)
     return true
   } catch (e: any) {
+    if (!isNightContext(name, context)) return false
     night.error = '停止失败：' + (e?.message || String(e))
     return false
   } finally {
-    night.busy = false
+    if (isNightContext(name, context)) night.busy = false
   }
 }
 
@@ -550,9 +582,11 @@ function applyStopAck(jobId: string, r: StopAckPayload): void {
 /** 自动复核（有界、只一次）：还在收尾就再问一次`_stopJob`（它在"没有动作"时会回 job_terminal）。 */
 function scheduleStopRecheck(jobId: string, delayMs: number): void {
   if (stopRecheckTimer) clearTimeout(stopRecheckTimer)
+  const name = night.agent
+  const context = nightContext
   stopRecheckTimer = setTimeout(() => {
     stopRecheckTimer = null
-    void recheckStop(jobId)
+    if (isNightContext(name, context)) void recheckStop(jobId)
   }, Math.max(0, delayMs))
 }
 
@@ -566,9 +600,11 @@ export async function recheckStop(jobIdArg?: string): Promise<boolean> {
   const jobId = String(jobIdArg ?? night.stopAck?.jobId ?? nightView.value.job?.id ?? '')
   const name = night.agent
   if (!jobId || !name || night.busy) return false
+  const context = nightContext
   night.busy = true
   try {
     const r = await request<StopAckPayload>('job:stop', name, jobId)
+    if (!isNightContext(name, context)) return false
     if (r?.ok) {
       applyStopAck(jobId, r)
       if (r.job) upsertPanelJob(r.job)
@@ -588,10 +624,11 @@ export async function recheckStop(jobIdArg?: string): Promise<boolean> {
     scheduleNightRefresh(200)
     return true
   } catch (e: any) {
+    if (!isNightContext(name, context)) return false
     night.error = '再确认失败：' + (e?.message || String(e))
     return false
   } finally {
-    night.busy = false
+    if (isNightContext(name, context)) night.busy = false
   }
 }
 
@@ -604,6 +641,7 @@ export async function retryNightJob(): Promise<boolean> {
   const name = night.agent
   if (!job?.id || !name) return false
   if (night.busy) return false
+  const context = nightContext
   night.busy = true
   night.error = ''
   night.notice = ''
@@ -611,6 +649,7 @@ export async function retryNightJob(): Promise<boolean> {
     const r = await request<{ ok: boolean; jobId?: string; state?: string; job?: PanelJob; code?: string; message?: string }>(
       'job:retry', name, job.id,
     )
+    if (!isNightContext(name, context)) return false
     if (!r?.ok) {
       night.error = `重试没成功：${r?.message || humanizeControl(r?.code)}`
       return false
@@ -628,17 +667,21 @@ export async function retryNightJob(): Promise<boolean> {
     scheduleNightRefresh(300)
     return true
   } catch (e: any) {
+    if (!isNightContext(name, context)) return false
     night.error = '重试失败：' + (e?.message || String(e))
     return false
   } finally {
-    night.busy = false
+    if (isNightContext(name, context)) night.busy = false
   }
 }
 
 /** 单张**子单**放回 ready（"缺工具补上了，这一步再做一次"；走已有 `board:set-state`）。 */
 export async function retryNightStep(j: Job): Promise<boolean> {
+  const name = night.agent
+  const context = nightContext
+  if (!name || (j.assignee && String(j.assignee) !== name)) return false
   const ok = await retryJob(j)
-  if (ok) scheduleNightRefresh(200)
+  if (ok && isNightContext(name, context)) scheduleNightRefresh(200)
   return ok
 }
 
