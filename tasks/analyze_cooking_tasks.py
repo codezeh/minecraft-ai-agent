@@ -1,3 +1,4 @@
+from task_results import history_score
 import os
 import json
 import re
@@ -90,15 +91,10 @@ def analyze_experiments(root_dir, model_name):
                     agent_data = json.load(f)
                     
                 # Check for score information in the turns data
-                if "turns" in agent_data:
-                    for turn in agent_data["turns"]:
-                        if turn.get("role") == "system" and "content" in turn:
-                            if isinstance(turn["content"], str) and "Task ended with score : " in turn["content"]:
-                                score_found = True
-                                if "Task ended with score : 1" in turn["content"]:
-                                    is_successful = True
-                                    break
-                
+                score = history_score(agent_data)
+                if score is not None:
+                    score_found = True
+                    is_successful = score == 1
                 # If we found success, no need to check other files
                 if is_successful:
                     break
@@ -342,15 +338,10 @@ def generate_item_blocked_data(experiments_root):
                 with open(os.path.join(full_exp_path, agent_file), 'r') as f:
                     agent_data = json.load(f)
                     
-                if "turns" in agent_data:
-                    for turn in agent_data["turns"]:
-                        if turn.get("role") == "system" and "content" in turn:
-                            if isinstance(turn["content"], str) and "Task ended with score : " in turn["content"]:
-                                score_found = True
-                                if "Task ended with score : 1" in turn["content"]:
-                                    is_successful = True
-                                    break
-                
+                score = history_score(agent_data)
+                if score is not None:
+                    score_found = True
+                    is_successful = score == 1
                 if is_successful:
                     break
             except:

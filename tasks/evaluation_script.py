@@ -1,3 +1,4 @@
+from task_results import history_score
 import argparse
 import json
 import shutil
@@ -40,42 +41,16 @@ BLOCKED_ACTIONS_CONSTRUCTION = [
 ]
 
 def analyze_json_file(file_path):
-    """
-    Analyzes a single JSON file to extract the task outcome.
-
-    Args:
-        file_path (str): Path to the JSON file.
-
-    Returns:
-        str or None: The task outcome string if found, otherwise None.
-    """
+    """Read the latest valid system result from a UTF-8 task history."""
     try:
-        with open(file_path, 'r') as f:
-            data = json.load(f)
-            if "turns" in data:
-                for turn in data["turns"]:
-                    if turn.get("role") == "system" and "content" in turn:
-                        if isinstance(turn["content"], str) and "Task ended with score : " in turn["content"]:
-                            if "Task ended with score : 1" in turn["content"]:
-                                return 1
-                            elif "Task ended with score : 0" in turn["content"]:
-                                return 0
-                            else:
-                                score = float(turn["content"].split(":")[-1].strip())
-                                return score
-                            
-                            
+        with open(file_path, 'r', encoding='utf-8-sig') as source:
+            score = history_score(json.load(source))
+        return score
+    except (OSError, ValueError, UnicodeError) as error:
+        print(f"Unable to read task result {file_path}: {error}")
         return None
-    except FileNotFoundError:
-        print(f"Error: File not found: {file_path}")
-        return None
-    except json.JSONDecodeError:
-        print(f"Error: Invalid JSON format in: {file_path}")
-        return None
-    except Exception as e:
-        print(f"An unexpected error occurred while processing {file_path}: {e}")
-        return None
-    
+
+
 def extract_result(folder_path):
     folder_name = os.path.basename(folder_path)
     json_files = glob.glob(os.path.join(folder_path, "*.json"))

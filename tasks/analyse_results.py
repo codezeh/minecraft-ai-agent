@@ -1,3 +1,4 @@
+from task_results import history_score
 import boto3
 import os
 import json
@@ -72,33 +73,15 @@ def download_s3_folders(bucket_name, s3_prefix, local_base_dir):
     return downloaded_folders
 
 def analyze_json_file(file_path):
-    """
-    Analyzes a single JSON file to extract the task outcome.
-
-    Args:
-        file_path (str): Path to the JSON file.
-
-    Returns:
-        str or None: The task outcome string if found, otherwise None.
-    """
+    """Read the latest valid system result from a UTF-8 task history."""
     try:
-        with open(file_path, 'r') as f:
-            data = json.load(f)
-            if 'turns' in data and isinstance(data['turns'], list):
-                for turn in reversed(data['turns']):  # Check turns from the end
-                    if turn.get('role') == 'system' and isinstance(turn.get('content'), str):
-                        if "Task successful ended with code : 2" in turn['content'] or "Task ended with score : 1" in turn["content"] or "Task ended in score: 1" in turn["content"]:
-                            return True
-        return False
-    except FileNotFoundError:
-        print(f"Error: File not found: {file_path}")
+        with open(file_path, 'r', encoding='utf-8-sig') as source:
+            score = history_score(json.load(source))
+        return score == 1 if score is not None else False
+    except (OSError, ValueError, UnicodeError) as error:
+        print(f"Unable to read task result {file_path}: {error}")
         return None
-    except json.JSONDecodeError:
-        print(f"Error: Invalid JSON format in: {file_path}")
-        return None
-    except Exception as e:
-        print(f"An unexpected error occurred while processing {file_path}: {e}")
-        return None
+
 
 def extract_result(folder_path):
     folder_name = os.path.basename(folder_path)

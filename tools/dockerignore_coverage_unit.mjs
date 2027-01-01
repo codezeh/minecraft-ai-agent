@@ -72,6 +72,8 @@ function isIgnored(relPath) {
 
 console.log('—— A. 敏感路径必须被排除 ——');
 const MUST_IGNORE = [
+    'tasks/__pycache__/task_results.cpython-313.pyc',
+    'tasks/task_results.pyc',
     '.git',
     '.git/config',
     '.git/objects/ab/cdef',

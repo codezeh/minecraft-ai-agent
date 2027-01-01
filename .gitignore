@@ -141,3 +141,6 @@ config.local.js
 #      ⇒ 只修了元数据，实际依赖树没动。
 # 例外必须放在最后一行之后才生效（与上面 .env.example 同理）。
 !package-lock.json
+# Python bytecode produced by auxiliary regressions.
+__pycache__/
+*.pyc
