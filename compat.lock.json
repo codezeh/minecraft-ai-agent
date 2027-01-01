@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
-  "verifiedAt": "2027-01-01T10:39:08Z",
+  "verifiedAt": "2027-01-01T10:44:49Z",
   "note": "发布组合锁：父仓 UI 提交 + mindcraft 服务端提交。改任一边都必须重新 --stamp 并提交本文件；--verify 不一致即拒绝发布。",
   "evidence": [
     "docs/audit-r7/release-compat.md"
   ],
   "parent": {
-    "commit": "0229fe66c7cd845c7156aa3c6199a6d1239ff0c5",
-    "short": "0229fe6",
+    "commit": "4e2ee615e106d668be24bef0bfb26dd6ace71a07",
+    "short": "4e2ee61",
     "branch": "main",
-    "subject": "docs(models): document provider cancellation for superseded conversations",
+    "subject": "docs(board): document malformed legacy dependency isolation",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
@@ -19,10 +19,10 @@
     "uiSourceFiles": 51
   },
   "mindcraft": {
-    "commit": "af57afd58dcb28b26cc201088093fd905b4b140f",
-    "short": "af57afd",
+    "commit": "69236c6be3d66e2bbff93039d853d1c33ee5a045",
+    "short": "69236c6",
     "branch": "main",
-    "subject": "perf(models): cancel provider work superseded by a newer conversation",
+    "subject": "fix(board): isolate malformed legacy dependencies in batched claims",
     "dirty": false,
     "dirtyCount": 0,
     "dirtyFiles": [],
