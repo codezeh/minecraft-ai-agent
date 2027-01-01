@@ -133,6 +133,11 @@ const keys = (r) => r.steps.map((s) => s.key);
             added.push(job);
             return { ok: true, data: { id: 'j_' + added.length } };
         },
+        setState(id, state) {
+            const job = added[Number(id.slice(2)) - 1];
+            job.state = state;
+            return Promise.resolve({ ok: true, data: { job } });
+        },
     };
     const r = await firstNight({ name: 'tester' }, {
         board: fakeBoard, inventory: {}, timeOfDay: 14000, foodCount: 0,

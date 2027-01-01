@@ -1962,7 +1962,7 @@ export function rollupParent(db, parentId, opts = {}) {
     const failed = children.filter((c) => c.state === JOB_STATE.FAILED);
     const blocked = children.filter((c) => c.state === JOB_STATE.BLOCKED);
     const stillAlive = children.some((c) => [
-        JOB_STATE.READY, JOB_STATE.CLAIMED, JOB_STATE.RUNNING, JOB_STATE.PAUSED,
+        JOB_STATE.PENDING, JOB_STATE.READY, JOB_STATE.CLAIMED, JOB_STATE.RUNNING, JOB_STATE.PAUSED,
     ].includes(c.state));
 
     // ★ 2026-11-02 B3 真机验收补：**blocked 的子单也要能顶起父单**。
@@ -1976,6 +1976,11 @@ export function rollupParent(db, parentId, opts = {}) {
     if (failed.length && !stillAlive) {
         const r = setState(db, parentId, JOB_STATE.BLOCKED, { now });
         return { changed: r.ok, parent: r.job, reason: `children-failed(${failed.length})` };
+    }
+    if (children.every((child) => isTerminal(child.state))
+        && children.some((child) => child.state === JOB_STATE.CANCELLED)) {
+        const r = setState(db, parentId, JOB_STATE.CANCELLED, { now });
+        return { changed: r.ok, parent: r.job, reason: 'children-cancelled' };
     }
     return { changed: false, reason: 'in-progress' };
 }

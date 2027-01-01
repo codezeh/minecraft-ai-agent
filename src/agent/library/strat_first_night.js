@@ -279,52 +279,83 @@ export async function firstNight(agent, deps = {}) {
             note: '没有任务板：只返回拆单计划，没有真的下单',
         });
     }
+    if (typeof board.setState !== 'function') {
+        return fail('INTERNAL', '任务板不支持发布或撤销子单，未创建第一夜任务');
+    }
 
     // 父单：它本身就是一张 first_night 单（skill 必须非空且在注册表里）
-    const parent = await board.add({
-        kind: 'personal', title: '第一夜生存', skill: 'first_night',
-        args: { maxJobs: deps.maxJobs ?? FIRST_NIGHT.MAX_TOTAL_JOBS },
-        why: '天黑前要能安全过夜',
-        priority: 5, source: 'self',
-        assignee: agent?.name ?? null, state: 'running',
-    });
+    let parent;
+    try {
+        parent = await board.add({
+            kind: 'personal', title: '第一夜生存', skill: 'first_night',
+            args: { maxJobs: deps.maxJobs ?? FIRST_NIGHT.MAX_TOTAL_JOBS },
+            why: '天黑前要能安全过夜',
+            priority: 5, source: 'self',
+            assignee: agent?.name ?? null, state: 'running',
+        });
+    } catch (error) {
+        return fail('INTERNAL', `父单创建失败：${error?.message ?? error}`);
+    }
     if (!parent?.ok) {
         return fail('INTERNAL', `父单没下进去：${parent?.message ?? ''}`, {});
     }
     const parentId = parent.data?.id ?? parent.data?.job?.id ?? null;
+    if (typeof parentId !== 'string' || !parentId) {
+        return fail('INTERNAL', '任务板没有返回父单编号，未继续创建子单');
+    }
 
     // 子单：先把 key → jobId 的映射建起来，才能把 dependsOnKeys 换成真实 id
     const keyToId = {};
     const created = [];
-    for (const step of planned.steps) {
-        const dependsOn = (step.dependsOnKeys ?? [])
-            .map((k) => keyToId[k])
-            .filter(Boolean);
-
-        const r = await board.add({
-            kind: 'personal',
-            parentId,
-            title: `${step.skill} ${JSON.stringify(step.args)}`,
-            skill: step.skill,
-            args: step.args,
-            why: step.why,                              // ★ 06 §4
-            dependsOn: dependsOn.length ? dependsOn : undefined,   // ★ 06 §9.1 工序门控
-            priority: 1,                                // ★ 自己找的单 0–2
-            source: 'self',
-            assignee: agent?.name ?? null,
-            state: 'ready',
-        });
-        if (r?.ok) {
+    const abandon = async (message, code = 'INTERNAL') => {
+        const cleanupFailures = [];
+        for (const id of [...created.map((step) => step.id).reverse(), parentId]) {
+            try {
+                const cancelled = await board.setState(id, 'cancelled', message);
+                if (!cancelled?.ok) cleanupFailures.push(id);
+            } catch { cleanupFailures.push(id); }
+        }
+        return fail(code, message, { parentId, jobs: created.map((step) => step.id), cleanupFailures });
+    };
+    try {
+        for (const step of planned.steps) {
+            if (agent?.bot?.interrupt_code) return await abandon('第一夜下单被取消', 'INTERRUPTED');
+            const dependsOn = (step.dependsOnKeys ?? [])
+                .map((k) => keyToId[k])
+                .filter(Boolean);
+            const r = await board.add({
+                kind: 'personal',
+                parentId,
+                title: `${step.skill} ${JSON.stringify(step.args)}`,
+                skill: step.skill,
+                args: step.args,
+                why: step.why,
+                dependsOn: dependsOn.length ? dependsOn : undefined,
+                priority: 1,
+                source: 'self',
+                assignee: agent?.name ?? null,
+                // 全部子单创建完成后才发布，避免调度器执行尚未建完的计划。
+                state: 'pending',
+            });
+            if (!r?.ok) return await abandon(`第一夜步骤 ${step.key} 创建失败：${r?.message ?? r?.code ?? '没有回执'}`);
             const id = r.data?.id ?? r.data?.job?.id ?? null;
+            if (typeof id !== 'string' || !id) return await abandon(`第一夜步骤 ${step.key} 缺少任务编号`);
             keyToId[step.key] = id;
             created.push({ key: step.key, id, skill: step.skill, why: step.why, dependsOn });
+            if (budget) budget.used = Number(budget.used ?? 0) + 1;
         }
+        for (const step of created) {
+            if (agent?.bot?.interrupt_code) return await abandon('第一夜下单被取消', 'INTERRUPTED');
+            const published = await board.setState(step.id, 'ready', '第一夜计划创建完成');
+            if (!published?.ok) return await abandon(`第一夜步骤 ${step.key} 发布失败：${published?.message ?? published?.code ?? '没有回执'}`);
+        }
+    } catch (error) {
+        return await abandon(`第一夜下单失败：${error?.message ?? error}`);
     }
 
     // ★ 扣共享预算 + 如实上报（不许静默截断）
     let hitBudget = false;
     if (budget) {
-        budget.used = Number(budget.used ?? 0) + created.length;
         if (planned.hitJobCap) { hitBudget = true; budget.hitCap = true; }
     }
 
