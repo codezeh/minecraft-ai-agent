@@ -133,7 +133,7 @@ const r = await ack('server-stop');
 //     · ok           → 发出停止指令后**必须确认它真的退出**（端口不再监听）才关管理端；
 //     · 其它（rcon_failed / rcon_disabled / 超时）→ **保留管理端、非零退出**，
 //       文案说清"服务器可能仍在运行"以及怎么修。
-const MC_PORT = Number(process.env.MINECRAFT_PORT || process.env.MC_PORT || 25565);
+const MC_PORT = Number(r?.serverPort || process.env.MINECRAFT_PORT || process.env.MC_PORT || 25565);
 
 /** 端口还在监听吗（纯 node:net，不引依赖）。 */
 function isPortOpen(port, host = '127.0.0.1', timeoutMs = 800) {

@@ -832,7 +832,7 @@ ConvertTo-Json -InputObject $out -Depth 8 -Compress
   check('R7-5 start-panel 启动前打印 node 路径+版本+来源',
     /\$nodeState\.Path \+ ' +  版本=' \+ \$nodeState\.Version \+ ' +  来源=' \+ \$nodeState\.Source/.test(sp))
   check('R7-5 start-panel 的 npm CLI 改走 Get-NpmCliPath', /\$npmCli = Get-NpmCliPath -NodeExe \$node/.test(sp))
-  check('R7-5 start-panel 的 spawn 用解析出的 $node', /\$node = \$nodeState\.Path/.test(sp) && /-FilePath \$node/.test(sp))
+  check('R7-5 start-panel 的 spawn 用解析出的 $node', /\$node = \$nodeState\.Path/.test(sp) && /Start-LoggedProcess -Root \$root -Node \$node/.test(sp))
 
   {
     // 只看"代码行"（去掉注释）：注释里提到旧路径是在解释为什么删掉它，不算兜底常量。

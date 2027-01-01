@@ -83,6 +83,11 @@ try {
     const workflow = yaml.load(fs.readFileSync(path.join(root, '.github/workflows/ci.yml'), 'utf8'))
     assert.ok(workflow.on.push.branches.includes('main'))
   })
+  await test('PowerShell child logging preserves arguments and rotates files', () => {
+    const out = execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+      path.join(root, 'scripts/tests/logged-process-regression.ps1')], { encoding: 'utf8' })
+    assert.match(out, /PASS PowerShell logging/)
+  })
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true })
 }

@@ -270,6 +270,7 @@ if (-not $nodeState.Ok) {
 }
 $node = $nodeState.Path
 . (Join-Path $PSScriptRoot 'lib/mindserver_config.ps1')
+. (Join-Path $PSScriptRoot 'lib/logged_process.ps1')
 $panelPort = Get-MindserverPort -Root $root -Node $node
 $panel = "http://localhost:${panelPort}/console"
 # 启动前打一行"用的哪个 node／什么版本／从哪来"—— 换机排障第一现场就是它（第 5 项要求）。
@@ -445,12 +446,11 @@ if ($mcState -eq 'ours') {
     #   热重跑被误判成"25565 被别的程序占用"。
     #   修法：先算成变量再传（不能把 (Join-Path ...) 直接塞进续行参数表，会打断续行）。
     $jarAbs = Join-Path $srvDir 'server.jar'
-    Start-Process -FilePath $java `
-        -ArgumentList '-Xms1G', '-Xmx2G', '-XX:+UseG1GC', '-jar', $jarAbs, 'nogui' `
+    Start-LoggedProcess -Root $root -Node $node -Executable $java `
+        -Arguments '-Xms1G', '-Xmx2G', '-XX:+UseG1GC', '-jar', $jarAbs, 'nogui' `
         -WorkingDirectory $srvDir `
-        -RedirectStandardOutput $srvOut `
-        -RedirectStandardError (Join-Path $logDir 'server-console.err.log') `
-        -WindowStyle Hidden | Out-Null
+        -StdoutPath $srvOut `
+        -StderrPath (Join-Path $logDir 'server-console.err.log') | Out-Null
     if (-not (Wait-Port 25565 180 'Minecraft'))  { exit 1 }
     if (-not (Wait-ServerReady $launchAt 300))   { exit 1 }
     }
@@ -529,11 +529,10 @@ if ($panelState -eq 'ours') {
         Write-DryRun ("端口：${panelPort}（面板 /console）")
     } else {
     Write-Ok '正在启动'
-    Start-Process -FilePath $node -ArgumentList 'main.js' `
+    Start-LoggedProcess -Root $root -Node $node -Executable $node -Arguments 'main.js' `
         -WorkingDirectory $mcDir `
-        -RedirectStandardOutput $mcOut `
-        -RedirectStandardError (Join-Path $logDir 'mindcraft-console.err.log') `
-        -WindowStyle Hidden | Out-Null
+        -StdoutPath $mcOut `
+        -StderrPath (Join-Path $logDir 'mindcraft-console.err.log') | Out-Null
     if (-not (Wait-Port $panelPort 90 'mindserver')) { exit 1 }
     }
 }
