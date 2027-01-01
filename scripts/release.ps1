@@ -387,6 +387,8 @@ if (-not $SkipDocker -and -not $VerifyOnly) {
 # ──────────────────────────────────────────────────────────────
 Write-Step '构建前端：web/ → web/dist'
 
+Invoke-Tool -Command @('node') -Arguments @((Join-Path $RepoRoot 'scripts/check-web-source.mjs'), '--root', $BuildWebDir) -WorkDir $RepoRoot | Out-Null
+
 if ($VerifyOnly) {
     Write-Warn2 'VerifyOnly：跳过 npm run build，只校验已有产物与源码是否一致'
 }
@@ -548,6 +550,10 @@ const collect = (abs, rel) => {
   if (st.isDirectory()) {
     for (const n of fs.readdirSync(abs).sort()) collect(path.join(abs, n), `${rel}/${n}`);
   } else {
+    const bytes = fs.readFileSync(abs);
+    if (/\.(?:ts|js|mjs|vue|css|html|json)$/.test(rel) && bytes.includes(Buffer.from('\r\n'))) {
+      bad(`web/${rel} 含 CRLF，源码必须保存为 LF 后再构建`, '按 .gitattributes 统一 LF，避免工作区与干净检出指纹不同。');
+    }
     sourceFiles.push({ rel, hash: sha256File(abs) });
   }
 };

@@ -220,6 +220,23 @@ try {
     ])
   }
 
+  {
+    const main = path.join(shape.root, 'web/src/main.ts')
+    const original = fs.readFileSync(main)
+    const before = fs.readFileSync(path.join(shape.root, 'compat.lock.json'))
+    fs.writeFileSync(main, original.toString('utf8').replace(/\r?\n/g, '\r\n'))
+    const result = runLock(shape.root, 'stamp')
+    if (result.code === 1 && /LF|CRLF/.test(result.out)
+        && before.equals(fs.readFileSync(path.join(shape.root, 'compat.lock.json')))) {
+      pass('CRLF 工作区源码拒绝签锁，避免本地与干净检出指纹不同')
+    } else {
+      fail('CRLF 源码必须在签锁前拒绝', [`exit=${result.code}`, result.out])
+    }
+    fs.writeFileSync(main, original)
+    const restore = runLock(shape.root, 'stamp')
+    if (restore.code !== 0) throw new Error(restore.out)
+  }
+
   // ── 用例 5：父仓**提交前进但代码没变** ⇒ 仍然 exit 0（锁必须自洽）──
   //   ★ 这条是 R7 收尾修正的守卫。设计缺陷原貌：锁记录 parent.commit，而「提交锁」这个动作
   //   必然让 HEAD 前进 ⇒ 在已发布的 tip 上 --verify 永远红 ⇒ 一个永远过不了的门禁只会被 -Skip 绕过。

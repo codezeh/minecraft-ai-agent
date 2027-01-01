@@ -203,6 +203,13 @@ Write-Host '环境预检通过。' -ForegroundColor Green
 
 $steps = @(
     [pscustomobject]@{
+        Title = 'Frontend source byte regression'
+        WorkingDirectory = $RepoRoot
+        DisplayExecutable = 'node'
+        Executable = $nodeCommand.Source
+        Arguments = @('scripts/tests/source-eol-unit.mjs')
+    },
+    [pscustomobject]@{
         Title = '根仓 review-regression'
         WorkingDirectory = $RepoRoot
         DisplayExecutable = 'node'

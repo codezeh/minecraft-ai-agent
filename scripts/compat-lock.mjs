@@ -354,18 +354,24 @@ const UI_SOURCE_ENTRIES = ['src', 'index.html', 'vite.config.ts', 'tsconfig.json
 
 function computeUiSourceHash(webDir = path.join(ROOT, 'web')) {
   const files = []
+  const invalidLineEndings = []
   const walk = (abs, rel) => {
     const st = fs.statSync(abs)
     if (st.isDirectory()) {
       for (const n of fs.readdirSync(abs).sort()) walk(path.join(abs, n), `${rel}/${n}`)
     } else {
-      files.push({ rel, hash: crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex') })
+      const bytes = fs.readFileSync(abs)
+      if (/\.(?:ts|js|mjs|vue|css|html|json)$/.test(rel) && bytes.includes(Buffer.from('\r\n'))) invalidLineEndings.push(rel)
+      files.push({ rel, hash: crypto.createHash('sha256').update(bytes).digest('hex') })
     }
   }
   for (const entry of UI_SOURCE_ENTRIES) {
     const abs = path.join(webDir, entry)
     if (!fs.existsSync(abs)) return { ok: false, reason: `缺少 web/${entry}（父仓不完整）`, hash: null, count: 0 }
     walk(abs, entry)
+  }
+  if (invalidLineEndings.length) {
+    return { ok: false, reason: `web 源码必须保存为 LF，当前含 CRLF：${invalidLineEndings.join(', ')}`, hash: null, count: files.length }
   }
   files.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0))
   const joined = files.map((f) => `${f.rel}\0${f.hash}\n`).join('')
