@@ -1,4 +1,5 @@
 import { reactive } from 'vue'
+import { requestJson } from '../api/http-json'
 
 /**
  * 凭据保管库（R5 t15）—— 面板侧的数据层。
@@ -56,43 +57,8 @@ export const vault = reactive({
   notice: '',
 })
 
-function makeError(code: string, message: string, status: number): VaultError {
-  const e = new Error(message) as VaultError
-  e.name = 'VaultError'
-  e.code = code
-  e.status = status
-  return e
-}
-
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
-  let res: Response
-  try {
-    res = await fetch(`${BASE}${path}`, {
-      // 同源 cookie（握手 token 换成 HttpOnly cookie 那条路）必须带上
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      ...init,
-    })
-  } catch {
-    // 网络层失败：和"服务端拒绝"要分开说，否则用户会以为口令错了
-    throw makeError('NETWORK', '连不上 mindserver（服务没起？页面不是从 /console 打开的？）', 0)
-  }
-
-  const text = await res.text()
-  let data: unknown = null
-  if (text) {
-    try { data = JSON.parse(text) } catch { data = null }
-  }
-  const body = (data ?? {}) as { error?: string; message?: string }
-
-  if (!res.ok) {
-    // 401 有两种：token 门（纯文本，没有 error 字段）与口令错（JSON 带 error）
-    if (!body.error && res.status === 401) {
-      throw makeError('UNAUTHORIZED', '面板鉴权失败：握手 token 过期或缺失，请用带 ?token= 的地址重新打开', 401)
-    }
-    throw makeError(body.error || `HTTP_${res.status}`, body.message || `请求失败（HTTP ${res.status}）`, res.status)
-  }
-  return data as T
+  return await requestJson(`${BASE}${path}`, init) as T
 }
 
 /**
@@ -141,17 +107,27 @@ export function vaultValueBytes(value: string): number {
 
 /** 拉状态 + （解锁时）条目列表。 */
 let refreshSequence = 0
+let refreshController: AbortController | null = null
+
+function invalidateReads(): void {
+  ++refreshSequence
+  refreshController?.abort()
+  refreshController = null
+}
 
 export async function refreshVault(): Promise<void> {
-  const sequence = ++refreshSequence
+  invalidateReads()
+  const sequence = refreshSequence
+  const controller = new AbortController()
+  refreshController = controller
   vault.error = ''
   try {
-    const status = await call<VaultStatus>('/status')
+    const status = await call<VaultStatus>('/status', { signal: controller.signal })
     if (sequence !== refreshSequence) return
     let items: VaultItem[] = []
     if (status.initialized && !status.locked) {
       // ★ WEB-15：非数组 ⇒ []
-      items = normalizeVaultItems(await call<unknown>('/items'))
+      items = normalizeVaultItems(await call<unknown>('/items', { signal: controller.signal }))
     }
     if (sequence !== refreshSequence) return
     vault.status = status
@@ -161,12 +137,14 @@ export async function refreshVault(): Promise<void> {
     if (sequence !== refreshSequence) return
     vault.error = (e as VaultError).message
     vault.loaded = true
+  } finally {
+    if (sequence === refreshSequence) refreshController = null
   }
 }
 
 /** 首次初始化（建 salt + verifier）。成功后即为解锁态。 */
 export async function initVault(passphrase: string): Promise<void> {
-  ++refreshSequence
+  invalidateReads()
   vault.busy = true
   vault.error = ''
   vault.notice = ''
@@ -183,7 +161,7 @@ export async function initVault(passphrase: string): Promise<void> {
 }
 
 export async function unlockVault(passphrase: string): Promise<void> {
-  ++refreshSequence
+  invalidateReads()
   vault.busy = true
   vault.error = ''
   vault.notice = ''
@@ -203,7 +181,7 @@ export async function unlockVault(passphrase: string): Promise<void> {
 }
 
 export async function lockVault(): Promise<void> {
-  ++refreshSequence
+  invalidateReads()
   vault.items = []
   vault.busy = true
   vault.error = ''
@@ -224,6 +202,7 @@ export async function lockVault(): Promise<void> {
  * 返回值只有 hint —— 调用方**没有**办法把明文再拿回来，页面也就不该有"显示原值"的入口。
  */
 export async function putVaultItem(name: string, value: string): Promise<VaultItem> {
+  invalidateReads()
   vault.busy = true
   vault.error = ''
   vault.notice = ''
@@ -247,6 +226,7 @@ export async function putVaultItem(name: string, value: string): Promise<VaultIt
 }
 
 export async function deleteVaultItem(name: string): Promise<void> {
+  invalidateReads()
   vault.busy = true
   vault.error = ''
   vault.notice = ''

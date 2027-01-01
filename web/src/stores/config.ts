@@ -1,4 +1,5 @@
 import { reactive } from 'vue'
+import { requestJson } from '../api/http-json'
 
 /**
  * 设置中心（R5 t28）—— 面板侧数据层。
@@ -191,45 +192,30 @@ function assertSaveResponse(v: unknown): { ok: boolean; applied: Record<string, 
  * 不允许再出现 `call<T>()` 那种"编译期断言、运行期裸奔"的用法。
  */
 async function call<T>(path: string, guard: (v: unknown) => T, init?: RequestInit): Promise<T> {
-  let res: Response
-  try {
-    res = await fetch(`${BASE}${path}`, {
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      ...init,
-    })
-  } catch {
-    throw makeError('NETWORK', '连不上 mindserver（服务没起？页面不是从 /console 打开的？）', 0)
-  }
-  const text = await res.text()
-  let data: unknown = null
-  if (text) {
-    try { data = JSON.parse(text) } catch { data = null }
-  }
-  const body = (isObj(data) ? data : {}) as { error?: string; message?: string }
-  if (!res.ok) {
-    if (!body.error && res.status === 401) {
-      throw makeError('UNAUTHORIZED', '面板鉴权失败：握手 token 过期或缺失，请用带 ?token= 的地址重新打开', 401)
-    }
-    throw makeError(body.error || `HTTP_${res.status}`, body.message || `请求失败（HTTP ${res.status}）`, res.status)
-  }
-  return guard(data)   // ★ 不再 `data as T`
+  return guard(await requestJson(`${BASE}${path}`, init))
 }
 
 let loadSequence = 0
 let saveSequence = 0
+let loadController: AbortController | null = null
 
 export async function loadConfig(): Promise<void> {
   const sequence = ++loadSequence
+  loadController?.abort()
+  const controller = new AbortController()
+  loadController = controller
   config.loading = true
   config.error = ''
   try {
-    const data = await call('', assertConfigResponse)
+    const data = await call('', assertConfigResponse, { signal: controller.signal })
     if (sequence === loadSequence) config.data = data
   } catch (e) {
     if (sequence === loadSequence) config.error = (e as ConfigError).message
   } finally {
-    if (sequence === loadSequence) config.loading = false
+    if (sequence === loadSequence) {
+      config.loading = false
+      loadController = null
+    }
   }
 }
 
@@ -245,6 +231,8 @@ export async function saveGroup(
 ): Promise<void> {
   const operation = ++saveSequence
   ++loadSequence
+  loadController?.abort()
+  loadController = null
   config.loading = false
   config.saving = true
   config.error = ''
