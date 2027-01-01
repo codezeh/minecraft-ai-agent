@@ -19,100 +19,20 @@
  * 位置：放 `src/agent/`（不是 `library/`）—— 它不是游戏规则模块，而是进程级配置读取。
  * 同理 `connection_handler.js` / `history.js` / `self_prompter.js` 也在这层。
  */
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-/** mindcraft/src/agent → 上三级 = 项目根（我的世界ai） */
-export const PROJECT_ROOT = path.resolve(__dirname, '../../..');
-
-/** 解析用的缓存：{ [file]: { mtimeMs, size, values } } */
-const _cache = new Map();
-
-/**
- * 解析 .properties 文本。
- *
- * 注意两点（都是踩过的）：
- *  1. 文件是 CRLF，且**不能拿正则 `^...$` 逐行匹配**（实测键数变 0）；
- *     统一按 indexOf('=') 切最稳（proc_control.js 的现成做法）。
- *  2. 注释行有 `#` 和 `!` 两种前缀。
- *
- * @param {string} text
- * @returns {Record<string,string>}
- */
-export function parseProperties(text) {
-    const kv = {};
-    for (const raw of String(text ?? '').split(/\r?\n/)) {
-        const line = raw.trim();
-        if (!line || line.startsWith('#') || line.startsWith('!')) continue;
-        const i = line.indexOf('=');
-        if (i < 0) continue;
-        kv[line.slice(0, i).trim()] = line.slice(i + 1).trim();
-    }
-    return kv;
-}
-
-/**
- * 候选 server.properties 路径（按优先级）。
- * @param {{root?:string}} [opts]
- * @returns {string[]}
- */
-export function serverPropertiesCandidates({ root = PROJECT_ROOT } = {}) {
-    const out = [];
-    if (process.env.MC_SERVER_PROPS) out.push(path.resolve(process.env.MC_SERVER_PROPS));
-    if (process.env.MC_SERVER_DIR) {
-        const d = path.resolve(process.env.MC_SERVER_DIR);
-        out.push(path.join(d, 'server.properties'), path.join(d, 'config', 'server.properties'));
-    }
-    // 主服在前（默认目标），测试服在后（tools 按端口认领时才会用到）
-    for (const dir of ['server', 'server-test']) {
-        out.push(path.join(root, dir, 'server.properties'));
-        out.push(path.join(root, dir, 'config', 'server.properties'));
-    }
-    // 去重（env 可能和默认路径撞上）
-    return [...new Set(out)];
-}
-
-/**
- * 读一份 server.properties（带 mtime 缓存，文件变了自动重读）。
- * @param {string} file
- * @returns {{file:string, values:Record<string,string>, ok:boolean}}
- */
-export function loadServerPropertiesFrom(file) {
-    try {
-        if (!existsSync(file)) return { file, values: {}, ok: false };
-        const st = statSync(file);
-        const hit = _cache.get(file);
-        if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
-            return { file, values: hit.values, ok: true };
-        }
-        const values = parseProperties(readFileSync(file, 'utf8'));
-        _cache.set(file, { mtimeMs: st.mtimeMs, size: st.size, values });
-        return { file, values, ok: true };
-    } catch {
-        return { file, values: {}, ok: false };
-    }
-}
-
-/** 第一份读得到的 server.properties（默认主服）。 */
-export function loadServerProperties({ root } = {}) {
-    for (const file of serverPropertiesCandidates({ root })) {
-        const r = loadServerPropertiesFrom(file);
-        if (r.ok) return r;
-    }
-    return { file: null, values: {}, ok: false };
-}
+import { loadServerPropertiesFrom, loadServerProperties, serverPropertiesCandidates } from '../dao/server_properties.js';
+export { PROJECT_ROOT, parseProperties, loadServerPropertiesFrom, loadServerProperties, serverPropertiesCandidates } from '../dao/server_properties.js';
 
 /**
  * 把一份 properties 里的 rcon 段落取出来。
  * @returns {{file:string, port:number, password:string, enabled:boolean}}
  */
 function rconOf({ file, values }) {
+    const portOf = (raw, fallback) => Number.isInteger(Number(raw)) && Number(raw) > 0 && Number(raw) <= 65535 ? Number(raw) : fallback;
     return {
         file,
         enabled: String(values['enable-rcon'] ?? '').trim().toLowerCase() === 'true',
-        port: Number(values['rcon.port']) || 25575,
+        port: portOf(values['rcon.port'], 25575),
+        serverPort: portOf(values['server-port'], 25565),
         password: values['rcon.password'] || '',
     };
 }

@@ -1,32 +1,16 @@
-/** server.properties 读取与身份策略合成；行为与旧 offline_identity_risk 保持一致。 */
-
-import { existsSync, readFileSync } from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { parseProperties, serverPropertiesPath, loadServerPropertiesFrom } from '../../dao/server_properties.js';
+export { serverPropertiesPath };
 
 export function readProperty(text, key) {
-    const re = new RegExp(`^\\s*${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*=(.*)$`, 'm');
-    const m = re.exec(String(text ?? ''));
-    return m ? m[1].trim() : null;
-}
-
-export function serverPropertiesPath() {
-    const override = process.env.MC_SERVER_PROPERTIES;
-    if (typeof override === 'string' && override.trim()) return override.trim();
-    const here = path.dirname(fileURLToPath(import.meta.url));
-    return path.join(here, '..', '..', '..', 'data', 'server', 'server.properties');
+    return parseProperties(text)[key] ?? null;
 }
 
 export function readServerOnlineMode({ propsPath = serverPropertiesPath() } = {}) {
-    try {
-        if (!existsSync(propsPath)) return { onlineMode: null, propsPath, source: 'missing' };
-        const text = readFileSync(propsPath, 'utf8');
-        const raw = readProperty(text, 'online-mode');
-        if (raw == null) return { onlineMode: null, propsPath, source: 'no-key' };
-        return { onlineMode: String(raw).toLowerCase() !== 'false', propsPath, source: 'file' };
-    } catch (e) {
-        return { onlineMode: null, propsPath, source: 'error', detail: String(e?.message ?? e) };
-    }
+    const result = loadServerPropertiesFrom(propsPath);
+    if (!result.ok) return { onlineMode: null, propsPath, source: result.missing ? 'missing' : 'error' };
+    const raw = result.values['online-mode'];
+    if (raw === undefined) return { onlineMode: null, propsPath, source: 'no-key' };
+    return { onlineMode: String(raw).toLowerCase() === 'true', propsPath, source: 'file' };
 }
 
 export function resolveIdentityPolicy({ onlineMode = null, offlineOwnerMode = 'session', sessionMinutes = 720 } = {}) {

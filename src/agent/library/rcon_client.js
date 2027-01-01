@@ -24,7 +24,7 @@
  *   取不到密码就**拒绝连接并报错**，不退回任何默认值 ——
  *   免得以为在加密、其实还在用弱口令。密码不进日志。
  */
-import net from 'node:net';
+import { requestRcon } from '../../infra/rcon.js';
 import { rconConfigForPort, defaultRconConfig } from '../server_props.js';
 
 const DEFAULT_TIMEOUT = 5000;
@@ -43,7 +43,7 @@ export function resolveRconCreds(opts = {}) {
 
     // opts.root 只给离线单测用（指到临时 fixture 目录），运行时不用传
     const root = opts.root;
-    const cfg = (wantedPort !== null ? rconConfigForPort(wantedPort, { root }) : null) ?? defaultRconConfig({ root });
+    const cfg = wantedPort !== null ? rconConfigForPort(wantedPort, { root }) : defaultRconConfig({ root });
     const port = wantedPort ?? cfg?.port ?? 25575;
     const password = opts.password ?? process.env.RCON_PASSWORD ?? cfg?.password ?? '';
     const source = opts.password ? 'explicit'
@@ -65,55 +65,7 @@ export function rcon(command, opts = {}) {
     const port = creds.port;
     const password = creds.password;
 
-    return new Promise((resolve, reject) => {
-        if (!password) {
-            // 报错只说「哪儿没读到」，不出现任何密码值
-            reject(new Error(`没有 RCON 密码（${creds.source}）：检查 server.properties 的 rcon.password，或设 RCON_PASSWORD`));
-            return;
-        }
-        const sock = net.connect(port, host);
-        let settled = false;
-        const done = (fn, v) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(t);
-            try { sock.destroy(); } catch { /* ignore */ }
-            fn(v);
-        };
-        const t = setTimeout(() => done(reject, new Error(`rcon timeout (${port})`)), timeout);
-
-        let buf = Buffer.alloc(0);
-        let authed = false;
-        const send = (id, type, body) => {
-            const b = Buffer.from(body, 'utf8');
-            const out = Buffer.alloc(4 + 4 + 4 + b.length + 2);
-            out.writeInt32LE(4 + 4 + b.length + 2, 0);
-            out.writeInt32LE(id, 4);
-            out.writeInt32LE(type, 8);
-            b.copy(out, 12);
-            sock.write(out);
-        };
-
-        sock.on('connect', () => send(1, 3, password));
-        sock.on('data', (d) => {
-            buf = Buffer.concat([buf, d]);
-            if (buf.length < 4) return;
-            const len = buf.readInt32LE(0);
-            if (buf.length < 4 + len) return;
-            const id = buf.readInt32LE(4);
-            const body = buf.slice(12, 4 + len - 2).toString('utf8');
-            buf = buf.slice(4 + len);
-
-            if (!authed) {
-                if (id === -1) return done(reject, new Error('rcon auth failed（密码不对？）'));
-                authed = true;
-                send(2, 2, command);
-                return;
-            }
-            done(resolve, body);
-        });
-        sock.on('error', (e) => done(reject, e));
-    });
+    return requestRcon(command, { host, timeout, port, password });
 }
 
 /** 从 bot 连接的端口推出 RCON 端口（项目约定：+10）。 */

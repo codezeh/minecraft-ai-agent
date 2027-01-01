@@ -1,3 +1,4 @@
+import { requestRcon } from '../infra/rcon.js';
 /**
  * Paper 服务进程管理（给配置向导用）。
  *
@@ -23,7 +24,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 /** mindcraft/src/mindcraft → 上三级 = 项目根（我的世界ai） */
 const ROOT = path.resolve(__dirname, '../../..');
 // ★ 2026-11-17：随根目录分层，服务端目录已在 data/server（跟 <root>/server 会读不到 rcon 配置）。
-const SERVER_DIR = path.join(ROOT, 'data', 'server');
+const SERVER_DIR = process.env.MC_SERVER_DIR
+    ? path.resolve(process.env.MC_SERVER_DIR)
+    : path.resolve(ROOT, process.env.MINDCRAFT_DATA_ROOT || 'data', 'server');
 const LOG_MAX = 300;
 
 const state = {
@@ -80,10 +83,8 @@ function findServerJar() {
  * 两份实现迟早对不上 —— 一份数据只有一个读法。
  */
 function loadRconConfig() {
-    const dirs = [SERVER_DIR, path.join(SERVER_DIR, 'config')];
     const cfgs = loadRconConfigs({ root: ROOT });
-    const hit = cfgs.find(c => c.file && dirs.includes(path.dirname(c.file))) ?? cfgs[0];
-    return hit ?? { port: 25575, password: '', enabled: false };
+    return cfgs[0] ?? { port: 25575, serverPort: 25565, password: '', enabled: false };
 }
 
 /** 端口是否有人在听（用来判断服是否已在跑、避免起第二个） */
@@ -103,46 +104,12 @@ export function isPortOpen(port = state.port, host = '127.0.0.1', timeoutMs = 80
  * 只发一条命令就断开。
  */
 export function rcon(command, { host = '127.0.0.1', port = state.rconPort, password = state.rconPassword, timeout = 8000 } = {}) {
-    return new Promise((resolve, reject) => {
-        if (!password) { reject(new Error('没有 rcon.password，无法优雅停止')); return; }
-        const sock = net.connect(port, host);
-        const t = setTimeout(() => { sock.destroy(); reject(new Error('rcon timeout')); }, timeout);
-        let buf = Buffer.alloc(0);
-        let authed = false;
-        const send = (id, type, body) => {
-            const b = Buffer.from(body, 'utf8');
-            const out = Buffer.alloc(4 + 4 + 4 + b.length + 2);
-            out.writeInt32LE(4 + 4 + b.length + 2, 0);
-            out.writeInt32LE(id, 4);
-            out.writeInt32LE(type, 8);
-            b.copy(out, 12);
-            sock.write(out);
-        };
-        sock.on('connect', () => send(1, 3, password));
-        sock.on('data', (d) => {
-            buf = Buffer.concat([buf, d]);
-            if (buf.length < 4) return;
-            const len = buf.readInt32LE(0);
-            if (buf.length < 4 + len) return;
-            const id = buf.readInt32LE(4);
-            const body = buf.slice(12, 4 + len - 2).toString('utf8');
-            buf = buf.slice(4 + len);
-            if (!authed) {
-                if (id === -1) { clearTimeout(t); sock.destroy(); reject(new Error('rcon 认证失败')); return; }
-                authed = true;
-                send(2, 2, command);
-                return;
-            }
-            clearTimeout(t);
-            sock.end();
-            resolve(body);
-        });
-        sock.on('error', (e) => { clearTimeout(t); reject(e); });
-    });
+    return requestRcon(command, { host, port, password, timeout });
 }
 
 export async function getStatus() {
     const rconCfg = loadRconConfig();
+    state.port = rconCfg.serverPort || 25565;
     state.rconPort = rconCfg.port || 25575;
     state.rconPassword = rconCfg.password || '';
     const listening = await isPortOpen();
@@ -193,6 +160,7 @@ export async function startServer() {
 
 /** 真正的启动流程（**只由 startServer 的闸调用**，外部不要直接调）。 */
 async function _startServerOnce() {
+    state.port = loadRconConfig().serverPort || 25565;
     if (state.proc) return { ok: false, reason: 'already_started_by_us', hint: '我已经管着一个服了，先停掉再启动' };
     if (await isPortOpen()) {
         return {
@@ -242,11 +210,12 @@ async function _startServerOnce() {
 
 export async function stopServer() {
     const cfg = loadRconConfig();
+    state.port = cfg.serverPort || 25565;
     state.rconPort = cfg.port || 25575;
     state.rconPassword = cfg.password || '';
 
     if (!(await isPortOpen())) {
-        return { ok: false, reason: 'not_running', hint: '端口没人在听，服本来就没跑' };
+        return { ok: false, reason: 'not_running', serverPort: state.port, hint: '端口没人在听，服本来就没跑' };
     }
     if (!cfg.enabled || !cfg.password) {
         return {
@@ -258,7 +227,7 @@ export async function stopServer() {
     try {
         state.status = 'stopping';
         const res = await rcon('stop');
-        return { ok: true, response: res, hint: '已发出优雅停止指令，等它自己刷盘退出（约 5~15s）' };
+        return { ok: true, response: res, serverPort: state.port, hint: '已发出优雅停止指令，等它自己刷盘退出（约 5~15s）' };
     } catch (e) {
         state.status = 'running';
         return { ok: false, reason: 'rcon_failed', hint: String(e && e.message || e) };
